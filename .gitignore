@@ -1,0 +1,37 @@
+# Secrets & local user configuration (NEVER commit!)
+.env
+.env.*
+!.env.example
+config.json
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging & build artifacts
+dist/
+build/
+*.egg-info/
+*.egg
+*.whl
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime logs & temporary generated MIDI/audio outputs
+*.log
+aether_temp/

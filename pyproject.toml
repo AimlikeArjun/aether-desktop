@@ -1,0 +1,100 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aether"
+version = "0.1.0"
+description = "Liquid-translucent Windows 11 multi-cursor autonomous desktop AI with elastic 1 -> N -> 1 scaling and pluggable Expert Packs."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "Aether Contributors" },
+]
+keywords = [
+    "windows-11",
+    "desktop-automation",
+    "multi-agent",
+    "gemini",
+    "pyside6",
+    "fl-studio",
+    "liquid-glass",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Win32 (MS Windows)",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "PySide6>=6.7.0",
+    "pydantic>=2.7.0",
+    "google-genai>=1.0.0",
+    "aiohttp>=3.9.0",
+    "Pillow>=10.3.0",
+    "numpy>=1.26.0",
+    "PyYAML>=6.0.1",
+    "python-dotenv>=1.0.1",
+    "mss>=9.0.1",
+    "dxcam>=0.0.5; sys_platform == 'win32'",
+    "comtypes>=1.4.0; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+midi = [
+    "mido>=1.3.2",
+    "python-rtmidi>=1.5.8",
+]
+audio = [
+    "scipy>=1.13.0",
+    "pyloudnorm>=0.1.1",
+    "soundcard>=0.4.3",
+]
+fl = [
+    "mido>=1.3.2",
+    "python-rtmidi>=1.5.8",
+    "scipy>=1.13.0",
+    "pyloudnorm>=0.1.1",
+    "soundcard>=0.4.3",
+]
+all = [
+    "mido>=1.3.2",
+    "python-rtmidi>=1.5.8",
+    "scipy>=1.13.0",
+    "pyloudnorm>=0.1.1",
+    "soundcard>=0.4.3",
+]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+aether = "aether.__main__:main"
+
+[project.gui-scripts]
+aether-gui = "aether.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["aether*"]
+
+[tool.setuptools.package-data]
+"aether.experts" = [
+    "**/*.yaml",
+    "**/*.md",
+    "**/*.json",
+    "**/*.pyscript",
+    "**/*.py",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+testpaths = ["tests"]

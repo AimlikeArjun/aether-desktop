@@ -1,0 +1,39 @@
+id: general_windows
+name: General Windows 11
+description: Autonomous Windows 11 desktop navigation, Start Search app launching, Explorer, window snapping, browser workflows, and destructive-action safety guidance.
+always_match: true
+process_matchers:
+  - explorer.exe
+  - ApplicationFrameHost.exe
+  - SearchHost.exe
+  - ShellExperienceHost.exe
+  - msedge.exe
+  - chrome.exe
+  - firefox.exe
+  - WindowsTerminal.exe
+  - notepad.exe
+window_matchers:
+  - File Explorer
+  - Settings
+  - Task Manager
+  - Program Manager
+  - Desktop
+prompt_keywords:
+  - windows
+  - desktop
+  - explorer
+  - folder
+  - file
+  - open app
+  - launch
+  - browser
+  - chrome
+  - edge
+  - settings
+  - taskbar
+  - window
+  - snap
+  - download
+  - search
+  - notepad
+  - terminal
