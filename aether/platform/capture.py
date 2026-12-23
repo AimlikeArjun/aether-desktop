@@ -38,10 +38,17 @@ except ImportError:  # pragma: no cover - optional dependency
     ImageDraw = None  # type: ignore[assignment]
 
 MEDIA_RESOLUTION_WIDTHS: dict[str, int] = {
-    "low": 640,
-    "medium": 1280,
-    "high": 1920,
-    "ultra_high": 2560,
+    "low": 768,
+    "medium": 1024,
+    "high": 1280,
+    "ultra_high": 1920,
+}
+
+MEDIA_RESOLUTION_QUALITIES: dict[str, int] = {
+    "low": 65,
+    "medium": 72,
+    "high": 78,
+    "ultra_high": 84,
 }
 
 SENSITIVE_TITLE_KEYWORDS: tuple[str, ...] = (
@@ -216,6 +223,28 @@ class ScreenCapturer:
         draw.rounded_rectangle((cx + 78, taskbar_y + 10, cx + 110, h - 10), radius=6, fill=(251, 191, 36))
         return img
 
+    def _grab_mss_pil(self) -> tuple[Any, tuple[int, int, int, int]] | None:
+        """Grab a single frame via ``mss`` (used as primary fallback or first-frame DXGI seed)."""
+        try:
+            if self._mss is None:
+                import mss  # type: ignore[import-not-found]
+
+                self._mss = mss.mss()
+            monitors = self._mss.monitors
+            mon_idx = self._output_idx + 1
+            if mon_idx >= len(monitors):
+                mon_idx = 1 if len(monitors) > 1 else 0
+            mon = monitors[mon_idx]
+            raw = self._mss.grab(mon)
+            rect = (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
+            self._last_monitor_rect = rect
+            if Image is not None:
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                return img, rect
+        except Exception as exc:
+            logger.debug("mss grab failed, using Pillow fallback: %s", exc)
+        return None
+
     def _grab_pil_image(self) -> tuple[Any, tuple[int, int, int, int]]:
         """Capture the current frame as a PIL RGB Image + physical ``(l, t, w, h)``."""
         if self._backend == "dxcam" and self._cam is not None:
@@ -228,34 +257,25 @@ class ScreenCapturer:
 
                 if arr is not None and Image is not None:
                     h, w = int(arr.shape[0]), int(arr.shape[1])
-                    mon_l, mon_t, _, _ = self._refresh_monitor_rect()
+                    mon_l, mon_t, _, _ = self._last_monitor_rect
                     self._last_monitor_rect = (mon_l, mon_t, w, h)
                     return Image.fromarray(arr, mode="RGB"), self._last_monitor_rect
+
+                # DXGI can return None on first grab if desktop has not repainted yet:
+                # seed one frame from mss without disabling dxcam for subsequent frames.
+                seeded = self._grab_mss_pil()
+                if seeded is not None:
+                    return seeded
             except Exception as exc:
                 logger.debug("dxcam grab failed, falling back to mss: %s", exc)
                 self._backend = "mss"
 
         if self._backend == "mss":
-            try:
-                if self._mss is None:
-                    import mss  # type: ignore[import-not-found]
+            grabbed = self._grab_mss_pil()
+            if grabbed is not None:
+                return grabbed
 
-                    self._mss = mss.mss()
-                monitors = self._mss.monitors
-                mon_idx = self._output_idx + 1
-                if mon_idx >= len(monitors):
-                    mon_idx = 1 if len(monitors) > 1 else 0
-                mon = monitors[mon_idx]
-                raw = self._mss.grab(mon)
-                rect = (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
-                self._last_monitor_rect = rect
-                if Image is not None:
-                    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-                    return img, rect
-            except Exception as exc:
-                logger.debug("mss grab failed, using mock fallback: %s", exc)
-
-        # Synthetic / custom mock fallback
+        # Synthetic / custom mock fallback (Pillow)
         if self._custom_mock_image is not None:
             if Image is not None and isinstance(self._custom_mock_image, Image.Image):
                 img = self._custom_mock_image.convert("RGB")
@@ -359,7 +379,7 @@ class ScreenCapturer:
             out = out.resize((max_width, new_h), resample=resample)
         buf = io.BytesIO()
         quality = max(20, min(95, int(jpeg_quality)))
-        out.save(buf, format="JPEG", quality=quality, optimize=False)
+        out.save(buf, format="JPEG", quality=quality, subsampling=2, optimize=False)
         return buf.getvalue()
 
     # ------------------------------------------------------------------
@@ -370,18 +390,28 @@ class ScreenCapturer:
         self,
         *,
         include_uia: bool = True,
-        jpeg_quality: int = 78,
-        max_width: int = 1280,
+        jpeg_quality: int | None = None,
+        max_width: int = 1024,
         media_resolution: str | None = None,
         roi_center: tuple[int, int] | None = None,
         roi_size: int = 320,
     ) -> ScreenFrame:
-        """Capture a desktop ``ScreenFrame`` with optional UIA, privacy masking, and diff telemetry."""
+        """Capture a desktop ``ScreenFrame`` with optional UIA, privacy masking, and diff telemetry.
+
+        Default payload targets ultra-fast Gemini Vision turns:
+        ``low`` = 768px Q65, ``medium`` = 1024px Q72 (default), ``high`` = 1280px Q78.
+        """
         with self._lock:
+            res_key = media_resolution.lower() if media_resolution else "medium"
             target_width = (
-                MEDIA_RESOLUTION_WIDTHS.get(media_resolution.lower(), max_width)
+                MEDIA_RESOLUTION_WIDTHS.get(res_key, max_width)
                 if media_resolution
                 else max_width
+            )
+            target_quality = (
+                int(jpeg_quality)
+                if jpeg_quality is not None
+                else MEDIA_RESOLUTION_QUALITIES.get(res_key, 72)
             )
 
             img, monitor_rect = self._grab_pil_image()
@@ -430,7 +460,7 @@ class ScreenCapturer:
             jpeg_bytes = self._encode_jpeg(
                 encode_img,
                 max_width=target_width,
-                jpeg_quality=jpeg_quality,
+                jpeg_quality=target_quality,
             )
             diff_ratio, frame_hash = self._compute_diff_and_hash(masked, jpeg_bytes)
 
@@ -451,7 +481,7 @@ class ScreenCapturer:
     def capture_roi(
         self,
         rect: tuple[int, int, int, int],
-        jpeg_quality: int = 85,
+        jpeg_quality: int = 80,
     ) -> bytes:
         """Capture and return JPEG bytes for a physical region ``(left, top, right, bottom)``."""
         with self._lock:
@@ -472,7 +502,7 @@ class ScreenCapturer:
         norm_x: int,
         norm_y: int,
         box_size: int = 320,
-        jpeg_quality: int = 85,
+        jpeg_quality: int = 80,
     ) -> bytes:
         """Capture a high-detail ROI centered at normalized ``(norm_x, norm_y)`` (0..999)."""
         mon_l, mon_t, mon_w, mon_h = self._last_monitor_rect
@@ -504,6 +534,7 @@ class ScreenCapturer:
 
 
 __all__ = [
+    "MEDIA_RESOLUTION_QUALITIES",
     "MEDIA_RESOLUTION_WIDTHS",
     "SENSITIVE_FIELD_KEYWORDS",
     "SENSITIVE_TITLE_KEYWORDS",

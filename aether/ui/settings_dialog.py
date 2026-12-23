@@ -1,15 +1,12 @@
-"""Minimal obsidian liquid-glass Settings Dialog (`SettingsDialog`) with 3 clean tabs.
+"""Minimal obsidian liquid-glass Settings Dialog (`SettingsDialog`) with 3 tabs.
 
 Tabs:
-1. Gemini Keys (Free Tier) — Multi-project Google AI Studio API key pool (masked),
-   explicit free-quota multiplication tip, 1-click async "Test Key", model waterfall
-   presets, and paid `computer_use` opt-in switch.
-2. Swarm & Glass — Max cursors slider (1-8) with elastic 1->N->1 scaling note, idle
-   return delay, liquid glass opacity slider, audio audit toggle, and destructive-action
-   review pause toggle.
-3. Expert Packs — List installed packs (`General Windows`, `FL Studio`, custom packs)
-   with enable toggles, 1-click "Install FL Studio Bridge", and "+ New Expert Pack"
-   creator form so the user can make Aether an expert in any application.
+1. API Keys — Google AI Studio keys (`AQ.*` and `AIza*`), masked list, Add/Remove/Test
+   Key, and clean model waterfall controls.
+2. General — Max parallel cursors (1–8), dock return speed, glass opacity, audio
+   verification toggle, and destructive-action confirmation toggle.
+3. Experts — General Windows, FL Studio, custom Expert Packs (create your own for
+   any desktop app), and 1-click FL Studio Bridge install tucked cleanly here.
 """
 
 from __future__ import annotations
@@ -46,28 +43,27 @@ from aether.models import ExpertPackInfo
 from aether.ui.icons import make_icon, render_svg_pixmap
 from aether.ui.theme import LiquidGlassPanel, TOKENS, make_font
 
-# Model waterfall presets for 1-click switching
 _WATERFALL_PRESETS: dict[str, tuple[list[str], list[str], list[str]]] = {
-    "Free Default (2026)": (
+    "Balanced": (
         list(DEFAULT_WORKER_MODELS),
         list(DEFAULT_PLANNER_MODELS),
         list(DEFAULT_AUDITOR_MODELS),
     ),
-    "Ultra-Fast Lite": (
-        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
-        ["gemini-3.5-flash-lite", "gemini-helium"],
-        ["gemini-decision-2", "gemini-3.5-flash-lite"],
+    "Fastest": (
+        ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"],
+        ["gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-helium"],
+        ["gemini-decision-2", "gemini-2.5-flash-lite"],
     ),
-    "Deep Reasoning": (
-        ["gemini-helium", "gemini-3.5-flash-lite"],
-        ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash"],
-        ["gemini-decision-2", "gemini-decision-1", "gemini-helium"],
+    "Deep": (
+        ["gemini-helium", "gemini-2.5-flash", "gemini-3.5-flash-lite"],
+        ["gemini-4-hydrogen", "gemini-helium", "gemini-2.5-flash"],
+        ["gemini-decision-2", "gemini-decision-1", "gemini-2.5-flash"],
     ),
 }
 
 
 class _KeyTestThread(QThread):
-    """Non-blocking background worker for testing a Google AI Studio API key."""
+    """Non-blocking background worker for testing any Google AI Studio API key (`AQ.*` / `AIza*`)."""
 
     finished_result = Signal(int, bool, str)  # (row_idx, ok, message)
 
@@ -110,7 +106,6 @@ class _KeyTestThread(QThread):
                 self.finished_result.emit(self._row_idx, ok, msg)
                 return
 
-            # Try project's GeminiKeyPool.test_key on a fresh instance
             try:
                 from aether.core.gemini_pool import GeminiKeyPool
 
@@ -122,7 +117,6 @@ class _KeyTestThread(QThread):
             except ImportError:
                 pass
 
-            # Lightweight fallback via google-genai SDK if installed
             try:
                 from google import genai
 
@@ -131,8 +125,12 @@ class _KeyTestThread(QThread):
                 self.finished_result.emit(self._row_idx, True, "Connected")
                 return
             except ImportError:
-                looks_valid = key.startswith("AIza") and len(key) >= 24
-                msg = "Format OK (install google-genai to verify live)" if looks_valid else "Invalid key format"
+                looks_valid = (key.startswith("AQ.") or key.startswith("AIza")) and len(key) >= 20
+                msg = (
+                    "Format OK (install google-genai to verify live)"
+                    if looks_valid
+                    else "Expected AQ... or AIza... Google AI Studio key"
+                )
                 self.finished_result.emit(self._row_idx, looks_valid, msg)
                 return
         except Exception as exc:
@@ -157,7 +155,7 @@ class SettingsDialog(LiquidGlassPanel):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
-            radius=22.0,
+            radius=20.0,
             backdrop=TOKENS["dwm.mica"],
             opacity=0.92,
             exclude_from_capture=True,
@@ -168,7 +166,7 @@ class SettingsDialog(LiquidGlassPanel):
             parent=parent,
         )
         self.setObjectName("SettingsDialog")
-        self.setFixedSize(650, 560)
+        self.setFixedSize(610, 535)
 
         self._config = (config or AetherConfig()).model_copy(deep=True)
         self._experts: list[ExpertPackInfo] = list(experts or [])
@@ -188,25 +186,25 @@ class SettingsDialog(LiquidGlassPanel):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 18, 22, 18)
-        root.setSpacing(14)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(12)
 
         # Header
         header = QHBoxLayout()
-        header.setSpacing(10)
+        header.setSpacing(9)
 
         glyph = QLabel()
-        glyph.setPixmap(render_svg_pixmap("sparkles", size=18, color=TOKENS["accent.primary"]))
+        glyph.setPixmap(render_svg_pixmap("sliders", size=16, color="#E5E7EB"))
         header.addWidget(glyph)
 
-        title = QLabel("Aether Settings")
+        title = QLabel("Settings")
         title.setFont(make_font(15, QFont.Weight.DemiBold))
         header.addWidget(title)
         header.addStretch(1)
 
         close_btn = QPushButton()
-        close_btn.setIcon(make_icon("x", size=15, color="#9CA3B4"))
-        close_btn.setIconSize(QSize(15, 15))
+        close_btn.setIcon(make_icon("x", size=14, color="#9A9FA8"))
+        close_btn.setIconSize(QSize(14, 14))
         close_btn.setFixedSize(28, 28)
         close_btn.setProperty("variant", "ghost")
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -214,13 +212,13 @@ class SettingsDialog(LiquidGlassPanel):
         header.addWidget(close_btn)
         root.addLayout(header)
 
-        # Clean segmented 3-tab selector
+        # Clean segmented 3-tab bar: API Keys | General | Experts
         tab_bar = QFrame()
         tab_bar.setStyleSheet(
             "QFrame {"
             "  background: rgba(255, 255, 255, 0.04);"
             "  border: 1px solid rgba(255, 255, 255, 0.08);"
-            "  border-radius: 11px;"
+            "  border-radius: 10px;"
             "}"
         )
         tab_lay = QHBoxLayout(tab_bar)
@@ -228,15 +226,15 @@ class SettingsDialog(LiquidGlassPanel):
         tab_lay.setSpacing(3)
 
         tabs_meta = [
-            ("Gemini Keys (Free Tier)", "key"),
-            ("Swarm & Glass", "sliders"),
-            ("Expert Packs", "layers"),
+            ("API Keys", "key"),
+            ("General", "sliders"),
+            ("Experts", "layers"),
         ]
         for idx, (label, icon_name) in enumerate(tabs_meta):
             btn = QPushButton(f"  {label}")
-            btn.setIcon(make_icon(icon_name, size=14, color="#CBD5E1"))
-            btn.setIconSize(QSize(14, 14))
-            btn.setFixedHeight(32)
+            btn.setIcon(make_icon(icon_name, size=13, color="#C8CDD6"))
+            btn.setIconSize(QSize(13, 13))
+            btn.setFixedHeight(30)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, i=idx: self._switch_tab(i))
             tab_lay.addWidget(btn, 1)
@@ -246,7 +244,7 @@ class SettingsDialog(LiquidGlassPanel):
         # Tab pages
         self._stack = QStackedWidget()
         self._stack.addWidget(self._build_keys_tab())
-        self._stack.addWidget(self._build_swarm_tab())
+        self._stack.addWidget(self._build_general_tab())
         self._stack.addWidget(self._build_experts_tab())
         root.addWidget(self._stack, 1)
 
@@ -257,10 +255,10 @@ class SettingsDialog(LiquidGlassPanel):
         root.addWidget(footer_div)
 
         footer = QHBoxLayout()
-        footer.setSpacing(10)
+        footer.setSpacing(8)
         self._footer_note = QLabel("Stored locally only · Keys are always masked")
         self._footer_note.setFont(make_font(11, QFont.Weight.Normal))
-        self._footer_note.setStyleSheet("color: #646C7E;")
+        self._footer_note.setStyleSheet("color: #626873;")
         footer.addWidget(self._footer_note)
         footer.addStretch(1)
 
@@ -269,7 +267,7 @@ class SettingsDialog(LiquidGlassPanel):
         cancel_btn.clicked.connect(self.hide)
         footer.addWidget(cancel_btn)
 
-        save_btn = QPushButton("Save Changes")
+        save_btn = QPushButton("Save")
         save_btn.setProperty("variant", "primary")
         save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         save_btn.clicked.connect(self._on_save)
@@ -278,7 +276,7 @@ class SettingsDialog(LiquidGlassPanel):
 
         self._switch_tab(0)
 
-    # -- Tab 1: Gemini Keys (Free Tier) -------------------------------------
+    # -- Tab 1: API Keys ----------------------------------------------------
 
     def _build_keys_tab(self) -> QWidget:
         page = QWidget()
@@ -289,35 +287,35 @@ class SettingsDialog(LiquidGlassPanel):
         inner = QWidget()
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(0, 4, 4, 4)
-        lay.setSpacing(12)
+        lay.setSpacing(11)
 
-        # Free Tier quota tip banner
+        # Subtle monochrome note explaining AQ.* and AIza* keys
         tip = QFrame()
         tip.setStyleSheet(
             "QFrame {"
-            "  background: rgba(56, 189, 248, 0.08);"
-            "  border: 1px solid rgba(56, 189, 248, 0.22);"
-            "  border-radius: 12px;"
+            "  background: rgba(255, 255, 255, 0.035);"
+            "  border: 1px solid rgba(255, 255, 255, 0.08);"
+            "  border-radius: 11px;"
             "}"
         )
         tip_lay = QVBoxLayout(tip)
-        tip_lay.setContentsMargins(12, 10, 12, 10)
-        tip_lay.setSpacing(3)
-        tip_title = QLabel("Multiply Free Quota Across GCP Projects ($0)")
+        tip_lay.setContentsMargins(12, 9, 12, 9)
+        tip_lay.setSpacing(2)
+        tip_title = QLabel("Google AI Studio API Keys")
         tip_title.setFont(make_font(12, QFont.Weight.DemiBold))
-        tip_title.setStyleSheet("color: #BAE6FD;")
+        tip_title.setStyleSheet("color: #F4F5F7;")
         tip_body = QLabel(
-            "Create Google AI Studio API keys inside separate Google Cloud projects. "
-            "Aether rotates keys automatically on 429 rate limits and never uploads or logs raw keys."
+            "Supports both AQ... and AIza... Google AI Studio keys. "
+            "Add multiple keys from separate projects to rotate automatically on rate limits."
         )
         tip_body.setWordWrap(True)
         tip_body.setFont(make_font(11, QFont.Weight.Normal))
-        tip_body.setStyleSheet("color: #9CA3B4;")
+        tip_body.setStyleSheet("color: #8B92A0;")
         tip_lay.addWidget(tip_title)
         tip_lay.addWidget(tip_body)
         lay.addWidget(tip)
 
-        # Configured keys list container
+        # Configured keys table
         self._keys_container = QVBoxLayout()
         self._keys_container.setSpacing(6)
         lay.addLayout(self._keys_container)
@@ -327,27 +325,28 @@ class SettingsDialog(LiquidGlassPanel):
         add_card.setStyleSheet(
             "QFrame {"
             "  background: rgba(255, 255, 255, 0.035);"
-            "  border: 1px solid rgba(255, 255, 255, 0.075);"
-            "  border-radius: 12px;"
+            "  border: 1px solid rgba(255, 255, 255, 0.08);"
+            "  border-radius: 11px;"
             "}"
         )
         add_lay = QHBoxLayout(add_card)
-        add_lay.setContentsMargins(10, 9, 10, 9)
-        add_lay.setSpacing(8)
+        add_lay.setContentsMargins(9, 8, 9, 8)
+        add_lay.setSpacing(7)
 
         self._new_key_label = QLineEdit()
-        self._new_key_label.setPlaceholderText("Project label (e.g. Project 1)")
-        self._new_key_label.setFixedWidth(150)
+        self._new_key_label.setPlaceholderText("Label (e.g. Key 1)")
+        self._new_key_label.setFixedWidth(128)
         add_lay.addWidget(self._new_key_label)
 
         self._new_key_secret = QLineEdit()
         self._new_key_secret.setEchoMode(QLineEdit.EchoMode.Password)
-        self._new_key_secret.setPlaceholderText("Paste Google AI Studio key (AIza...)")
+        self._new_key_secret.setPlaceholderText("Paste Google AI Studio key (AQ... or AIza...)")
+        self._new_key_secret.returnPressed.connect(self._on_add_key)
         add_lay.addWidget(self._new_key_secret, 1)
 
         add_btn = QPushButton("Add")
-        add_btn.setIcon(make_icon("plus", size=13, color="#F0F9FF"))
         add_btn.setProperty("variant", "primary")
+        add_btn.setFixedHeight(32)
         add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         add_btn.clicked.connect(self._on_add_key)
         add_lay.addWidget(add_btn)
@@ -355,7 +354,7 @@ class SettingsDialog(LiquidGlassPanel):
 
         # Model waterfall presets
         wf_header = QHBoxLayout()
-        wf_lbl = QLabel("Model Waterfall Presets")
+        wf_lbl = QLabel("Models")
         wf_lbl.setFont(make_font(12, QFont.Weight.DemiBold))
         wf_header.addWidget(wf_lbl)
         wf_header.addStretch(1)
@@ -372,22 +371,27 @@ class SettingsDialog(LiquidGlassPanel):
         wf_card.setStyleSheet(
             "QFrame {"
             "  background: rgba(255, 255, 255, 0.03);"
-            "  border: 1px solid rgba(255, 255, 255, 0.07);"
-            "  border-radius: 12px;"
+            "  border: 1px solid rgba(255, 255, 255, 0.075);"
+            "  border-radius: 11px;"
             "}"
         )
         wf_lay = QVBoxLayout(wf_card)
-        wf_lay.setContentsMargins(12, 10, 12, 10)
-        wf_lay.setSpacing(7)
+        wf_lay.setContentsMargins(11, 9, 11, 9)
+        wf_lay.setSpacing(6)
 
-        self._worker_models_edit = self._add_labeled_input(wf_lay, "Worker", "gemini-3.5-flash-lite, gemini-3.1-flash-lite")
-        self._planner_models_edit = self._add_labeled_input(wf_lay, "Planner", "gemini-helium, gemini-4-hydrogen")
-        self._auditor_models_edit = self._add_labeled_input(wf_lay, "Auditor", "gemini-decision-2, gemini-decision-1")
+        self._worker_models_edit = self._add_labeled_input(
+            wf_lay, "Worker", "gemini-3.5-flash-lite, gemini-2.5-flash"
+        )
+        self._planner_models_edit = self._add_labeled_input(
+            wf_lay, "Planner", "gemini-helium, gemini-2.5-flash"
+        )
+        self._auditor_models_edit = self._add_labeled_input(
+            wf_lay, "Auditor", "gemini-decision-2, gemini-2.5-flash-lite"
+        )
         lay.addWidget(wf_card)
 
-        # Paid computer_use opt-in toggle
         self._computer_use_chk = QCheckBox(
-            "Enable native Gemini computer_use tool (opt-in — requires paid Tier-1 API key)"
+            "Enable native Gemini computer_use tool (requires paid Tier-1 key)"
         )
         self._computer_use_chk.setFont(make_font(12, QFont.Weight.Normal))
         lay.addWidget(self._computer_use_chk)
@@ -400,26 +404,26 @@ class SettingsDialog(LiquidGlassPanel):
         outer.addWidget(scroll)
         return page
 
-    # -- Tab 2: Swarm & Glass -----------------------------------------------
+    # -- Tab 2: General -----------------------------------------------------
 
-    def _build_swarm_tab(self) -> QWidget:
+    def _build_general_tab(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(2, 6, 2, 4)
-        lay.setSpacing(14)
+        lay.setSpacing(12)
 
-        # Max cursors slider + elastic scaling card
+        # Max parallel cursors card
         cursors_card = QFrame()
         cursors_card.setStyleSheet(
             "QFrame {"
             "  background: rgba(255, 255, 255, 0.035);"
-            "  border: 1px solid rgba(255, 255, 255, 0.075);"
-            "  border-radius: 13px;"
+            "  border: 1px solid rgba(255, 255, 255, 0.08);"
+            "  border-radius: 12px;"
             "}"
         )
         c_lay = QVBoxLayout(cursors_card)
-        c_lay.setContentsMargins(14, 12, 14, 12)
-        c_lay.setSpacing(8)
+        c_lay.setContentsMargins(14, 11, 14, 11)
+        c_lay.setSpacing(7)
 
         c_top = QHBoxLayout()
         c_title = QLabel("Max Parallel Cursors")
@@ -427,8 +431,8 @@ class SettingsDialog(LiquidGlassPanel):
         c_top.addWidget(c_title)
         c_top.addStretch(1)
         self._max_cursors_val = QLabel("5 cursors")
-        self._max_cursors_val.setFont(make_font(12, QFont.Weight.DemiBold, mono=True))
-        self._max_cursors_val.setStyleSheet("color: #38BDF8;")
+        self._max_cursors_val.setFont(make_font(12, QFont.Weight.Medium, mono=True))
+        self._max_cursors_val.setStyleSheet("color: #E5E7EB;")
         c_top.addWidget(self._max_cursors_val)
         c_lay.addLayout(c_top)
 
@@ -440,84 +444,83 @@ class SettingsDialog(LiquidGlassPanel):
         c_lay.addWidget(self._max_cursors_slider)
 
         elastic_note = QLabel(
-            "Elastic 1 → N → 1 Scaling: Aether starts with 1 cursor for sequential launch/navigation, "
-            "bursts up to your max only when truly parallel subtasks are ready, and smoothly glides "
-            "idle cursors back into the right-side dock."
+            "Aether starts with 1 cursor for sequential navigation, expands up to your max "
+            "when parallel subtasks are ready, and glides idle cursors right back to the dock."
         )
         elastic_note.setWordWrap(True)
         elastic_note.setFont(make_font(11, QFont.Weight.Normal))
-        elastic_note.setStyleSheet("color: #9CA3B4;")
+        elastic_note.setStyleSheet("color: #8B92A0;")
         c_lay.addWidget(elastic_note)
         lay.addWidget(cursors_card)
 
-        # Idle return delay + Dock opacity sliders
+        # Dock return speed + Glass opacity card
         sliders_card = QFrame()
         sliders_card.setStyleSheet(
             "QFrame {"
             "  background: rgba(255, 255, 255, 0.035);"
-            "  border: 1px solid rgba(255, 255, 255, 0.075);"
-            "  border-radius: 13px;"
+            "  border: 1px solid rgba(255, 255, 255, 0.08);"
+            "  border-radius: 12px;"
             "}"
         )
         s_lay = QVBoxLayout(sliders_card)
-        s_lay.setContentsMargins(14, 12, 14, 12)
-        s_lay.setSpacing(10)
+        s_lay.setContentsMargins(14, 11, 14, 11)
+        s_lay.setSpacing(9)
 
         idle_top = QHBoxLayout()
-        idle_lbl = QLabel("Idle Return-to-Dock Delay")
+        idle_lbl = QLabel("Dock Return Speed")
         idle_lbl.setFont(make_font(12, QFont.Weight.DemiBold))
         idle_top.addWidget(idle_lbl)
         idle_top.addStretch(1)
-        self._idle_val = QLabel("2.5 s")
+        self._idle_val = QLabel("0.35 s")
         self._idle_val.setFont(make_font(11, QFont.Weight.Medium, mono=True))
-        self._idle_val.setStyleSheet("color: #CBD5E1;")
+        self._idle_val.setStyleSheet("color: #C8CDD6;")
         idle_top.addWidget(self._idle_val)
         s_lay.addLayout(idle_top)
 
         self._idle_slider = QSlider(Qt.Orientation.Horizontal)
-        self._idle_slider.setRange(500, 10000)
-        self._idle_slider.setSingleStep(250)
+        self._idle_slider.setRange(150, 3000)
+        self._idle_slider.setSingleStep(50)
         self._idle_slider.valueChanged.connect(lambda v: self._idle_val.setText(f"{v / 1000.0:.2f} s"))
         s_lay.addWidget(self._idle_slider)
 
         op_top = QHBoxLayout()
-        op_lbl = QLabel("Liquid Glass Opacity")
+        op_lbl = QLabel("Glass Opacity")
         op_lbl.setFont(make_font(12, QFont.Weight.DemiBold))
         op_top.addWidget(op_lbl)
         op_top.addStretch(1)
         self._opacity_val = QLabel("88%")
         self._opacity_val.setFont(make_font(11, QFont.Weight.Medium, mono=True))
-        self._opacity_val.setStyleSheet("color: #CBD5E1;")
+        self._opacity_val.setStyleSheet("color: #C8CDD6;")
         op_top.addWidget(self._opacity_val)
         s_lay.addLayout(op_top)
 
         self._opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self._opacity_slider.setRange(40, 100)
+        self._opacity_slider.setRange(45, 100)
         self._opacity_slider.valueChanged.connect(lambda v: self._opacity_val.setText(f"{v}%"))
         s_lay.addWidget(self._opacity_slider)
         lay.addWidget(sliders_card)
 
-        # Safety & Auditor toggles
+        # Behavior & safety toggles (completely general-purpose)
         toggles_card = QFrame()
         toggles_card.setStyleSheet(
             "QFrame {"
             "  background: rgba(255, 255, 255, 0.035);"
-            "  border: 1px solid rgba(255, 255, 255, 0.075);"
-            "  border-radius: 13px;"
+            "  border: 1px solid rgba(255, 255, 255, 0.08);"
+            "  border-radius: 12px;"
             "}"
         )
         t_lay = QVBoxLayout(toggles_card)
-        t_lay.setContentsMargins(14, 12, 14, 12)
-        t_lay.setSpacing(10)
+        t_lay.setContentsMargins(14, 11, 14, 11)
+        t_lay.setSpacing(9)
 
         self._audio_audit_chk = QCheckBox(
-            "Enable Audio-Aware Auditor (WASAPI loopback DSP check for FL Studio & DAWs)"
+            "Enable audio-aware verification (WASAPI loopback check for audio apps)"
         )
         self._audio_audit_chk.setFont(make_font(12, QFont.Weight.Normal))
         t_lay.addWidget(self._audio_audit_chk)
 
         self._destructive_pause_chk = QCheckBox(
-            "Pause and ask before destructive actions (delete, overwrite, send, terminal)"
+            "Ask for confirmation before destructive actions (delete, overwrite, send, terminal)"
         )
         self._destructive_pause_chk.setFont(make_font(12, QFont.Weight.Normal))
         t_lay.addWidget(self._destructive_pause_chk)
@@ -526,7 +529,7 @@ class SettingsDialog(LiquidGlassPanel):
         lay.addStretch(1)
         return page
 
-    # -- Tab 3: Expert Packs ------------------------------------------------
+    # -- Tab 3: Experts -----------------------------------------------------
 
     def _build_experts_tab(self) -> QWidget:
         page = QWidget()
@@ -537,32 +540,32 @@ class SettingsDialog(LiquidGlassPanel):
         inner = QWidget()
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(0, 4, 4, 4)
-        lay.setSpacing(12)
+        lay.setSpacing(11)
 
-        # Top action strip: FL Studio Bridge installer + New Expert Pack button
+        # Top action strip: New Expert Pack + FL Studio Bridge tucked cleanly here
         action_card = QFrame()
         action_card.setStyleSheet(
             "QFrame {"
             "  background: rgba(255, 255, 255, 0.035);"
             "  border: 1px solid rgba(255, 255, 255, 0.08);"
-            "  border-radius: 12px;"
+            "  border-radius: 11px;"
             "}"
         )
         ac_lay = QHBoxLayout(action_card)
-        ac_lay.setContentsMargins(12, 10, 12, 10)
+        ac_lay.setContentsMargins(11, 9, 11, 9)
         ac_lay.setSpacing(8)
 
-        fl_btn = QPushButton("  Install FL Studio Bridge")
-        fl_btn.setIcon(make_icon("music", size=14, color="#FBBF24"))
-        fl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        fl_btn.clicked.connect(self._on_install_fl_bridge)
-        ac_lay.addWidget(fl_btn)
-
-        self._new_expert_toggle_btn = QPushButton("  + New Expert Pack")
+        self._new_expert_toggle_btn = QPushButton("+ New Expert Pack")
         self._new_expert_toggle_btn.setProperty("variant", "primary")
         self._new_expert_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._new_expert_toggle_btn.clicked.connect(self._toggle_new_expert_form)
         ac_lay.addWidget(self._new_expert_toggle_btn)
+
+        fl_btn = QPushButton("  Install FL Studio Bridge")
+        fl_btn.setIcon(make_icon("music", size=13, color="#C8CDD6"))
+        fl_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        fl_btn.clicked.connect(self._on_install_fl_bridge)
+        ac_lay.addWidget(fl_btn)
 
         ac_lay.addStretch(1)
         lay.addWidget(action_card)
@@ -579,36 +582,36 @@ class SettingsDialog(LiquidGlassPanel):
         self._new_expert_form.setVisible(False)
         self._new_expert_form.setStyleSheet(
             "QFrame {"
-            "  background: rgba(56, 189, 248, 0.055);"
-            "  border: 1px solid rgba(56, 189, 248, 0.24);"
-            "  border-radius: 13px;"
+            "  background: rgba(255, 255, 255, 0.04);"
+            "  border: 1px solid rgba(255, 255, 255, 0.14);"
+            "  border-radius: 12px;"
             "}"
         )
         f_lay = QVBoxLayout(self._new_expert_form)
-        f_lay.setContentsMargins(14, 12, 14, 12)
-        f_lay.setSpacing(8)
+        f_lay.setContentsMargins(13, 11, 13, 11)
+        f_lay.setSpacing(7)
 
-        f_title = QLabel("Create Custom Expert Pack (Teach Aether Any App)")
+        f_title = QLabel("Create Custom Expert Pack")
         f_title.setFont(make_font(12, QFont.Weight.DemiBold))
-        f_title.setStyleSheet("color: #BAE6FD;")
+        f_title.setStyleSheet("color: #F4F5F7;")
         f_lay.addWidget(f_title)
 
         self._exp_name = self._add_labeled_input(f_lay, "Pack Name", "e.g. Blender 3D")
-        self._exp_desc = self._add_labeled_input(f_lay, "Description", "Short summary of what this expert knows")
+        self._exp_desc = self._add_labeled_input(f_lay, "Description", "Short summary of app capabilities")
         self._exp_procs = self._add_labeled_input(f_lay, "Processes", "e.g. blender.exe")
-        self._exp_keywords = self._add_labeled_input(f_lay, "Keywords", "e.g. blender, 3d, mesh, render")
-        self._exp_rubric = self._add_labeled_input(f_lay, "Auditor Rubric", "What the Auditor should verify")
+        self._exp_keywords = self._add_labeled_input(f_lay, "Keywords", "e.g. blender, 3d, render")
+        self._exp_rubric = self._add_labeled_input(f_lay, "Check Rubric", "What to verify on completion")
 
-        know_lbl = QLabel("Domain Playbook (Markdown)")
+        know_lbl = QLabel("Workflow Notes (Markdown)")
         know_lbl.setFont(make_font(11, QFont.Weight.Medium))
-        know_lbl.setStyleSheet("color: #9CA3B4;")
+        know_lbl.setStyleSheet("color: #8B92A0;")
         f_lay.addWidget(know_lbl)
 
         self._exp_knowledge = QPlainTextEdit()
         self._exp_knowledge.setPlaceholderText(
-            "Tips, workflows, shortcuts, and best practices injected as soft guidance..."
+            "Shortcuts, UI conventions, and workflow guidance for this app..."
         )
-        self._exp_knowledge.setFixedHeight(78)
+        self._exp_knowledge.setFixedHeight(74)
         f_lay.addWidget(self._exp_knowledge)
 
         form_btns = QHBoxLayout()
@@ -617,7 +620,7 @@ class SettingsDialog(LiquidGlassPanel):
         cancel_exp.clicked.connect(self._toggle_new_expert_form)
         form_btns.addWidget(cancel_exp)
 
-        create_exp = QPushButton("Create Expert Pack")
+        create_exp = QPushButton("Create")
         create_exp.setProperty("variant", "primary")
         create_exp.clicked.connect(self._on_create_custom_expert)
         form_btns.addWidget(create_exp)
@@ -649,9 +652,9 @@ class SettingsDialog(LiquidGlassPanel):
         row = QHBoxLayout()
         row.setSpacing(8)
         lbl = QLabel(label)
-        lbl.setFixedWidth(92)
+        lbl.setFixedWidth(88)
         lbl.setFont(make_font(11, QFont.Weight.Medium))
-        lbl.setStyleSheet("color: #9CA3B4;")
+        lbl.setStyleSheet("color: #8B92A0;")
         row.addWidget(lbl)
 
         edit = QLineEdit()
@@ -666,10 +669,10 @@ class SettingsDialog(LiquidGlassPanel):
             if i == index:
                 btn.setStyleSheet(
                     "QPushButton {"
-                    "  background: rgba(255, 255, 255, 0.11);"
-                    "  border: 1px solid rgba(255, 255, 255, 0.16);"
-                    "  border-radius: 8px;"
-                    "  color: #F4F6FA;"
+                    "  background: rgba(255, 255, 255, 0.12);"
+                    "  border: 1px solid rgba(255, 255, 255, 0.15);"
+                    "  border-radius: 7px;"
+                    "  color: #F4F5F7;"
                     "  font-weight: 600;"
                     "}"
                 )
@@ -678,10 +681,10 @@ class SettingsDialog(LiquidGlassPanel):
                     "QPushButton {"
                     "  background: transparent;"
                     "  border: 1px solid transparent;"
-                    "  border-radius: 8px;"
-                    "  color: #8C95A8;"
+                    "  border-radius: 7px;"
+                    "  color: #8B92A0;"
                     "}"
-                    "QPushButton:hover { color: #E2E8F0; }"
+                    "QPushButton:hover { color: #E5E7EB; }"
                 )
 
     # -- Public Data Loading ------------------------------------------------
@@ -699,21 +702,22 @@ class SettingsDialog(LiquidGlassPanel):
         if experts is not None:
             self._experts = list(experts)
 
-        # Tab 1
+        # Tab 1: API Keys
         self._rebuild_key_rows()
         self._worker_models_edit.setText(", ".join(self._config.worker_models))
         self._planner_models_edit.setText(", ".join(self._config.planner_models))
         self._auditor_models_edit.setText(", ".join(self._config.auditor_models))
         self._computer_use_chk.setChecked(self._config.use_native_computer_use)
 
-        # Tab 2
+        # Tab 2: General
         self._max_cursors_slider.setValue(self._config.max_cursors)
-        self._idle_slider.setValue(self._config.min_idle_dock_ms)
+        clamped_idle = max(self._idle_slider.minimum(), min(self._idle_slider.maximum(), self._config.min_idle_dock_ms))
+        self._idle_slider.setValue(clamped_idle)
         self._opacity_slider.setValue(int(round(self._config.dock_opacity * 100)))
         self._audio_audit_chk.setChecked(self._config.enable_audio_audit)
         self._destructive_pause_chk.setChecked(self._config.require_approval_for_destructive)
 
-        # Tab 3
+        # Tab 3: Experts
         self._rebuild_expert_rows()
 
     def show_centered(self) -> None:
@@ -738,9 +742,9 @@ class SettingsDialog(LiquidGlassPanel):
                 w.deleteLater()
 
         if not self._key_entries:
-            empty = QLabel("No API keys configured yet. Add 1–5 free Google AI Studio keys below.")
+            empty = QLabel("No API keys saved yet. Paste an AQ... or AIza... Google AI Studio key below.")
             empty.setFont(make_font(12, QFont.Weight.Normal))
-            empty.setStyleSheet("color: #646C7E; padding: 6px 2px;")
+            empty.setStyleSheet("color: #626873; padding: 4px 2px;")
             self._keys_container.addWidget(empty)
             return
 
@@ -749,12 +753,12 @@ class SettingsDialog(LiquidGlassPanel):
             row.setStyleSheet(
                 "QFrame {"
                 "  background: rgba(255, 255, 255, 0.04);"
-                "  border: 1px solid rgba(255, 255, 255, 0.075);"
+                "  border: 1px solid rgba(255, 255, 255, 0.08);"
                 "  border-radius: 10px;"
                 "}"
             )
             r_lay = QHBoxLayout(row)
-            r_lay.setContentsMargins(10, 7, 10, 7)
+            r_lay.setContentsMargins(10, 6, 8, 6)
             r_lay.setSpacing(8)
 
             chk = QCheckBox()
@@ -762,14 +766,14 @@ class SettingsDialog(LiquidGlassPanel):
             chk.toggled.connect(lambda checked, i=idx: self._toggle_key_enabled(i, checked))
             r_lay.addWidget(chk)
 
-            lbl = QLabel(entry.label or f"Project {idx + 1}")
+            lbl = QLabel(entry.label or f"Key {idx + 1}")
             lbl.setFont(make_font(12, QFont.Weight.DemiBold))
-            lbl.setMinimumWidth(96)
+            lbl.setMinimumWidth(84)
             r_lay.addWidget(lbl)
 
             masked = QLabel(mask_key(entry.key))
             masked.setProperty("mono", True)
-            masked.setStyleSheet("color: #9CA3B4;")
+            masked.setStyleSheet("color: #9A9FA8;")
             r_lay.addWidget(masked)
 
             status_info = self._key_status.get(idx)
@@ -779,16 +783,16 @@ class SettingsDialog(LiquidGlassPanel):
                 ok, msg = status_info
                 if ok is None:
                     status_lbl.setText("Testing…")
-                    status_lbl.setStyleSheet("color: #9CA3B4;")
+                    status_lbl.setStyleSheet("color: #9A9FA8;")
                 elif ok:
                     status_lbl.setText(f"✓ {msg}")
                     status_lbl.setStyleSheet("color: #34D399;")
                 else:
                     status_lbl.setText(f"✕ {msg}")
-                    status_lbl.setStyleSheet("color: #F87171;")
+                    status_lbl.setStyleSheet("color: #EF4444;")
             r_lay.addWidget(status_lbl, 1)
 
-            test_btn = QPushButton("Test Key")
+            test_btn = QPushButton("Test")
             test_btn.setFixedHeight(25)
             test_btn.setFont(make_font(11, QFont.Weight.Medium))
             test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -796,7 +800,7 @@ class SettingsDialog(LiquidGlassPanel):
             r_lay.addWidget(test_btn)
 
             del_btn = QPushButton()
-            del_btn.setIcon(make_icon("trash", size=13, color="#9CA3B4"))
+            del_btn.setIcon(make_icon("trash", size=13, color="#8B92A0"))
             del_btn.setIconSize(QSize(13, 13))
             del_btn.setFixedSize(26, 26)
             del_btn.setProperty("variant", "ghost")
@@ -814,7 +818,7 @@ class SettingsDialog(LiquidGlassPanel):
         raw_key = self._new_key_secret.text().strip()
         if not raw_key:
             return
-        label = self._new_key_label.text().strip() or f"Project {len(self._key_entries) + 1}"
+        label = self._new_key_label.text().strip() or f"Key {len(self._key_entries) + 1}"
         self._key_entries.append(
             ApiKeyEntry(
                 label=label,
@@ -877,14 +881,14 @@ class SettingsDialog(LiquidGlassPanel):
             ExpertPackInfo(
                 id="general_windows",
                 name="General Windows",
-                description="Autonomous Windows 11 desktop navigation, Start search, window snapping, and safe actions.",
+                description="Autonomous Windows 11 desktop navigation, app launch, window management, and safe actions.",
                 process_matchers=["explorer.exe"],
                 enabled="general_windows" not in self._config.disabled_experts,
             ),
             ExpertPackInfo(
                 id="fl_studio",
                 name="FL Studio",
-                description="Pro beatmaking & mixing pack with scale-locked MIDI generation, MIDI bridge, and audio auditor.",
+                description="Beatmaking & mixing pack with scale-locked MIDI generation, MIDI bridge, and audio verification.",
                 process_matchers=["FL64.exe", "FL.exe"],
                 enabled="fl_studio" not in self._config.disabled_experts,
             ),
@@ -894,13 +898,13 @@ class SettingsDialog(LiquidGlassPanel):
             card = QFrame()
             card.setStyleSheet(
                 "QFrame {"
-                "  background: rgba(255, 255, 255, 0.038);"
-                "  border: 1px solid rgba(255, 255, 255, 0.075);"
-                "  border-radius: 12px;"
+                "  background: rgba(255, 255, 255, 0.035);"
+                "  border: 1px solid rgba(255, 255, 255, 0.08);"
+                "  border-radius: 11px;"
                 "}"
             )
             c_lay = QVBoxLayout(card)
-            c_lay.setContentsMargins(12, 10, 12, 10)
+            c_lay.setContentsMargins(12, 9, 12, 9)
             c_lay.setSpacing(4)
 
             top = QHBoxLayout()
@@ -917,7 +921,7 @@ class SettingsDialog(LiquidGlassPanel):
                 proc.setProperty("mono", True)
                 proc.setStyleSheet(
                     "background: rgba(255, 255, 255, 0.06);"
-                    "border-radius: 6px; padding: 2px 7px; color: #9CA3B4;"
+                    "border-radius: 5px; padding: 2px 6px; color: #8B92A0;"
                 )
                 top.addWidget(proc)
             c_lay.addLayout(top)
@@ -926,7 +930,7 @@ class SettingsDialog(LiquidGlassPanel):
                 desc = QLabel(pack.description)
                 desc.setWordWrap(True)
                 desc.setFont(make_font(11, QFont.Weight.Normal))
-                desc.setStyleSheet("color: #9CA3B4; padding-left: 24px;")
+                desc.setStyleSheet("color: #8B92A0; padding-left: 23px;")
                 c_lay.addWidget(desc)
 
             self._experts_container.addWidget(card)
@@ -948,7 +952,7 @@ class SettingsDialog(LiquidGlassPanel):
     def _on_create_custom_expert(self) -> None:
         name = self._exp_name.text().strip()
         if not name:
-            self._show_expert_feedback("Please enter a Pack Name first.", ok=False)
+            self._show_expert_feedback("Enter a Pack Name first.", ok=False)
             return
 
         pack_id = "".join(ch.lower() if ch.isalnum() else "_" for ch in name).strip("_") or "custom_pack"
@@ -993,11 +997,11 @@ class SettingsDialog(LiquidGlassPanel):
         self._exp_knowledge.clear()
         self._new_expert_form.setVisible(False)
         self._rebuild_expert_rows()
-        self._show_expert_feedback(f"Created custom Expert Pack '{name}'.", ok=True)
+        self._show_expert_feedback(f"Created Expert Pack '{name}'.", ok=True)
 
     def _show_expert_feedback(self, message: str, *, ok: bool = True) -> None:
         self._expert_feedback.setText(message)
-        self._expert_feedback.setStyleSheet(f"color: {'#34D399' if ok else '#F87171'};")
+        self._expert_feedback.setStyleSheet(f"color: {'#34D399' if ok else '#EF4444'};")
         self._expert_feedback.setVisible(True)
 
     # -- Save & Close -------------------------------------------------------

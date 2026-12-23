@@ -1,12 +1,12 @@
-"""Command-line entrypoint for Aether (`python -m aether`).
+"""Entrypoint for Aether (`Aether.exe` and `python -m aether`).
 
 Supports:
-- Default GUI boot (right-side liquid resting dock, click-through 60fps overlay,
-  bottom-center command bar, tray icon, and Win32 safety hooks).
-- `--demo`: Auto-launch the zero-API-key `1 -> 5 -> 1` right-dock cursor choreography demo.
+- Default GUI launch: boots straight into the floating Liquid Chatbox and
+  right-side Cursor Dock with zero terminal/CLI clutter.
 - `--prompt "..."`: Start executing a desktop goal immediately on launch.
-- `--headless`: Run `SwarmOrchestrator` without Qt GUI (for CI, debugging, or scripts).
-- `--install-fl-bridge`: Run the 1-click FL Studio MIDI + Piano Roll script installer and exit.
+- `--headless --prompt "..."`: Run `SwarmOrchestrator` without the Qt6 GUI.
+- `--install-fl-bridge`: Run the 1-click FL Studio MIDI & Piano Roll bridge
+  script installer and exit.
 - `--version`: Print version and exit.
 """
 
@@ -14,24 +14,60 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import io
 import logging
+import multiprocessing
+import os
 import sys
+from logging.handlers import RotatingFileHandler
 from typing import Any
 
 from aether import __app_name__, __version__
-from aether.config import load_config
+from aether.config import get_config_dir, load_config
 from aether.models import SwarmEvent
 
 
-def _configure_logging(debug: bool = False) -> None:
+def _ensure_stdio_streams() -> None:
+    """Guard against `sys.stdout`/`sys.stderr` being None in windowed Windows `.exe` builds."""
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+
+
+def _configure_logging(debug: bool = False, *, console: bool = False) -> None:
+    """Configure clean logging — file-backed in GUI/frozen mode, minimal in CLI mode."""
     level = logging.DEBUG if debug else logging.INFO
+    handlers: list[logging.Handler] = []
+
+    if console or debug:
+        stream = sys.stderr if isinstance(sys.stderr, io.IOBase) else None
+        if stream is not None:
+            handlers.append(logging.StreamHandler(stream))
+
+    try:
+        log_dir = get_config_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            log_dir / "aether.log",
+            maxBytes=2 * 1024 * 1024,
+            backupCount=2,
+            encoding="utf-8",
+        )
+        handlers.append(file_handler)
+    except OSError:
+        if not handlers:
+            handlers.append(logging.NullHandler())
+
     logging.basicConfig(
         level=level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         datefmt="%H:%M:%S",
+        handlers=handlers,
+        force=True,
     )
-    # Silence overly noisy third-party HTTP debug loggers so credentials/headers never leak
-    for noisy in ("httpx", "httpcore", "urllib3", "google.genai"):
+    # Silence noisy HTTP/SDK loggers so credentials/headers never leak
+    for noisy in ("httpx", "httpcore", "urllib3", "google.genai", "aiohttp"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -39,26 +75,20 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="aether",
         description=(
-            "Aether — Liquid-translucent Windows 11 multi-cursor autonomous desktop AI "
-            "(Elastic 1 -> N -> 1 scaling · Free-tier Gemini pool · Pluggable Expert Packs)."
+            "Aether — Liquid-translucent Windows 11 multi-cursor autonomous desktop AI."
         ),
-    )
-    parser.add_argument(
-        "--demo",
-        action="store_true",
-        help="Run the built-in zero-API-key 1 -> 5 -> 1 right-dock cursor choreography demo.",
     )
     parser.add_argument(
         "--prompt",
         type=str,
         default=None,
         metavar="GOAL",
-        help="Immediately start executing a goal after launch.",
+        help="Immediately start executing a desktop goal after launch.",
     )
     parser.add_argument(
         "--headless",
         action="store_true",
-        help="Run SwarmOrchestrator without the Qt6 GUI (great for debugging, CI, or CLI runs).",
+        help="Run SwarmOrchestrator without the Qt6 GUI (requires --prompt).",
     )
     parser.add_argument(
         "--install-fl-bridge",
@@ -130,12 +160,8 @@ def _run_install_fl_bridge(fl_dir: str | None) -> int:
     return 1
 
 
-async def _run_headless_async(
-    *,
-    demo: bool,
-    prompt: str | None,
-) -> int:
-    """Run `SwarmOrchestrator` directly in asyncio with structured terminal output."""
+async def _run_headless_async(prompt: str) -> int:
+    """Run `SwarmOrchestrator` directly in asyncio with concise terminal output."""
     from aether.core.orchestrator import SwarmOrchestrator
 
     cfg = load_config()
@@ -167,15 +193,6 @@ async def _run_headless_async(
             ]
             suffix = f" | running: {', '.join(running)}" if running else ""
             print(f"[PLAN rev={p.get('board_rev', 0)}] {done}/{len(tasks)} done{suffix}", flush=True)
-        elif kind == "cursor_update":
-            cursors = p.get("cursors") or []
-            active = [
-                f"{c.get('name')}({_enum_str(c.get('state'))})"
-                for c in cursors
-                if _enum_str(c.get("state")) != "docked"
-            ]
-            if active:
-                print(f"[CURSORS] {', '.join(active)}", flush=True)
         elif kind == "error":
             print(f"[ERROR] {p.get('message', '')}", file=sys.stderr, flush=True)
         elif kind == "finished":
@@ -187,15 +204,7 @@ async def _run_headless_async(
 
     orchestrator = SwarmOrchestrator(config=cfg, event_callback=_on_event)
     try:
-        if demo or not prompt:
-            if not demo and not prompt:
-                print(
-                    f"[{__app_name__}] Headless mode without --prompt: running choreography demo.",
-                    flush=True,
-                )
-            await orchestrator.run_choreography_demo()
-        else:
-            await orchestrator.start_goal(prompt)
+        await orchestrator.start_goal(prompt)
     except KeyboardInterrupt:
         print("\n[Aether] Interrupted — triggering emergency stop.", flush=True)
         orchestrator.emergency_stop()
@@ -208,6 +217,9 @@ async def _run_headless_async(
 
 
 def main(argv: list[str] | None = None) -> int:
+    multiprocessing.freeze_support()
+    _ensure_stdio_streams()
+
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -215,14 +227,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{__app_name__} {__version__}")
         return 0
 
-    _configure_logging(debug=args.debug)
+    is_console_mode = bool(args.headless or args.install_fl_bridge or args.debug)
+    _configure_logging(debug=args.debug, console=is_console_mode)
 
     if args.install_fl_bridge:
         return _run_install_fl_bridge(args.fl_dir)
 
     if args.headless:
+        prompt = (args.prompt or "").strip()
+        if not prompt:
+            print(
+                "Error: --headless requires --prompt \"<goal>\".",
+                file=sys.stderr,
+            )
+            return 2
         try:
-            return asyncio.run(_run_headless_async(demo=args.demo, prompt=args.prompt))
+            return asyncio.run(_run_headless_async(prompt=prompt))
         except KeyboardInterrupt:
             return 130
 
@@ -233,10 +253,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from aether.app import run_gui
 
-    return run_gui(
-        auto_demo=bool(args.demo),
-        initial_prompt=args.prompt,
-    )
+    return run_gui(initial_prompt=args.prompt)
 
 
 if __name__ == "__main__":

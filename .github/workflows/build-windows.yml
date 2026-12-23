@@ -1,0 +1,121 @@
+name: Build Windows Aether.exe
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build & Release Windows x64
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install runtime, test, and build dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install -r requirements.txt
+          python -m pip install "pytest>=8.0.0" "pytest-asyncio>=0.23.0" "pyinstaller>=6.10.0"
+
+      - name: Run automated test suite on Windows
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python -m compileall -q aether
+          pytest -v
+
+      - name: Build standalone Aether.exe (onefile)
+        shell: pwsh
+        env:
+          AETHER_ONEFILE: "1"
+        run: |
+          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
+          python -m PyInstaller --clean --noconfirm Aether.spec
+          if (-not (Test-Path "dist\Aether.exe")) {
+            throw "Expected dist\Aether.exe was not produced!"
+          }
+          Copy-Item "dist\Aether.exe" "release_assets\Aether.exe" -Force
+          $sizeMB = [math]::Round((Get-Item "release_assets\Aether.exe").Length / 1MB, 2)
+          Write-Host "Built standalone release_assets\Aether.exe ($sizeMB MB)"
+
+      - name: Build fast-startup Aether-Windows-x64.zip (onedir)
+        shell: pwsh
+        env:
+          AETHER_ONEFILE: "0"
+        run: |
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, dist
+          python -m PyInstaller --clean --noconfirm Aether.spec
+          if (-not (Test-Path "dist\Aether\Aether.exe")) {
+            throw "Expected dist\Aether\Aether.exe was not produced!"
+          }
+          Compress-Archive -Path "dist\Aether\*" -DestinationPath "release_assets\Aether-Windows-x64.zip" -Force
+          $sizeMB = [math]::Round((Get-Item "release_assets\Aether-Windows-x64.zip").Length / 1MB, 2)
+          Write-Host "Built fast-startup release_assets\Aether-Windows-x64.zip ($sizeMB MB)"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aether-Windows-x64
+          path: |
+            release_assets/Aether.exe
+            release_assets/Aether-Windows-x64.zip
+          retention-days: 30
+
+      - name: Resolve release metadata
+        id: release_meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+            $name = "Aether $tag (Windows 11)"
+          } else {
+            $tag = "v2-latest"
+            $name = "Aether v2 Latest (Windows 11)"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release with direct Aether.exe download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.release_meta.outputs.name }}
+          make_latest: true
+          body: |
+            ## Aether for Windows 11 (x64)
+
+            **Zero Python. Zero terminal. Download and double-click.**
+
+            ### Downloads
+            - **`Aether.exe`** — Single standalone executable. Download and double-click anywhere.
+            - **`Aether-Windows-x64.zip`** — Pre-extracted folder build for the fastest startup (`<1.5s`). Unzip and run `Aether.exe`.
+
+            ### Quick Start
+            1. Launch `Aether.exe` — the translucent liquid-glass Chatbox and Right-Side Cursor Dock open immediately.
+            2. Paste a free [Google AI Studio](https://aistudio.google.com/apikey) API key (`AQ.*` or `AIza*`) directly into the chatbox bar and click **Save**.
+            3. Type anything you want Aether to do on your desktop. Press **`Esc ×2`** anytime for instant emergency stop and full mouse control.
+          files: |
+            release_assets/Aether.exe
+            release_assets/Aether-Windows-x64.zip

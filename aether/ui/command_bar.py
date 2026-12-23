@@ -1,11 +1,17 @@
-"""Floating bottom-center minimal liquid translucent Command Bar (`LiquidCommandBar`).
+"""Minimal obsidian liquid-glass Chatbox (`LiquidCommandBar` / `LiquidChatBox`).
 
-Summonable via `Ctrl+Space` or clicking the right-side dock. Provides:
-- Single sleek text input that starts a new goal when idle OR seamlessly injects
-  live mid-run steering instructions while Aether is already working.
-- Ultra-minimal controls row: segmented Effort (`Fast` / `Bal` / `Deep`) & Pace
-  (`Calm` / `Smooth` / `Turbo`) pills, clickable 1-line live task ticker expanding
-  into a minimal Live DAG & activity drawer, Demo trigger, Pause/Stop, and Settings.
+The first surface the user sees on launch: a sleek, compact, draggable `460px`
+frosted obsidian liquid-glass chat window anchored near bottom-center:
+- Minimal `36px` top bar: `Aether` wordmark + live status dot + Settings, Hide (`—`),
+  and Quit (`×` -> `quit_requested`).
+- Zero-friction inline API key bar (visible ONLY when no API keys are configured):
+  paste any Google AI Studio `AQ.*` or `AIza*` key and click Save (`quick_key_submitted`).
+- Clean minimal live chat & execution feed: collapsed (`0px`) before the first message,
+  auto-expands cleanly up to `240px` once a conversation begins, showing user prompts
+  as right-aligned glass bubbles and Aether's live plan steps + summaries on the left.
+- Clean bottom composer: general-purpose `"What should Aether do?"` prompt, Send (`↑`)
+  / Stop square button, 3-mode Pace selector (`Calm` · `Fast` · `Skydive`), Pause
+  button when running, and subtle `Esc ×2 stop` hint. Zero Demo buttons!
 """
 
 from __future__ import annotations
@@ -16,6 +22,7 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     QSize,
     Qt,
+    QTimer,
     Signal,
 )
 from PySide6.QtGui import QFont, QGuiApplication, QKeyEvent
@@ -43,22 +50,23 @@ from aether.models import (
 from aether.ui.icons import make_icon, render_svg_pixmap
 from aether.ui.theme import LiquidGlassPanel, TOKENS, make_font
 
-_BAR_WIDTH = 650
-_BOTTOM_MARGIN = 34
+_CHAT_WIDTH = 460
+_BOTTOM_MARGIN = 32
+_FEED_MAX_HEIGHT = 240
 
 _STATUS_DOT_COLORS: dict[TaskStatus, str] = {
-    TaskStatus.PENDING: "#646C7E",
-    TaskStatus.READY: "#94A3B8",
-    TaskStatus.RUNNING: "#38BDF8",
+    TaskStatus.PENDING: "#525866",
+    TaskStatus.READY: "#8B92A0",
+    TaskStatus.RUNNING: "#5AC8FA",
     TaskStatus.AUDIT_PENDING: "#A78BFA",
     TaskStatus.DONE: "#34D399",
-    TaskStatus.FAILED: "#F87171",
-    TaskStatus.CANCELLED: "#475569",
+    TaskStatus.FAILED: "#EF4444",
+    TaskStatus.CANCELLED: "#4B5260",
 }
 
 
-class _SegmentedPill(QFrame):
-    """Ultra-minimal frosted segmented pill selector."""
+class _PaceSegmented(QFrame):
+    """Minimal monochrome 3-mode Pace selector (`Calm` · `Fast` · `Skydive`)."""
 
     changed = Signal(object)
 
@@ -66,14 +74,14 @@ class _SegmentedPill(QFrame):
         super().__init__(parent)
         self._options = options
         self._buttons: dict[object, QPushButton] = {}
-        self._value = options[0][1]
+        self._value = options[-1][1]
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         self.setStyleSheet(
             "QFrame {"
-            "  background: rgba(255, 255, 255, 0.045);"
+            "  background: rgba(255, 255, 255, 0.04);"
             "  border: 1px solid rgba(255, 255, 255, 0.08);"
-            "  border-radius: 9px;"
+            "  border-radius: 8px;"
             "}"
         )
         lay = QHBoxLayout(self)
@@ -117,11 +125,11 @@ class _SegmentedPill(QFrame):
             if active:
                 btn.setStyleSheet(
                     "QPushButton {"
-                    "  background: rgba(56, 189, 248, 0.22);"
-                    "  border: 1px solid rgba(56, 189, 248, 0.42);"
-                    "  border-radius: 7px;"
-                    "  padding: 0 8px;"
-                    "  color: #F0F9FF;"
+                    "  background: rgba(255, 255, 255, 0.14);"
+                    "  border: 1px solid rgba(255, 255, 255, 0.16);"
+                    "  border-radius: 6px;"
+                    "  padding: 0 9px;"
+                    "  color: #F4F5F7;"
                     "  font-weight: 600;"
                     "}"
                 )
@@ -130,42 +138,44 @@ class _SegmentedPill(QFrame):
                     "QPushButton {"
                     "  background: transparent;"
                     "  border: 1px solid transparent;"
-                    "  border-radius: 7px;"
-                    "  padding: 0 8px;"
-                    "  color: #8C95A8;"
+                    "  border-radius: 6px;"
+                    "  padding: 0 9px;"
+                    "  color: #7D8492;"
                     "}"
                     "QPushButton:hover {"
-                    "  color: #E2E8F0;"
+                    "  color: #D6DBE4;"
                     "  background: rgba(255, 255, 255, 0.05);"
                     "}"
                 )
 
 
 class LiquidCommandBar(LiquidGlassPanel):
-    """Floating bottom-center liquid translucent command & live-steering pill."""
+    """Super-premium minimal obsidian liquid-glass desktop chatbox."""
 
     goal_submitted = Signal(str)
     steer_submitted = Signal(str)
-    effort_changed = Signal(object)       # ModelEffort
-    pace_changed = Signal(object)         # ActionPace
+    quick_key_submitted = Signal(str)
+    effort_changed = Signal(object)         # ModelEffort
+    pace_changed = Signal(object)           # ActionPace
     speed_changed = Signal(object, object)  # (ModelEffort, ActionPace)
-    demo_requested = Signal()
     pause_requested = Signal()
     resume_requested = Signal()
     stop_requested = Signal()
     settings_requested = Signal()
+    hide_requested = Signal()
+    quit_requested = Signal()
     safety_decided = Signal(str, bool)
 
     def __init__(
         self,
         *,
         effort: ModelEffort = ModelEffort.BALANCED,
-        pace: ActionPace = ActionPace.SMOOTH,
+        pace: ActionPace = ActionPace.TURBO,
         opacity: float = 0.88,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(
-            radius=22.0,
+            radius=20.0,
             backdrop=TOKENS["dwm.acrylic"],
             opacity=opacity,
             exclude_from_capture=True,
@@ -176,18 +186,25 @@ class LiquidCommandBar(LiquidGlassPanel):
             parent=parent,
         )
         self.setObjectName("LiquidCommandBar")
-        self.setFixedWidth(_BAR_WIDTH)
+        self.setFixedWidth(_CHAT_WIDTH)
 
         self._run_state: str = "idle"
         self._status_detail: str = ""
         self._effort: ModelEffort = effort
         self._pace: ActionPace = pace
         self._plan: TaskPlan | None = None
-        self._logs: list[tuple[str, str, str]] = []
-        self._drawer_open: bool = False
         self._has_api_keys: bool = True
         self._active_cursors_count: int = 0
+        self._user_moved: bool = False
         self._anim: QPropertyAnimation | None = None
+
+        # Live chat history entries + in-place updating plan card
+        self._feed_has_items: bool = False
+        self._plan_card: QFrame | None = None
+        self._plan_card_rows: QVBoxLayout | None = None
+        self._plan_card_title: QLabel | None = None
+        self._last_plan_goal: str = ""
+        self._last_assistant_msg: str = ""
 
         self._build_ui()
         self._refresh_state_ui()
@@ -197,230 +214,227 @@ class LiquidCommandBar(LiquidGlassPanel):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 10)
+        root.setContentsMargins(14, 8, 14, 12)
         root.setSpacing(8)
 
-        # 1. Expandable Minimal Live DAG / Activity Drawer (hidden until ticker clicked)
-        self._drawer = QFrame()
-        self._drawer.setVisible(False)
-        self._drawer.setStyleSheet(
+        # 1. Minimal Top Bar (36px)
+        top_bar = QWidget()
+        top_bar.setFixedHeight(36)
+        top_bar.setStyleSheet("background: transparent;")
+        top_lay = QHBoxLayout(top_bar)
+        top_lay.setContentsMargins(2, 0, 0, 0)
+        top_lay.setSpacing(7)
+
+        glyph = QLabel()
+        glyph.setFixedSize(16, 16)
+        glyph.setPixmap(render_svg_pixmap("cursor", size=14, color="#E5E7EB", stroke_width=1.8))
+        top_lay.addWidget(glyph)
+
+        wordmark = QLabel("Aether")
+        wordmark.setFont(make_font(13, QFont.Weight.DemiBold))
+        wordmark.setStyleSheet("color: #F4F5F7;")
+        top_lay.addWidget(wordmark)
+
+        self._status_dot = QLabel("●")
+        self._status_dot.setStyleSheet("color: #34D399; font-size: 8px; padding-top: 1px;")
+        top_lay.addWidget(self._status_dot)
+
+        self._status_lbl = QLabel("Ready")
+        self._status_lbl.setFont(make_font(11, QFont.Weight.Normal))
+        self._status_lbl.setStyleSheet("color: #8B92A0;")
+        top_lay.addWidget(self._status_lbl, 1)
+
+        self._settings_btn = self._make_top_btn("sliders", "Settings", "#9A9FA8")
+        self._settings_btn.clicked.connect(self.settings_requested.emit)
+        top_lay.addWidget(self._settings_btn)
+
+        self._hide_btn = self._make_top_btn("minus", "Hide to Dock (Esc)", "#9A9FA8")
+        self._hide_btn.clicked.connect(self._on_hide_clicked)
+        top_lay.addWidget(self._hide_btn)
+
+        self._quit_btn = self._make_top_btn("x", "Quit Aether", "#9A9FA8", danger_hover=True)
+        self._quit_btn.clicked.connect(self.quit_requested.emit)
+        top_lay.addWidget(self._quit_btn)
+
+        root.addWidget(top_bar)
+
+        # 2. Zero-Friction Inline API Key Bar (visible ONLY when no API keys configured)
+        self._key_bar = QFrame()
+        self._key_bar.setVisible(False)
+        self._key_bar.setStyleSheet(
             "QFrame {"
-            "  background: rgba(255, 255, 255, 0.032);"
-            "  border: 1px solid rgba(255, 255, 255, 0.065);"
+            "  background: rgba(255, 255, 255, 0.045);"
+            "  border: 1px solid rgba(255, 255, 255, 0.10);"
+            "  border-radius: 11px;"
+            "}"
+        )
+        kb_lay = QHBoxLayout(self._key_bar)
+        kb_lay.setContentsMargins(10, 6, 6, 6)
+        kb_lay.setSpacing(7)
+
+        key_ico = QLabel()
+        key_ico.setFixedSize(15, 15)
+        key_ico.setPixmap(render_svg_pixmap("key", size=14, color="#9A9FA8"))
+        kb_lay.addWidget(key_ico)
+
+        self._quick_key_input = QLineEdit()
+        self._quick_key_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self._quick_key_input.setFont(make_font(12, QFont.Weight.Normal))
+        self._quick_key_input.setPlaceholderText("Paste Google AI Studio API key...")
+        self._quick_key_input.setStyleSheet(
+            "QLineEdit {"
+            "  background: transparent;"
+            "  border: none;"
+            "  padding: 2px 2px;"
+            "  color: #F4F5F7;"
+            "}"
+        )
+        self._quick_key_input.returnPressed.connect(self._on_quick_key_save)
+        kb_lay.addWidget(self._quick_key_input, 1)
+
+        self._quick_key_btn = QPushButton("Save")
+        self._quick_key_btn.setProperty("variant", "primary")
+        self._quick_key_btn.setFixedHeight(26)
+        self._quick_key_btn.setMinimumWidth(54)
+        self._quick_key_btn.setFont(make_font(11, QFont.Weight.DemiBold))
+        self._quick_key_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._quick_key_btn.clicked.connect(self._on_quick_key_save)
+        kb_lay.addWidget(self._quick_key_btn)
+
+        root.addWidget(self._key_bar)
+
+        # 3. Clean Minimal Live Chat & Execution Feed (0px collapsed before first message)
+        self._feed_scroll = QScrollArea()
+        self._feed_scroll.setVisible(False)
+        self._feed_scroll.setWidgetResizable(True)
+        self._feed_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._feed_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._feed_scroll.setMaximumHeight(_FEED_MAX_HEIGHT)
+        self._feed_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        self._feed_container = QWidget()
+        self._feed_container.setStyleSheet("background: transparent;")
+        self._feed_layout = QVBoxLayout(self._feed_container)
+        self._feed_layout.setContentsMargins(0, 2, 2, 4)
+        self._feed_layout.setSpacing(8)
+        self._feed_layout.addStretch(1)
+        self._feed_scroll.setWidget(self._feed_container)
+
+        root.addWidget(self._feed_scroll)
+
+        # 4. Clean Bottom Composer
+        composer = QFrame()
+        composer.setStyleSheet(
+            "QFrame {"
+            "  background: rgba(255, 255, 255, 0.048);"
+            "  border: 1px solid rgba(255, 255, 255, 0.10);"
             "  border-radius: 14px;"
             "}"
         )
-        drawer_lay = QVBoxLayout(self._drawer)
-        drawer_lay.setContentsMargins(12, 10, 12, 10)
-        drawer_lay.setSpacing(6)
-
-        self._drawer_header = QLabel("Live Task Graph")
-        self._drawer_header.setFont(make_font(11, QFont.Weight.DemiBold))
-        self._drawer_header.setStyleSheet("color: #9CA3B4;")
-        drawer_lay.addWidget(self._drawer_header)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setMaximumHeight(168)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setStyleSheet("background: transparent;")
-
-        self._drawer_content = QWidget()
-        self._drawer_content.setStyleSheet("background: transparent;")
-        self._drawer_rows = QVBoxLayout(self._drawer_content)
-        self._drawer_rows.setContentsMargins(0, 0, 0, 0)
-        self._drawer_rows.setSpacing(5)
-        scroll.setWidget(self._drawer_content)
-        drawer_lay.addWidget(scroll)
-
-        root.addWidget(self._drawer)
-
-        # 2. Optional subtle zero-key onboarding hint (hidden once keys configured)
-        self._nokey_strip = QFrame()
-        self._nokey_strip.setVisible(False)
-        self._nokey_strip.setStyleSheet(
-            "QFrame {"
-            "  background: rgba(56, 189, 248, 0.08);"
-            "  border: 1px solid rgba(56, 189, 248, 0.22);"
-            "  border-radius: 10px;"
-            "}"
-        )
-        nk_lay = QHBoxLayout(self._nokey_strip)
-        nk_lay.setContentsMargins(10, 5, 8, 5)
-        nk_lay.setSpacing(8)
-        nk_lbl = QLabel("Add a free Google AI Studio key in Settings to run live — or try Demo.")
-        nk_lbl.setFont(make_font(11, QFont.Weight.Normal))
-        nk_lbl.setStyleSheet("color: #BAE6FD;")
-        nk_lay.addWidget(nk_lbl, 1)
-
-        nk_btn = QPushButton("Add Key")
-        nk_btn.setProperty("variant", "primary")
-        nk_btn.setFixedHeight(22)
-        nk_btn.setFont(make_font(11, QFont.Weight.DemiBold))
-        nk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        nk_btn.clicked.connect(self.settings_requested.emit)
-        nk_lay.addWidget(nk_btn)
-        root.addWidget(self._nokey_strip)
-
-        # 3. Single Sleek Input Row
-        input_row = QHBoxLayout()
-        input_row.setSpacing(10)
-
-        self._glyph_lbl = QLabel()
-        self._glyph_lbl.setFixedSize(20, 20)
-        self._glyph_lbl.setPixmap(render_svg_pixmap("sparkles", size=18, color=TOKENS["accent.primary"]))
-        input_row.addWidget(self._glyph_lbl)
-
-        self._steer_badge = QLabel("STEER")
-        self._steer_badge.setVisible(False)
-        self._steer_badge.setFont(make_font(10, QFont.Weight.DemiBold, mono=True))
-        self._steer_badge.setStyleSheet(
-            "background: rgba(56, 189, 248, 0.18);"
-            "border: 1px solid rgba(56, 189, 248, 0.42);"
-            "border-radius: 6px;"
-            "padding: 2px 6px;"
-            "color: #7DD3FC;"
-        )
-        input_row.addWidget(self._steer_badge)
+        comp_lay = QHBoxLayout(composer)
+        comp_lay.setContentsMargins(12, 6, 6, 6)
+        comp_lay.setSpacing(8)
 
         self._input = QLineEdit()
-        self._input.setFont(make_font(14, QFont.Weight.Normal))
-        self._input.setPlaceholderText(
-            "Ask Aether anything... e.g., Make a dark 140 BPM trap beat in FL Studio"
-        )
+        self._input.setFont(make_font(13, QFont.Weight.Normal))
+        self._input.setPlaceholderText("What should Aether do?")
         self._input.setStyleSheet(
             "QLineEdit {"
             "  background: transparent;"
             "  border: none;"
-            "  padding: 4px 2px;"
-            "  color: #F4F6FA;"
+            "  padding: 5px 0px;"
+            "  color: #F4F5F7;"
             "}"
         )
         self._input.returnPressed.connect(self._on_submit)
-        input_row.addWidget(self._input, 1)
+        self._input.textChanged.connect(self._sync_action_button)
+        comp_lay.addWidget(self._input, 1)
 
-        self._send_btn = QPushButton()
-        self._send_btn.setIcon(make_icon("arrow_up", size=15, color="#F0F9FF"))
-        self._send_btn.setIconSize(QSize(15, 15))
-        self._send_btn.setFixedSize(30, 30)
-        self._send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._send_btn.setToolTip("Send goal or live steering instruction (Enter)")
-        self._send_btn.setStyleSheet(
-            "QPushButton {"
-            "  background: rgba(56, 189, 248, 0.24);"
-            "  border: 1px solid rgba(56, 189, 248, 0.46);"
-            "  border-radius: 15px;"
-            "  padding: 0px;"
-            "}"
-            "QPushButton:hover {"
-            "  background: rgba(56, 189, 248, 0.36);"
-            "}"
-        )
-        self._send_btn.clicked.connect(self._on_submit)
-        input_row.addWidget(self._send_btn)
+        self._action_btn = QPushButton()
+        self._action_btn.setFixedSize(30, 30)
+        self._action_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._action_btn.clicked.connect(self._on_action_btn_clicked)
+        comp_lay.addWidget(self._action_btn)
 
-        root.addLayout(input_row)
+        root.addWidget(composer)
 
-        # Whisper-thin hairline divider
-        divider = QFrame()
-        divider.setFixedHeight(1)
-        divider.setStyleSheet("background: rgba(255, 255, 255, 0.065); border: none;")
-        root.addWidget(divider)
+        # 5. Compact Bottom Footer (Pace selector | Pause when running | Esc x2 stop hint)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(2, 0, 2, 0)
+        footer.setSpacing(8)
 
-        # 4. Ultra-Minimal Controls Row (Effort | Pace | Live Ticker | Actions)
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(7)
-
-        self._effort_seg = _SegmentedPill(
-            [
-                ("Fast", ModelEffort.FAST),
-                ("Bal", ModelEffort.BALANCED),
-                ("Deep", ModelEffort.DEEP),
-            ]
-        )
-        self._effort_seg.set_value(self._effort)
-        self._effort_seg.setToolTip("Model Effort (AI thinking depth)")
-        self._effort_seg.changed.connect(self._on_effort_changed)
-        ctrl_row.addWidget(self._effort_seg)
-
-        self._pace_seg = _SegmentedPill(
+        self._pace_seg = _PaceSegmented(
             [
                 ("Calm", ActionPace.DELIBERATE),
-                ("Smooth", ActionPace.SMOOTH),
-                ("Turbo", ActionPace.TURBO),
+                ("Fast", ActionPace.SMOOTH),
+                ("Skydive", ActionPace.TURBO),
             ]
         )
         self._pace_seg.set_value(self._pace)
-        self._pace_seg.setToolTip("Action Pace (physical cursor cadence)")
+        self._pace_seg.setToolTip("Execution speed")
         self._pace_seg.changed.connect(self._on_pace_changed)
-        ctrl_row.addWidget(self._pace_seg)
+        footer.addWidget(self._pace_seg)
 
-        # Clickable 1-line live status ticker (expands Live DAG Drawer)
-        self._ticker_btn = QPushButton("Ready · Ctrl+Space")
-        self._ticker_btn.setProperty("variant", "ghost")
-        self._ticker_btn.setFont(make_font(11, QFont.Weight.Normal))
-        self._ticker_btn.setFixedHeight(26)
-        self._ticker_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._ticker_btn.setToolTip("Toggle live task graph & activity drawer")
-        self._ticker_btn.setStyleSheet(
-            "QPushButton {"
-            "  background: transparent;"
-            "  border: none;"
-            "  color: #9CA3B4;"
-            "  text-align: left;"
-            "  padding: 0 6px;"
-            "}"
-            "QPushButton:hover { color: #F4F6FA; }"
-        )
-        self._ticker_btn.clicked.connect(self._toggle_drawer)
-        ctrl_row.addWidget(self._ticker_btn, 1)
-
-        # Compact right-side icon buttons
-        self._demo_btn = self._make_icon_btn("zap", "Preview Live Multi-Cursor Demo", "#9CA3B4")
-        self._demo_btn.clicked.connect(self.demo_requested.emit)
-        ctrl_row.addWidget(self._demo_btn)
-
-        self._pause_btn = self._make_icon_btn("pause", "Pause / Resume Swarm", "#E6ECF7")
+        self._pause_btn = QPushButton("Pause")
         self._pause_btn.setVisible(False)
+        self._pause_btn.setFixedHeight(26)
+        self._pause_btn.setFont(make_font(11, QFont.Weight.Medium))
+        self._pause_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pause_btn.setStyleSheet(
+            "QPushButton {"
+            "  background: rgba(255, 255, 255, 0.06);"
+            "  border: 1px solid rgba(255, 255, 255, 0.10);"
+            "  border-radius: 7px;"
+            "  padding: 0 10px;"
+            "  color: #E5E7EB;"
+            "}"
+            "QPushButton:hover {"
+            "  background: rgba(255, 255, 255, 0.11);"
+            "}"
+        )
         self._pause_btn.clicked.connect(self._on_pause_toggle)
-        ctrl_row.addWidget(self._pause_btn)
+        footer.addWidget(self._pause_btn)
 
-        self._stop_btn = self._make_icon_btn("stop", "Emergency Stop (Esc ×2)", TOKENS["state.danger"])
-        self._stop_btn.setVisible(False)
-        self._stop_btn.clicked.connect(self.stop_requested.emit)
-        ctrl_row.addWidget(self._stop_btn)
+        footer.addStretch(1)
 
-        self._settings_btn = self._make_icon_btn("sliders", "Settings · Keys, Swarm & Expert Packs", "#9CA3B4")
-        self._settings_btn.clicked.connect(self.settings_requested.emit)
-        ctrl_row.addWidget(self._settings_btn)
+        self._hint_lbl = QLabel("Esc ×2 stop")
+        self._hint_lbl.setProperty("mono", True)
+        self._hint_lbl.setStyleSheet("color: #626873; font-size: 11px;")
+        footer.addWidget(self._hint_lbl)
 
-        root.addLayout(ctrl_row)
+        root.addLayout(footer)
 
-    def _make_icon_btn(self, icon_name: str, tooltip: str, color: str) -> QPushButton:
+    def _make_top_btn(
+        self,
+        icon_name: str,
+        tooltip: str,
+        color: str,
+        *,
+        danger_hover: bool = False,
+    ) -> QPushButton:
         btn = QPushButton()
-        btn.setIcon(make_icon(icon_name, size=14, color=color))
-        btn.setIconSize(QSize(14, 14))
+        btn.setIcon(make_icon(icon_name, size=13, color=color, stroke_width=1.75))
+        btn.setIconSize(QSize(13, 13))
         btn.setFixedSize(26, 26)
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(tooltip)
+        hover_bg = "rgba(239, 68, 68, 0.24)" if danger_hover else "rgba(255, 255, 255, 0.09)"
+        hover_bd = "rgba(239, 68, 68, 0.42)" if danger_hover else "rgba(255, 255, 255, 0.12)"
         btn.setStyleSheet(
             "QPushButton {"
             "  background: transparent;"
             "  border: 1px solid transparent;"
-            "  border-radius: 8px;"
+            "  border-radius: 7px;"
             "  padding: 0px;"
             "}"
-            "QPushButton:hover {"
-            "  background: rgba(255, 255, 255, 0.09);"
-            "  border-color: rgba(255, 255, 255, 0.12);"
-            "}"
+            f"QPushButton:hover {{ background: {hover_bg}; border-color: {hover_bd}; }}"
         )
         return btn
 
     # -- Public API ---------------------------------------------------------
 
     def reposition_bottom_center(self) -> None:
-        """Anchor pill bottom-center above the primary monitor's taskbar."""
+        """Anchor chatbox cleanly near bottom-center above the taskbar."""
         self.adjustSize()
         screen = QGuiApplication.primaryScreen()
         if screen is None:
@@ -430,26 +444,38 @@ class LiquidCommandBar(LiquidGlassPanel):
         y = avail.bottom() - self.height() - _BOTTOM_MARGIN + 1
         self.move(x, y)
 
+    def _resize_preserving_anchor(self) -> None:
+        """Grow or shrink smoothly upward from bottom edge without drifting off-screen."""
+        if not self._user_moved:
+            self.reposition_bottom_center()
+            return
+        old_bottom = self.y() + self.height()
+        self.adjustSize()
+        new_y = max(16, old_bottom - self.height())
+        self.move(self.x(), new_y)
+
     def summon(self) -> None:
-        """Smoothly reveal and focus the bottom-center liquid command pill."""
-        self.reposition_bottom_center()
-        target_pos = self.pos()
-        self.move(QPoint(target_pos.x(), target_pos.y() + 10))
+        """Reveal and focus the liquid chatbox."""
+        if not self._user_moved:
+            self.reposition_bottom_center()
+        else:
+            self.adjustSize()
         self.setWindowOpacity(0.0)
         self.show()
         self.raise_()
         self.activateWindow()
-        self._input.setFocus()
+        if not self._has_api_keys and self._key_bar.isVisible():
+            self._quick_key_input.setFocus()
+        else:
+            self._input.setFocus()
 
-        # Subtle glide-in animation
         anim = QPropertyAnimation(self, b"windowOpacity", self)
-        anim.setDuration(150)
+        anim.setDuration(130)
         anim.setStartValue(0.0)
         anim.setEndValue(1.0)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         anim.start()
         self._anim = anim
-        self.move(target_pos)
 
     def dismiss(self) -> None:
         self.hide()
@@ -462,13 +488,12 @@ class LiquidCommandBar(LiquidGlassPanel):
 
     def set_has_api_keys(self, has_keys: bool) -> None:
         self._has_api_keys = bool(has_keys)
-        self._nokey_strip.setVisible(not self._has_api_keys)
-        self.reposition_bottom_center()
+        self._key_bar.setVisible(not self._has_api_keys)
+        self._resize_preserving_anchor()
 
     def set_speed(self, effort: ModelEffort, pace: ActionPace) -> None:
         self._effort = effort
         self._pace = pace
-        self._effort_seg.set_value(effort)
         self._pace_seg.set_value(pace)
 
     def set_status(self, state: str, detail: str = "") -> None:
@@ -478,153 +503,339 @@ class LiquidCommandBar(LiquidGlassPanel):
 
     def set_cursors(self, snapshots: list[CursorSnapshot]) -> None:
         self._active_cursors_count = sum(1 for c in snapshots if c.state.value != "docked")
-        self._refresh_ticker()
+        self._refresh_status_header()
 
     def set_plan(self, plan: TaskPlan | None) -> None:
+        """Render or update Aether's live plan & task steps cleanly in the chat feed."""
         self._plan = plan
-        self._rebuild_drawer_rows()
-        self._refresh_ticker()
+        if plan is None or not plan.tasks:
+            return
+
+        self._ensure_feed_visible()
+        if self._plan_card is None or plan.goal != self._last_plan_goal:
+            self._last_plan_goal = plan.goal
+            self._create_plan_card(plan)
+        else:
+            self._update_plan_card(plan)
+
+        self._fit_feed_height()
+
+    def add_user_message(self, text: str) -> None:
+        """Append a right-aligned user prompt bubble to the minimal chat feed."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        self._ensure_feed_visible()
+
+        row = QWidget()
+        row.setStyleSheet("background: transparent;")
+        r_lay = QHBoxLayout(row)
+        r_lay.setContentsMargins(42, 0, 0, 0)
+        r_lay.setSpacing(0)
+        r_lay.addStretch(1)
+
+        bubble = QLabel(cleaned)
+        bubble.setWordWrap(True)
+        bubble.setFont(make_font(12, QFont.Weight.Normal))
+        bubble.setMaximumWidth(_CHAT_WIDTH - 96)
+        bubble.setStyleSheet(
+            "QLabel {"
+            "  background: rgba(255, 255, 255, 0.095);"
+            "  border: 1px solid rgba(255, 255, 255, 0.13);"
+            "  border-radius: 13px;"
+            "  padding: 7px 11px;"
+            "  color: #F4F5F7;"
+            "}"
+        )
+        r_lay.addWidget(bubble)
+
+        self._insert_feed_widget(row)
+        # Next incoming plan belongs to this new prompt
+        self._plan_card = None
+        self._plan_card_rows = None
+        self._plan_card_title = None
+        self._fit_feed_height()
+
+    def add_assistant_message(self, text: str, *, kind: str = "info") -> None:
+        """Append a crisp left-aligned assistant summary or error entry."""
+        cleaned = (text or "").strip()
+        if not cleaned or cleaned == self._last_assistant_msg:
+            return
+        self._last_assistant_msg = cleaned
+        self._ensure_feed_visible()
+
+        row = QWidget()
+        row.setStyleSheet("background: transparent;")
+        r_lay = QHBoxLayout(row)
+        r_lay.setContentsMargins(0, 0, 28, 0)
+        r_lay.setSpacing(0)
+
+        if kind == "error":
+            style = (
+                "QLabel {"
+                "  background: rgba(239, 68, 68, 0.12);"
+                "  border: 1px solid rgba(239, 68, 68, 0.28);"
+                "  border-radius: 12px;"
+                "  padding: 7px 10px;"
+                "  color: #FCA5A5;"
+                "}"
+            )
+        elif kind == "warn":
+            style = (
+                "QLabel {"
+                "  background: rgba(245, 158, 11, 0.10);"
+                "  border: 1px solid rgba(245, 158, 11, 0.24);"
+                "  border-radius: 12px;"
+                "  padding: 7px 10px;"
+                "  color: #FDE68A;"
+                "}"
+            )
+        else:
+            style = (
+                "QLabel {"
+                "  background: rgba(255, 255, 255, 0.035);"
+                "  border: 1px solid rgba(255, 255, 255, 0.075);"
+                "  border-radius: 12px;"
+                "  padding: 7px 10px;"
+                "  color: #D6DBE4;"
+                "}"
+            )
+
+        msg = QLabel(cleaned)
+        msg.setWordWrap(True)
+        msg.setFont(make_font(12, QFont.Weight.Normal))
+        msg.setStyleSheet(style)
+        r_lay.addWidget(msg, 1)
+
+        self._insert_feed_widget(row)
+        self._fit_feed_height()
+
+    def clear_chat(self) -> None:
+        """Reset the chat feed back to its ultra-compact initial state."""
+        while self._feed_layout.count() > 1:
+            item = self._feed_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._feed_has_items = False
+        self._plan_card = None
+        self._plan_card_rows = None
+        self._plan_card_title = None
+        self._last_plan_goal = ""
+        self._last_assistant_msg = ""
+        self._feed_scroll.setVisible(False)
+        self._resize_preserving_anchor()
 
     def append_log(self, level: str, source: str, message: str) -> None:
-        self._logs.append((level, source, message))
-        if len(self._logs) > 30:
-            self._logs = self._logs[-30:]
-        if self._drawer_open:
-            self._rebuild_drawer_rows()
+        """Surface only concise user-relevant messages (never raw debug log spam)."""
+        lvl = (level or "info").lower()
+        src = (source or "").lower()
+        msg = (message or "").strip()
+        if not msg or lvl == "debug":
+            return
+        if lvl in ("error", "warn", "warning"):
+            self.add_assistant_message(msg, kind="error" if lvl == "error" else "warn")
+        elif src in ("aether", "safety", "summary") and self._feed_has_items:
+            self.add_assistant_message(msg, kind="info")
 
     def show_safety_prompt(self, req: SafetyPromptRequest) -> None:
-        """Surface a concise ticker alert when SafetyModal is presented."""
-        self._status_detail = f"Review required: {req.summary}"
-        self._refresh_ticker()
+        """Surface a concise alert in the top bar while SafetyModal is active."""
+        self._status_detail = f"Confirm: {req.summary}"
+        self._refresh_status_header()
 
-    # -- Internal state & slots ---------------------------------------------
+    # -- Live Plan Card Helpers ---------------------------------------------
+
+    def _ensure_feed_visible(self) -> None:
+        if not self._feed_has_items:
+            self._feed_has_items = True
+            self._feed_scroll.setVisible(True)
+
+    def _insert_feed_widget(self, widget: QWidget) -> None:
+        # Keep trailing stretch at end
+        idx = max(0, self._feed_layout.count() - 1)
+        self._feed_layout.insertWidget(idx, widget)
+
+    def _create_plan_card(self, plan: TaskPlan) -> None:
+        card = QFrame()
+        card.setStyleSheet(
+            "QFrame {"
+            "  background: rgba(255, 255, 255, 0.035);"
+            "  border: 1px solid rgba(255, 255, 255, 0.08);"
+            "  border-radius: 12px;"
+            "}"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(11, 9, 11, 9)
+        lay.setSpacing(5)
+
+        title = QLabel()
+        title.setFont(make_font(11, QFont.Weight.DemiBold))
+        title.setStyleSheet("color: #9A9FA8;")
+        lay.addWidget(title)
+
+        rows = QVBoxLayout()
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(4)
+        lay.addLayout(rows)
+
+        self._plan_card = card
+        self._plan_card_title = title
+        self._plan_card_rows = rows
+        self._insert_feed_widget(card)
+        self._update_plan_card(plan)
+
+    def _update_plan_card(self, plan: TaskPlan) -> None:
+        if self._plan_card_rows is None or self._plan_card_title is None:
+            return
+        done = sum(1 for t in plan.tasks if t.status == TaskStatus.DONE)
+        total = len(plan.tasks)
+        self._plan_card_title.setText(f"Plan · {done}/{total}")
+
+        while self._plan_card_rows.count():
+            item = self._plan_card_rows.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        for task in plan.tasks:
+            self._plan_card_rows.addWidget(self._make_task_row(task))
+
+    def _make_task_row(self, task: SubTask) -> QWidget:
+        row = QWidget()
+        row.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 1, 0, 1)
+        lay.setSpacing(7)
+
+        dot_color = _STATUS_DOT_COLORS.get(task.status, "#626873")
+        dot = QLabel("●")
+        dot.setFixedWidth(10)
+        dot.setStyleSheet(f"color: {dot_color}; font-size: 8px;")
+        lay.addWidget(dot)
+
+        is_running = task.status == TaskStatus.RUNNING
+        title = QLabel(task.title)
+        title.setWordWrap(True)
+        title.setFont(make_font(12, QFont.Weight.Medium if is_running else QFont.Weight.Normal))
+        title.setStyleSheet(
+            "color: #F4F5F7;"
+            if is_running
+            else ("color: #7D8492;" if task.status == TaskStatus.DONE else "color: #C8CDD6;")
+        )
+        lay.addWidget(title, 1)
+        return row
+
+    def _fit_feed_height(self) -> None:
+        self._feed_container.adjustSize()
+        desired = min(_FEED_MAX_HEIGHT, max(44, self._feed_container.sizeHint().height() + 6))
+        self._feed_scroll.setFixedHeight(desired)
+        self._resize_preserving_anchor()
+        QTimer.singleShot(0, self._scroll_feed_to_bottom)
+
+    def _scroll_feed_to_bottom(self) -> None:
+        sb = self._feed_scroll.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
+    # -- Internal State & Slots ---------------------------------------------
 
     def _is_running(self) -> bool:
         return self._run_state in ("planning", "running", "paused")
 
     def _refresh_state_ui(self) -> None:
         active = self._is_running()
-        self._steer_badge.setVisible(active)
         self._pause_btn.setVisible(active)
-        self._stop_btn.setVisible(active)
-        self._demo_btn.setVisible(not active)
 
         if active:
-            self._input.setPlaceholderText(
-                "Steer Aether live... e.g., Make the 808 punchier or switch to 144 BPM"
+            self._input.setPlaceholderText("Steer live or press Esc ×2 to stop...")
+            self._pause_btn.setText("Resume" if self._run_state == "paused" else "Pause")
+        else:
+            self._input.setPlaceholderText("What should Aether do?")
+
+        self._refresh_status_header()
+        self._sync_action_button()
+
+    def _refresh_status_header(self) -> None:
+        if self._run_state == "paused":
+            dot_col = TOKENS["state.yield"]
+            text = "Paused"
+        elif self._run_state == "planning":
+            dot_col = TOKENS["accent.violet"]
+            text = "Planning"
+        elif self._run_state == "running":
+            dot_col = TOKENS["accent.active"]
+            text = (
+                f"Working · {self._active_cursors_count} active"
+                if self._active_cursors_count > 0
+                else "Working"
             )
-            if self._run_state == "paused":
-                self._pause_btn.setIcon(make_icon("play", size=14, color=TOKENS["state.success"]))
-                self._pause_btn.setToolTip("Resume Swarm")
-                self.set_ambient_glow(TOKENS["state.yield"], 0.45)
-            else:
-                self._pause_btn.setIcon(make_icon("pause", size=14, color="#E6ECF7"))
-                self._pause_btn.setToolTip("Pause Swarm")
-                self.set_ambient_glow(TOKENS["accent.primary"], 0.55)
+        elif self._run_state == "error":
+            dot_col = TOKENS["state.danger"]
+            text = "Error"
         else:
-            self._input.setPlaceholderText(
-                "Ask Aether anything... e.g., Make a dark 140 BPM trap beat in FL Studio"
+            dot_col = TOKENS["state.success"]
+            text = "Ready"
+
+        self._status_dot.setStyleSheet(f"color: {dot_col}; font-size: 8px; padding-top: 1px;")
+        self._status_lbl.setText(text)
+
+    def _sync_action_button(self) -> None:
+        has_text = bool(self._input.text().strip())
+        if self._is_running() and not has_text:
+            self._action_btn.setIcon(make_icon("stop", size=13, color="#FCA5A5"))
+            self._action_btn.setIconSize(QSize(13, 13))
+            self._action_btn.setToolTip("Stop Aether (Esc ×2)")
+            self._action_btn.setStyleSheet(
+                "QPushButton {"
+                "  background: rgba(239, 68, 68, 0.22);"
+                "  border: 1px solid rgba(239, 68, 68, 0.45);"
+                "  border-radius: 10px;"
+                "  padding: 0px;"
+                "}"
+                "QPushButton:hover {"
+                "  background: rgba(239, 68, 68, 0.34);"
+                "  border-color: rgba(239, 68, 68, 0.65);"
+                "}"
             )
-            self.set_ambient_glow(None, 0.0)
-
-        self._refresh_ticker()
-
-    def _refresh_ticker(self) -> None:
-        chevron = "▾" if self._drawer_open else "▸"
-        if self._plan and self._plan.tasks:
-            done = sum(1 for t in self._plan.tasks if t.status == TaskStatus.DONE)
-            total = len(self._plan.tasks)
-            running_titles = [t.title for t in self._plan.tasks if t.status == TaskStatus.RUNNING]
-            lead = running_titles[0] if running_titles else (self._status_detail or self._plan.summary or self._plan.goal)
-            text = f"{chevron} {done}/{total} · {lead}"
-        elif self._status_detail:
-            text = f"{chevron} {self._status_detail}"
-        elif self._run_state == "idle":
-            text = f"{chevron} Ready · Ctrl+Space"
         else:
-            text = f"{chevron} {self._run_state.title()}"
+            self._action_btn.setIcon(make_icon("arrow_up", size=14, color="#0E1016", stroke_width=2.1))
+            self._action_btn.setIconSize(QSize(14, 14))
+            self._action_btn.setToolTip("Send (Enter)")
+            self._action_btn.setStyleSheet(
+                "QPushButton {"
+                "  background: rgba(244, 245, 247, 0.92);"
+                "  border: 1px solid rgba(255, 255, 255, 0.95);"
+                "  border-radius: 10px;"
+                "  padding: 0px;"
+                "}"
+                "QPushButton:hover {"
+                "  background: #FFFFFF;"
+                "}"
+            )
 
-        if len(text) > 42:
-            text = text[:41] + "…"
-        self._ticker_btn.setText(text)
-
-    def _toggle_drawer(self) -> None:
-        self._drawer_open = not self._drawer_open
-        self._drawer.setVisible(self._drawer_open)
-        if self._drawer_open:
-            self._rebuild_drawer_rows()
-        self._refresh_ticker()
-        self.reposition_bottom_center()
-
-    def _rebuild_drawer_rows(self) -> None:
-        while self._drawer_rows.count():
-            item = self._drawer_rows.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
-
-        if self._plan and self._plan.tasks:
-            self._drawer_header.setText(f"Live Task Graph · {self._plan.goal[:54]}")
-            for task in self._plan.tasks:
-                self._drawer_rows.addWidget(self._make_task_row(task))
-        elif self._logs:
-            self._drawer_header.setText("Recent Activity")
-            for level, source, msg in self._logs[-8:]:
-                lbl = QLabel(f"[{source}] {msg}")
-                lbl.setFont(make_font(11, QFont.Weight.Normal))
-                color = "#F87171" if level == "error" else ("#FBBF24" if level == "warn" else "#CBD5E1")
-                lbl.setStyleSheet(f"color: {color};")
-                lbl.setWordWrap(True)
-                self._drawer_rows.addWidget(lbl)
+    def _on_action_btn_clicked(self) -> None:
+        if self._is_running() and not self._input.text().strip():
+            self.stop_requested.emit()
         else:
-            self._drawer_header.setText("Live Task Graph")
-            empty = QLabel("No active tasks yet. Type any goal below or click the Demo button.")
-            empty.setFont(make_font(11, QFont.Weight.Normal))
-            empty.setStyleSheet("color: #646C7E;")
-            self._drawer_rows.addWidget(empty)
-
-    def _make_task_row(self, task: SubTask) -> QWidget:
-        row = QWidget()
-        row.setStyleSheet("background: transparent;")
-        lay = QHBoxLayout(row)
-        lay.setContentsMargins(2, 1, 2, 1)
-        lay.setSpacing(8)
-
-        dot_color = _STATUS_DOT_COLORS.get(task.status, "#646C7E")
-        dot = QLabel("●")
-        dot.setStyleSheet(f"color: {dot_color}; font-size: 10px;")
-        lay.addWidget(dot)
-
-        title = QLabel(task.title)
-        title.setFont(make_font(12, QFont.Weight.Medium if task.status == TaskStatus.RUNNING else QFont.Weight.Normal))
-        title.setStyleSheet("color: #F4F6FA;" if task.status == TaskStatus.RUNNING else "color: #CBD5E1;")
-        lay.addWidget(title, 1)
-
-        meta_txt = task.assigned_cursor_id or task.channel.value
-        meta = QLabel(meta_txt)
-        meta.setFont(make_font(10, QFont.Weight.Medium, mono=True))
-        meta.setStyleSheet("color: #646C7E;")
-        lay.addWidget(meta)
-
-        return row
+            self._on_submit()
 
     def _on_submit(self) -> None:
         text = self._input.text().strip()
         if not text:
             return
         self._input.clear()
+        self.add_user_message(text)
         if self._is_running():
             self.steer_submitted.emit(text)
-            self._status_detail = f"Steering: {text}"
-            self._refresh_ticker()
         else:
             self.goal_submitted.emit(text)
 
-    def _on_effort_changed(self, effort: object) -> None:
-        if isinstance(effort, ModelEffort):
-            self._effort = effort
-            self.effort_changed.emit(effort)
-            self.speed_changed.emit(self._effort, self._pace)
+    def _on_quick_key_save(self) -> None:
+        key = self._quick_key_input.text().strip()
+        if not key:
+            return
+        self._quick_key_input.clear()
+        self.quick_key_submitted.emit(key)
 
     def _on_pace_changed(self, pace: object) -> None:
         if isinstance(pace, ActionPace):
@@ -638,15 +849,25 @@ class LiquidCommandBar(LiquidGlassPanel):
         else:
             self.pause_requested.emit()
 
+    def _on_hide_clicked(self) -> None:
+        self.dismiss()
+        self.hide_requested.emit()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._draggable and self._drag_offset is not None:
+            self._user_moved = True
+        super().mouseMoveEvent(event)
+
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
-            self.dismiss()
+            self._on_hide_clicked()
             event.accept()
             return
         super().keyPressEvent(event)
 
 
-# Architecture compatibility alias
+# Compatibility aliases
+LiquidChatBox = LiquidCommandBar
 SpotlightCommandBar = LiquidCommandBar
 
-__all__ = ["LiquidCommandBar", "SpotlightCommandBar"]
+__all__ = ["LiquidChatBox", "LiquidCommandBar", "SpotlightCommandBar"]

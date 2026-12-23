@@ -5,12 +5,18 @@ Implements both the native Windows 11 22H2+ ``DwmSetWindowAttribute`` API
 automatic Windows 11 21H2 (Build 22000) ``SetWindowCompositionAttribute``
 fallback, AND click-through / ``WDA_EXCLUDEFROMCAPTURE`` overlay window setup.
 
-CRITICAL WIN11 RULE:
-Never combine ``Qt.WA_TranslucentBackground`` (``WS_EX_LAYERED`` +
-``UpdateLayeredWindow``) with ``DWMWA_SYSTEMBACKDROP_TYPE`` or
-``WDA_EXCLUDEFROMCAPTURE`` — Windows fails ``SetWindowDisplayAffinity(0x11)``
-with ``ERROR_NOT_ENOUGH_MEMORY (8)``. Always use ``apply_sheet_of_glass(hwnd)``
-+ ``Qt.WA_NoSystemBackground`` + ``QPainter.CompositionMode_Clear``.
+CRITICAL WIN11 RULES:
+- **Full-screen click-through overlays** (``click_through=True``): MUST set
+  ``WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE``.
+  In Win32, ``WS_EX_TRANSPARENT`` ONLY passes mouse clicks AND scroll wheel
+  events through to underlying windows when ``WS_EX_LAYERED`` is ALSO set!
+  NEVER strip ``WS_EX_LAYERED`` on a click-through overlay.
+- **Floating Acrylic panels** (``click_through=False``, e.g., Dock, Chatbox,
+  Settings): do NOT add ``WS_EX_TRANSPARENT`` and do NOT set ``WS_EX_LAYERED``
+  when using ``DWMWA_SYSTEMBACKDROP_TYPE`` Desktop Acrylic.
+- ``exclude_from_capture`` (``WDA_EXCLUDEFROMCAPTURE = 0x11``) is strictly
+  best-effort: if Windows 11 returns ``ERROR_NOT_ENOUGH_MEMORY (8)`` on a
+  layered window, log silently at debug level and never fail or block.
 """
 
 from __future__ import annotations
@@ -350,10 +356,14 @@ def apply_liquid_glass(
 
 
 def set_capture_excluded(hwnd: int, excluded: bool = True) -> bool:
-    """Exclude (or restore) a top-level HWND from all Windows screen capture APIs.
+    """Best-effort exclusion (or restoration) of a top-level HWND from Windows screen capture.
 
     Uses ``WDA_EXCLUDEFROMCAPTURE (0x11)`` so DXGI (``dxcam``), WGC, and GDI
     (``mss``) capture the clean desktop underneath with zero Aether chrome.
+
+    Strictly best-effort: if Windows 11 returns ``ERROR_NOT_ENOUGH_MEMORY (8)``
+    on a ``WS_EX_LAYERED`` click-through overlay, logs silently at debug level
+    and never raises or blocks.
     """
     if sys.platform != "win32":
         return bool(hwnd is not None)
@@ -367,28 +377,77 @@ def set_capture_excluded(hwnd: int, excluded: bool = True) -> bool:
         if not ok:
             err = ctypes.get_last_error()
             if err == ERROR_NOT_ENOUGH_MEMORY:
-                logger.warning(
-                    "SetWindowDisplayAffinity(0x%X) failed with ERROR_NOT_ENOUGH_MEMORY (8) "
-                    "for hwnd=%s — ensure Qt.WA_TranslucentBackground / WS_EX_LAYERED is NOT set.",
+                logger.debug(
+                    "SetWindowDisplayAffinity(0x%X) returned ERROR_NOT_ENOUGH_MEMORY (8) "
+                    "for hwnd=%s (best-effort on layered overlay; continuing normally).",
                     affinity,
                     hwnd,
                 )
             else:
-                logger.warning(
-                    "SetWindowDisplayAffinity(0x%X) failed for hwnd=%s (Win32 error %d).",
+                logger.debug(
+                    "SetWindowDisplayAffinity(0x%X) skipped for hwnd=%s (Win32 error %d).",
                     affinity,
                     hwnd,
                     err,
                 )
         return ok
     except Exception as exc:
-        logger.warning("set_capture_excluded failed for hwnd=%s: %s", hwnd, exc)
+        logger.debug("set_capture_excluded failed for hwnd=%s: %s", hwnd, exc)
         return False
 
 
 def exclude_from_capture(hwnd: int, excluded: bool = True) -> bool:
     """Convenience alias for ``set_capture_excluded(hwnd, excluded=True)``."""
     return set_capture_excluded(hwnd, excluded=excluded)
+
+
+def _compute_overlay_ex_style(
+    ex_style: int,
+    *,
+    click_through: bool = True,
+    no_activate: bool = True,
+    topmost: bool = True,
+    tool_window: bool = True,
+) -> int:
+    """Compute target Win32 ``GWL_EXSTYLE`` bitmask for Aether overlays and glass panels.
+
+    - ``click_through=True``: MUST set ``WS_EX_LAYERED | WS_EX_TRANSPARENT`` (plus
+      requested topmost/tool/no-activate flags). On Windows 11, ``WS_EX_TRANSPARENT``
+      only passes mouse clicks AND scroll wheel events through when ``WS_EX_LAYERED``
+      is also set!
+    - ``click_through=False``: strips ``WS_EX_TRANSPARENT`` and ``WS_EX_LAYERED``
+      so floating ``DWMWA_SYSTEMBACKDROP_TYPE`` Acrylic windows (Dock, Chatbox,
+      Settings) render native backdrop blur cleanly.
+    """
+    if click_through:
+        # CRITICAL WIN11 FIX: NEVER strip WS_EX_LAYERED on a click-through overlay!
+        ex_style |= (
+            WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_TOPMOST
+            | WS_EX_TOOLWINDOW
+            | WS_EX_NOACTIVATE
+        )
+        if not topmost:
+            ex_style &= ~WS_EX_TOPMOST
+        if not tool_window:
+            ex_style &= ~WS_EX_TOOLWINDOW
+        if not no_activate:
+            ex_style &= ~WS_EX_NOACTIVATE
+    else:
+        ex_style &= ~WS_EX_TRANSPARENT
+        ex_style &= ~WS_EX_LAYERED
+        if topmost:
+            ex_style |= WS_EX_TOPMOST
+        else:
+            ex_style &= ~WS_EX_TOPMOST
+        if tool_window:
+            ex_style |= WS_EX_TOOLWINDOW
+        if no_activate:
+            ex_style |= WS_EX_NOACTIVATE
+        else:
+            ex_style &= ~WS_EX_NOACTIVATE
+    return ex_style
 
 
 def configure_overlay_window(
@@ -402,8 +461,13 @@ def configure_overlay_window(
 ) -> bool:
     """Configure a top-level PySide6 window (AFTER ``.show()``) as an Aether overlay.
 
-    Explicitly strips ``WS_EX_LAYERED`` so DWM sheet-of-glass transparency and
-    ``WDA_EXCLUDEFROMCAPTURE`` work harmoniously on Windows 11.
+    - When ``click_through=True``: sets
+      ``WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE``
+      so all clicks and scroll-wheel events pass through cleanly to underlying apps.
+    - When ``click_through=False`` (floating Acrylic Dock/Chatbox/Settings): clears
+      ``WS_EX_TRANSPARENT`` and does not set ``WS_EX_LAYERED``.
+    - ``exclude_from_capture`` is applied strictly best-effort and never blocks or
+      causes ``configure_overlay_window`` to fail.
     """
     if sys.platform != "win32":
         return bool(hwnd is not None)
@@ -412,28 +476,14 @@ def configure_overlay_window(
 
     try:
         _, user32 = _get_win32_libs()
-        ex_style = _get_ex_style(user32, hwnd)
-
-        if topmost:
-            ex_style |= WS_EX_TOPMOST
-        else:
-            ex_style &= ~WS_EX_TOPMOST
-
-        if tool_window:
-            ex_style |= WS_EX_TOOLWINDOW
-
-        if no_activate:
-            ex_style |= WS_EX_NOACTIVATE
-        else:
-            ex_style &= ~WS_EX_NOACTIVATE
-
-        if click_through:
-            ex_style |= WS_EX_TRANSPARENT
-        else:
-            ex_style &= ~WS_EX_TRANSPARENT
-
-        # CRITICAL: Never leave WS_EX_LAYERED set on DWM sheet-of-glass windows
-        ex_style &= ~WS_EX_LAYERED
+        current_style = _get_ex_style(user32, hwnd)
+        ex_style = _compute_overlay_ex_style(
+            current_style,
+            click_through=click_through,
+            no_activate=no_activate,
+            topmost=topmost,
+            tool_window=tool_window,
+        )
 
         _set_ex_style(user32, hwnd, ex_style)
         z_order = ctypes.c_void_p(HWND_TOPMOST if topmost else HWND_NOTOPMOST)
@@ -448,7 +498,8 @@ def configure_overlay_window(
         )
 
         if exclude_from_capture:
-            return set_capture_excluded(hwnd, True)
+            # Strictly best-effort: Win11 may return error 8 on WS_EX_LAYERED windows
+            set_capture_excluded(hwnd, True)
         return True
     except Exception as exc:
         logger.warning("configure_overlay_window failed for hwnd=%s: %s", hwnd, exc)
@@ -458,8 +509,8 @@ def configure_overlay_window(
 def make_click_through_overlay(hwnd: int, *, exclude_capture: bool = False) -> bool:
     """Make an overlay window click-through, topmost, tool-window, and no-activate.
 
-    Applies ``WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE``
-    and strips ``WS_EX_LAYERED`` so DWM sheet-of-glass and capture exclusion succeed.
+    Sets ``WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE``
+    so Windows 11 passes 100% of mouse clicks and scroll-wheel events through.
     """
     return configure_overlay_window(
         hwnd,

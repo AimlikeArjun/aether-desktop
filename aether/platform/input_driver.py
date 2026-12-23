@@ -313,20 +313,100 @@ def _to_virtual_abs(px: int, py: int) -> tuple[int, int]:
 
 
 def _pace_move_duration_ms(pace: ActionPace, distance_px: float) -> int:
+    """Return snappy Skydive-grade move durations (ms) per ActionPace."""
     if pace == ActionPace.TURBO:
-        return 0
+        return 0  # Instant jump (single SendInput call)
     if pace == ActionPace.DELIBERATE:
-        return max(120, min(360, int(140 + distance_px * 0.14)))
-    # ActionPace.SMOOTH
-    return max(50, min(180, int(60 + distance_px * 0.08)))
+        return 90
+    # ActionPace.SMOOTH -> crisp 30ms 3-step glide
+    return 30
+
+
+def _pace_click_hold_ms(pace: ActionPace) -> int:
+    if pace == ActionPace.TURBO:
+        return 8
+    if pace == ActionPace.DELIBERATE:
+        return 20
+    return 12
+
+
+def _pace_hotkey_hold_ms(pace: ActionPace) -> int:
+    if pace == ActionPace.TURBO:
+        return 10
+    if pace == ActionPace.DELIBERATE:
+        return 28
+    return 18
 
 
 def _pace_char_delay_s(pace: ActionPace) -> float:
     if pace == ActionPace.TURBO:
         return 0.0
     if pace == ActionPace.DELIBERATE:
-        return 0.018
-    return 0.005
+        return 0.008
+    return 0.002
+
+
+def _pace_type_chunk_size(pace: ActionPace) -> int:
+    """Number of characters batched per SendInput syscall (0 = entire string at once)."""
+    if pace == ActionPace.TURBO:
+        return 0
+    if pace == ActionPace.DELIBERATE:
+        return 4
+    return 8
+
+
+def _build_text_events(text: str) -> list[INPUT]:
+    """Encode Unicode text into a flat Win32 SendInput array (UTF-16LE + Enter/Tab)."""
+    events: list[INPUT] = []
+    for ch in text:
+        if ch == "\r":
+            continue
+        if ch == "\n":
+            vk = VK_MAP["enter"]
+            events.append(
+                INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, 0, 0, AETHER_EXTRA_INFO))
+            )
+            events.append(
+                INPUT(
+                    type=INPUT_KEYBOARD,
+                    ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, AETHER_EXTRA_INFO),
+                )
+            )
+            continue
+        if ch == "\t":
+            vk = VK_MAP["tab"]
+            events.append(
+                INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, 0, 0, AETHER_EXTRA_INFO))
+            )
+            events.append(
+                INPUT(
+                    type=INPUT_KEYBOARD,
+                    ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, AETHER_EXTRA_INFO),
+                )
+            )
+            continue
+        raw = ch.encode("utf-16-le")
+        for i in range(0, len(raw), 2):
+            code_unit = int.from_bytes(raw[i : i + 2], "little")
+            events.append(
+                INPUT(
+                    type=INPUT_KEYBOARD,
+                    ki=KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE, 0, AETHER_EXTRA_INFO),
+                )
+            )
+            events.append(
+                INPUT(
+                    type=INPUT_KEYBOARD,
+                    ki=KEYBDINPUT(
+                        0,
+                        code_unit,
+                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        0,
+                        AETHER_EXTRA_INFO,
+                    ),
+                )
+            )
+    return events
 
 
 # ---------------------------------------------------------------------------
@@ -421,11 +501,11 @@ class InputEngine:
         px: int,
         py: int,
         *,
-        duration_ms: int = 100,
+        duration_ms: int = 30,
         on_step: Callable[[int, int], None] | None = None,
         abort_check: Callable[[], bool] | None = None,
     ) -> bool:
-        """Interpolate pointer smoothly from current pos to ``(px, py)`` using quintic easing."""
+        """Move pointer to ``(px, py)`` (instant jump at 0ms, crisp 3-step glide at 30ms)."""
         tx, ty = int(px), int(py)
         sx, sy = self.get_cursor_pos()
         dist = math.hypot(tx - sx, ty - sy)
@@ -437,7 +517,7 @@ class InputEngine:
                 self._emit_cursor_pos(tx, ty, on_step=on_step)
             return ok
 
-        steps = max(4, min(36, int(duration_ms / 12)))
+        steps = 3 if duration_ms <= 40 else max(3, min(12, int(round(duration_ms / 15.0))))
         step_sleep = (duration_ms / 1000.0) / steps
         for i in range(1, steps + 1):
             if abort_check and abort_check():
@@ -459,11 +539,30 @@ class InputEngine:
             if i < steps:
                 time.sleep(step_sleep)
         with self._lock:
-            self.action_log.append({"op": "smooth_move_to", "x": tx, "y": ty, "ok": True})
+            self.action_log.append(
+                {"op": "smooth_move_to", "x": tx, "y": ty, "steps": steps, "ok": True}
+            )
         return True
 
-    def click(self, px: int, py: int, button: str = "left", clicks: int = 1) -> bool:
-        """Click at physical ``(px, py)`` with ``left``, ``right``, or ``middle`` button."""
+    def click(
+        self,
+        px: int,
+        py: int,
+        button: str = "left",
+        clicks: int = 1,
+        *,
+        pace: ActionPace = ActionPace.SMOOTH,
+        hold_ms: int | None = None,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Click at physical ``(px, py)`` with ``left``, ``right``, or ``middle`` button.
+
+        Uses crisp hold durations (``8ms`` in ``TURBO``, ``12ms`` in ``SMOOTH``)
+        and always releases the mouse button in a ``finally`` block.
+        """
+        if abort_check and abort_check():
+            return False
+
         ipx, ipy = int(px), int(py)
         btn = (button or "left").lower()
         if btn == "right":
@@ -476,23 +575,55 @@ class InputEngine:
         dx, dy = _to_virtual_abs(ipx, ipy)
         move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
         count = max(1, int(clicks))
+        resolved_hold_ms = _pace_click_hold_ms(pace) if hold_ms is None else max(0, int(hold_ms))
+        hold_s = resolved_hold_ms / 1000.0
 
-        events: list[INPUT] = [
-            INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx, dy, 0, move_flags, 0, AETHER_EXTRA_INFO))
-        ]
-        for _ in range(count):
-            events.append(
+        ok = True
+        for click_idx in range(count):
+            if abort_check and abort_check():
+                return False
+            down_events: list[INPUT] = []
+            if click_idx == 0:
+                down_events.append(
+                    INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx, dy, 0, move_flags, 0, AETHER_EXTRA_INFO))
+                )
+            down_events.append(
                 INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx, dy, 0, down_flag, 0, AETHER_EXTRA_INFO))
             )
-            events.append(
-                INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx, dy, 0, up_flag, 0, AETHER_EXTRA_INFO))
-            )
+            up_ev = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(dx, dy, 0, up_flag, 0, AETHER_EXTRA_INFO))
+
+            if resolved_hold_ms <= 0:
+                with self._lock:
+                    ok = self._send_inputs(down_events + [up_ev]) and ok
+                    self._mock_pos = (ipx, ipy)
+            else:
+                with self._lock:
+                    sent_down = self._send_inputs(down_events)
+                    self._mock_pos = (ipx, ipy)
+                if not sent_down:
+                    ok = False
+                    break
+                try:
+                    if not self._dry_run:
+                        time.sleep(hold_s)
+                finally:
+                    with self._lock:
+                        ok = self._send_inputs([up_ev]) and ok
+
+            if click_idx + 1 < count and not self._dry_run:
+                time.sleep(min(0.025, max(0.008, hold_s)))
 
         with self._lock:
-            ok = self._send_inputs(events)
-            self._mock_pos = (ipx, ipy)
             self.action_log.append(
-                {"op": "click", "x": ipx, "y": ipy, "button": btn, "clicks": count, "ok": ok}
+                {
+                    "op": "click",
+                    "x": ipx,
+                    "y": ipy,
+                    "button": btn,
+                    "clicks": count,
+                    "hold_ms": resolved_hold_ms,
+                    "ok": ok,
+                }
             )
         self._emit_cursor_pos(ipx, ipy)
         return ok
@@ -503,12 +634,15 @@ class InputEngine:
         y1: int,
         x2: int,
         y2: int,
-        duration_ms: int = 260,
+        duration_ms: int = 100,
         *,
         on_step: Callable[[int, int], None] | None = None,
         abort_check: Callable[[], bool] | None = None,
     ) -> bool:
         """Press left button at ``(x1, y1)``, smoothly drag to ``(x2, y2)``, and release."""
+        if abort_check and abort_check():
+            return False
+
         ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
         dx1, dy1 = _to_virtual_abs(ix1, iy1)
         move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
@@ -526,8 +660,9 @@ class InputEngine:
             self._mock_pos = (ix1, iy1)
         self._emit_cursor_pos(ix1, iy1, on_step=on_step)
 
-        steps = max(4, min(40, int(max(40, duration_ms) / 14)))
-        step_sleep = max(0.002, (max(40, duration_ms) / 1000.0) / steps)
+        eff_ms = max(30, int(duration_ms))
+        steps = max(3, min(16, int(round(eff_ms / 15.0))))
+        step_sleep = max(0.002, (eff_ms / 1000.0) / steps)
         aborted = False
         cur_x, cur_y = ix1, iy1
         try:
@@ -575,108 +710,55 @@ class InputEngine:
         *,
         abort_check: Callable[[], bool] | None = None,
     ) -> bool:
-        """Inject layout-independent Unicode text via UTF-16LE ``KEYEVENTF_UNICODE``."""
+        """Inject layout-independent Unicode text via batched UTF-16LE ``SendInput`` arrays.
+
+        - ``TURBO``: 0ms single ``SendInput`` syscall for the entire string.
+        - ``SMOOTH``: fast batched chunks (up to 8 chars/syscall, 2ms between chunks).
+        - ``DELIBERATE``: compact 4-char chunks with 8ms between chunks.
+        """
         if not text:
             return True
+        if abort_check and abort_check():
+            return False
 
-        char_delay = _pace_char_delay_s(pace)
-        if char_delay <= 0.0:
-            # Batch entire string in one SendInput call for Turbo pace
-            events: list[INPUT] = []
-            for ch in text:
-                if ch == "\n":
-                    vk = VK_MAP["enter"]
-                    events.append(
-                        INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, 0, 0, AETHER_EXTRA_INFO))
-                    )
-                    events.append(
-                        INPUT(
-                            type=INPUT_KEYBOARD,
-                            ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, AETHER_EXTRA_INFO),
-                        )
-                    )
-                    continue
-                if ch == "\t":
-                    vk = VK_MAP["tab"]
-                    events.append(
-                        INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, 0, 0, AETHER_EXTRA_INFO))
-                    )
-                    events.append(
-                        INPUT(
-                            type=INPUT_KEYBOARD,
-                            ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, AETHER_EXTRA_INFO),
-                        )
-                    )
-                    continue
-                raw = ch.encode("utf-16-le")
-                for i in range(0, len(raw), 2):
-                    code_unit = int.from_bytes(raw[i : i + 2], "little")
-                    events.append(
-                        INPUT(
-                            type=INPUT_KEYBOARD,
-                            ki=KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE, 0, AETHER_EXTRA_INFO),
-                        )
-                    )
-                    events.append(
-                        INPUT(
-                            type=INPUT_KEYBOARD,
-                            ki=KEYBDINPUT(
-                                0,
-                                code_unit,
-                                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                0,
-                                AETHER_EXTRA_INFO,
-                            ),
-                        )
-                    )
+        chunk_size = _pace_type_chunk_size(pace)
+        chunk_delay = _pace_char_delay_s(pace)
+
+        if chunk_size <= 0 or chunk_delay <= 0.0 or len(text) <= chunk_size:
+            events = _build_text_events(text)
             with self._lock:
                 ok = self._send_inputs(events)
-                self.action_log.append({"op": "type_text", "length": len(text), "ok": ok})
+                self.action_log.append(
+                    {"op": "type_text", "length": len(text), "batched": True, "ok": ok}
+                )
             return ok
 
-        # Paced character-by-character typing for Smooth/Deliberate cadence
-        for ch in text:
+        # Fast batched chunks with abort checks between chunks
+        total_len = len(text)
+        for offset in range(0, total_len, chunk_size):
             if abort_check and abort_check():
                 return False
-            if ch == "\n":
-                if not self.press_key("enter"):
+            chunk = text[offset : offset + chunk_size]
+            events = _build_text_events(chunk)
+            with self._lock:
+                if not self._send_inputs(events):
                     return False
-            elif ch == "\t":
-                if not self.press_key("tab"):
-                    return False
-            else:
-                raw = ch.encode("utf-16-le")
-                char_events: list[INPUT] = []
-                for i in range(0, len(raw), 2):
-                    code_unit = int.from_bytes(raw[i : i + 2], "little")
-                    char_events.append(
-                        INPUT(
-                            type=INPUT_KEYBOARD,
-                            ki=KEYBDINPUT(0, code_unit, KEYEVENTF_UNICODE, 0, AETHER_EXTRA_INFO),
-                        )
-                    )
-                    char_events.append(
-                        INPUT(
-                            type=INPUT_KEYBOARD,
-                            ki=KEYBDINPUT(
-                                0,
-                                code_unit,
-                                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                0,
-                                AETHER_EXTRA_INFO,
-                            ),
-                        )
-                    )
-                with self._lock:
-                    if not self._send_inputs(char_events):
-                        return False
-            time.sleep(char_delay)
+            if offset + chunk_size < total_len:
+                time.sleep(chunk_delay)
 
         with self._lock:
-            self.action_log.append({"op": "type_text", "length": len(text), "ok": True})
+            self.action_log.append(
+                {"op": "type_text", "length": total_len, "batched": True, "ok": True}
+            )
         return True
 
-    def press_key(self, key: str) -> bool:
+    def press_key(
+        self,
+        key: str,
+        *,
+        pace: ActionPace = ActionPace.SMOOTH,
+        hold_ms: int | None = None,
+    ) -> bool:
         """Press and release a single named virtual key."""
         vk = resolve_vk(key)
         if vk is None:
@@ -687,20 +769,47 @@ class InputEngine:
             return False
 
         ext = KEYEVENTF_EXTENDEDKEY if vk in EXTENDED_VKS else 0
-        events = [
-            INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, ext, 0, AETHER_EXTRA_INFO)),
-            INPUT(
-                type=INPUT_KEYBOARD,
-                ki=KEYBDINPUT(vk, 0, ext | KEYEVENTF_KEYUP, 0, AETHER_EXTRA_INFO),
-            ),
-        ]
-        with self._lock:
-            ok = self._send_inputs(events)
-            self.action_log.append({"op": "press_key", "key": key, "vk": vk, "ok": ok})
-        return ok
+        down_ev = INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, ext, 0, AETHER_EXTRA_INFO))
+        up_ev = INPUT(
+            type=INPUT_KEYBOARD,
+            ki=KEYBDINPUT(vk, 0, ext | KEYEVENTF_KEYUP, 0, AETHER_EXTRA_INFO),
+        )
+        resolved_hold_ms = 0 if hold_ms is None else max(0, int(hold_ms))
+        if resolved_hold_ms <= 0:
+            with self._lock:
+                ok = self._send_inputs([down_ev, up_ev])
+                self.action_log.append({"op": "press_key", "key": key, "vk": vk, "ok": ok})
+            return ok
 
-    def hotkey(self, keys: list[str]) -> bool:
-        """Press a chord (e.g. ``['ctrl', 'shift', 's']``) and release in reverse order."""
+        with self._lock:
+            ok_down = self._send_inputs([down_ev])
+        if not ok_down:
+            return False
+        try:
+            if not self._dry_run:
+                time.sleep(resolved_hold_ms / 1000.0)
+        finally:
+            with self._lock:
+                ok_up = self._send_inputs([up_ev])
+                self.action_log.append({"op": "press_key", "key": key, "vk": vk, "ok": ok_up})
+        return ok_up
+
+    def hotkey(
+        self,
+        keys: list[str],
+        *,
+        pace: ActionPace = ActionPace.SMOOTH,
+        hold_ms: int | None = None,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Press a chord (e.g. ``['ctrl', 'shift', 's']``) and release in reverse order.
+
+        Uses crisp press/release hold (``10ms`` in ``TURBO``, ``18ms`` in ``SMOOTH``)
+        and unconditionally releases keys in ``finally`` so modifiers never stick.
+        """
+        if abort_check and abort_check():
+            return False
+
         vks: list[int] = []
         for k in keys:
             vk = resolve_vk(k)
@@ -738,12 +847,37 @@ class InputEngine:
             for vk in reversed(vks)
         ]
 
+        resolved_hold_ms = _pace_hotkey_hold_ms(pace) if hold_ms is None else max(0, int(hold_ms))
+        hold_s = resolved_hold_ms / 1000.0
+
         with self._lock:
             ok_down = self._send_inputs(down_events)
-            ok_up = self._send_inputs(up_events)
-            ok = ok_down and ok_up
-            self.action_log.append({"op": "hotkey", "keys": list(keys), "ok": ok})
-        return ok
+        if not ok_down:
+            with self._lock:
+                self._send_inputs(up_events)
+                self.action_log.append(
+                    {"op": "hotkey", "keys": list(keys), "hold_ms": resolved_hold_ms, "ok": False}
+                )
+            return False
+
+        ok_up = False
+        try:
+            if hold_s > 0 and not self._dry_run:
+                time.sleep(hold_s)
+        finally:
+            with self._lock:
+                ok_up = self._send_inputs(up_events)
+                self.action_log.append(
+                    {
+                        "op": "hotkey",
+                        "keys": list(keys),
+                        "hold_ms": resolved_hold_ms,
+                        "ok": ok_down and ok_up,
+                    }
+                )
+            if abort_check and abort_check():
+                self.release_all_modifiers()
+        return ok_down and ok_up
 
     def scroll(self, px: int, py: int, delta: int) -> bool:
         """Move pointer to ``(px, py)`` and emit vertical wheel scroll (positive = up)."""
@@ -773,7 +907,7 @@ class InputEngine:
         return ok
 
     def release_all_modifiers(self) -> None:
-        """Emit synthetic KEYUP for all modifier keys so nothing sticks after Esc+Esc."""
+        """Emit synthetic KEYUP for all modifier keys (ctrl, alt, shift, win) so nothing sticks."""
         events = [
             INPUT(
                 type=INPUT_KEYBOARD,
@@ -800,8 +934,17 @@ class InputEngine:
         on_cursor_pos: Callable[[int, int], None] | None = None,
         abort_check: Callable[[], bool] | None = None,
     ) -> bool:
-        """Execute a single ``AtomicAction`` against ``frame`` coordinates."""
-        if abort_check and abort_check():
+        """Execute a single ``AtomicAction`` against ``frame`` coordinates.
+
+        Checks ``abort_check`` before and after every step and immediately
+        releases all held modifier keys on abort/pause.
+        """
+
+        def _should_stop() -> bool:
+            return bool(abort_check and abort_check())
+
+        if _should_stop():
+            self.release_all_modifiers()
             return False
 
         kind = action.action
@@ -811,6 +954,7 @@ class InputEngine:
                 return frame.denormalize(action.x, action.y)
             return self.get_cursor_pos()
 
+        ok = True
         if kind in ("move", "click", "double_click", "right_click"):
             tx, ty = _target_px()
             sx, sy = self.get_cursor_pos()
@@ -822,26 +966,30 @@ class InputEngine:
             if not self.smooth_move_to(
                 tx, ty, duration_ms=dur, on_step=on_cursor_pos, abort_check=abort_check
             ):
+                if _should_stop():
+                    self.release_all_modifiers()
                 return False
-            if abort_check and abort_check():
+            if _should_stop():
+                self.release_all_modifiers()
                 return False
             if kind == "move":
-                return True
-            if kind == "click":
-                return self.click(tx, ty, button="left", clicks=1)
-            if kind == "double_click":
-                return self.click(tx, ty, button="left", clicks=2)
-            if kind == "right_click":
-                return self.click(tx, ty, button="right", clicks=1)
+                ok = True
+            elif kind == "click":
+                ok = self.click(tx, ty, button="left", clicks=1, pace=pace, abort_check=abort_check)
+            elif kind == "double_click":
+                ok = self.click(tx, ty, button="left", clicks=2, pace=pace, abort_check=abort_check)
+            elif kind == "right_click":
+                ok = self.click(tx, ty, button="right", clicks=1, pace=pace, abort_check=abort_check)
 
-        if kind == "drag":
+        elif kind == "drag":
             x1, y1 = _target_px()
             if action.end_x is not None and action.end_y is not None:
                 x2, y2 = frame.denormalize(action.end_x, action.end_y)
             else:
                 x2, y2 = x1, y1
-            dur = int(action.duration_ms) if action.duration_ms is not None else 260
-            return self.drag(
+            default_drag_ms = 40 if pace == ActionPace.TURBO else (160 if pace == ActionPace.DELIBERATE else 90)
+            dur = int(action.duration_ms) if action.duration_ms is not None else default_drag_ms
+            ok = self.drag(
                 x1,
                 y1,
                 x2,
@@ -851,35 +999,39 @@ class InputEngine:
                 abort_check=abort_check,
             )
 
-        if kind == "type_text":
-            return self.type_text(action.text or "", pace=pace, abort_check=abort_check)
+        elif kind == "type_text":
+            ok = self.type_text(action.text or "", pace=pace, abort_check=abort_check)
 
-        if kind == "key_press":
+        elif kind == "key_press":
             key = action.keys[0] if action.keys else (action.text or "")
-            return self.press_key(key)
+            ok = self.press_key(key, pace=pace)
 
-        if kind == "hotkey":
+        elif kind == "hotkey":
             keys = list(action.keys)
             if not keys and action.text:
                 keys = [part.strip() for part in action.text.split("+") if part.strip()]
-            return self.hotkey(keys)
+            ok = self.hotkey(keys, pace=pace, abort_check=abort_check)
 
-        if kind == "scroll":
+        elif kind == "scroll":
             tx, ty = _target_px()
             delta = action.scroll_delta if action.scroll_delta is not None else -3
-            return self.scroll(tx, ty, delta)
+            ok = self.scroll(tx, ty, delta)
 
-        if kind == "wait":
-            wait_ms = action.duration_ms if action.duration_ms is not None else 250
+        elif kind == "wait":
+            wait_ms = action.duration_ms if action.duration_ms is not None else 120
             deadline = time.monotonic() + (wait_ms / 1000.0)
             while time.monotonic() < deadline:
-                if abort_check and abort_check():
+                if _should_stop():
+                    self.release_all_modifiers()
                     return False
-                time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
-            return True
+                time.sleep(min(0.015, max(0.0, deadline - time.monotonic())))
+            ok = True
 
-        # Non-input semantic actions (tool_call, complete, replan) are handled by core workers
-        return True
+        # Post-step abort check: guarantee clean modifier release if aborted mid-action
+        if _should_stop():
+            self.release_all_modifiers()
+            return False
+        return ok
 
 
 # ---------------------------------------------------------------------------
@@ -942,6 +1094,8 @@ class InputArbiter:
     def pause(self) -> None:
         with self._state_lock:
             self._paused = True
+        # Release any held modifiers immediately so user gets clean keyboard/mouse control
+        self._engine.release_all_modifiers()
 
     def resume(self) -> None:
         with self._state_lock:
@@ -1094,6 +1248,7 @@ class InputArbiter:
     ) -> bool:
         """Acquire a micro-slot and execute ``action`` while keeping the visual overlay synced."""
         if not await self._wait_if_paused():
+            self._engine.release_all_modifiers()
             return False
 
         def _abort_check() -> bool:
@@ -1110,8 +1265,9 @@ class InputArbiter:
         try:
             async with self.acquire(cursor_id, priority=priority, timeout_s=timeout_s):
                 if _abort_check():
+                    self._engine.release_all_modifiers()
                     return False
-                return await asyncio.to_thread(
+                ok = await asyncio.to_thread(
                     self._engine.execute_action,
                     action,
                     frame,
@@ -1119,7 +1275,12 @@ class InputArbiter:
                     on_cursor_pos=_on_pos,
                     abort_check=_abort_check,
                 )
+                if _abort_check():
+                    self._engine.release_all_modifiers()
+                    return False
+                return ok
         except asyncio.CancelledError:
+            self._engine.release_all_modifiers()
             return False
         except asyncio.TimeoutError:
             logger.warning("InputArbiter timed out waiting for slot (cursor=%s)", cursor_id)

@@ -1,14 +1,13 @@
-"""60fps multi-cursor flight physics: cubic Bézier dock arcs & critically damped springs.
+"""Skydive-snappy 60fps multi-cursor physics: expo-out dock arcs & critically damped springs.
 
-Implements Aether's signature two-phase liquid motion:
-1. Dock Launch / Return: Curved cubic Bézier arcs swooping tangentially out of (or
-   back into) the exact pixel slot of the right-side liquid glass dock, with distinct
-   per-lane curvature signs so parallel cursors fan out cleanly without colliding.
-2. In-flight Motion & Lock-On: Exact closed-form critically damped spring (`zeta = 1.0`,
-   unconditionally stable for any frame delta `dt`) for silky continuous target updates.
-3. Tactile Micro-Animations: Click scale pulse + expanding translucent ripple ring,
-   velocity-coupled cursor tilt, faint curved motion trail, liquid dock-landing shimmer,
-   and gentle sinusoidal breathing glow while resting in the dock.
+Tuned for crisp, zero-lag responsiveness:
+1. Dock Launch: `0.15s` expo-out curved cubic Bézier arc fanning cleanly out of the
+   right-side capsule slot.
+2. In-flight Tracking: Exact closed-form critically damped spring (`omega = 54.0`,
+   `zeta = 1.0`, unconditionally stable for any `dt`) for instant lock-on with zero drag.
+3. Dock Return: `0.16s` swift curved glide right back into the exact dock slot with a
+   crisp `260ms` settle shimmer.
+4. Click Ripple: Crisp `200ms` minimal ring + `140ms` tactile pointer micro-pulse.
 """
 
 from __future__ import annotations
@@ -21,14 +20,14 @@ from aether.models import CURSOR_PALETTE, CursorRole, CursorSnapshot, CursorStat
 
 # Alternating perpendicular curvature lanes so parallel cursors fan cleanly
 _LANE_CURVATURES: tuple[float, ...] = (
-    0.16,
-    -0.16,
+    0.14,
+    -0.14,
+    0.19,
+    -0.19,
+    0.10,
+    -0.10,
     0.22,
     -0.22,
-    0.12,
-    -0.12,
-    0.26,
-    -0.26,
 )
 
 # States where a cursor is considered out working on the desktop canvas
@@ -44,9 +43,26 @@ ACTIVE_OVERLAY_STATES: frozenset[CursorState] = frozenset(
     }
 )
 
+# Skydive-snappy default flight constants
+LAUNCH_DURATION_S: float = 0.15
+RETURN_DURATION_S: float = 0.16
+SPRING_OMEGA: float = 54.0
+CLICK_RIPPLE_DURATION_S: float = 0.20
+
+
+def ease_out_expo(u: float) -> float:
+    """Crisp Skydive exponential ease-out normalized smoothly on [0, 1]."""
+    t = max(0.0, min(1.0, u))
+    if t >= 1.0:
+        return 1.0
+    if t <= 0.0:
+        return 0.0
+    # Normalized so f(0)=0 and f(1)=1 exactly
+    return (1.0 - math.pow(2.0, -10.0 * t)) / (1.0 - math.pow(2.0, -10.0))
+
 
 def ease_out_quint(u: float) -> float:
-    """Fast, silky launch deceleration: 1 - (1 - u)^5."""
+    """Fast deceleration curve: 1 - (1 - u)^5."""
     t = max(0.0, min(1.0, u))
     inv = 1.0 - t
     return 1.0 - inv * inv * inv * inv * inv
@@ -60,13 +76,13 @@ def smootherstep_quint(u: float) -> float:
 
 @dataclass
 class ClickRipple:
-    """Expanding soft translucent ripple ring emitted at a click coordinate."""
+    """Crisp 200ms minimal expanding ring emitted at a click coordinate."""
 
     x: float
     y: float
     color_hex: str
     progress: float = 0.0  # 0.0 -> 1.0 over duration_s
-    duration_s: float = 0.28
+    duration_s: float = CLICK_RIPPLE_DURATION_S
 
     def step(self, dt: float) -> bool:
         self.progress += dt / max(self.duration_s, 1e-3)
@@ -98,7 +114,7 @@ class CursorVisualState:
     target_y: float = 0.0
 
     # Micro-animation parameters
-    lane_curvature: float = 0.16
+    lane_curvature: float = 0.14
     scale: float = 1.0
     tilt_deg: float = 0.0
     opacity: float = 0.0
@@ -115,14 +131,14 @@ class CursorVisualState:
     p2: tuple[float, float] = (0.0, 0.0)
     p3: tuple[float, float] = (0.0, 0.0)
     flight_t: float = 0.0
-    flight_dur: float = 0.36
+    flight_dur: float = LAUNCH_DURATION_S
 
-    # Short fading motion trail: list of (x, y, age_s)
+    # Crisp short fading motion trail: list of (x, y, age_s)
     trail: list[tuple[float, float, float]] = field(default_factory=list)
     _trail_accum_s: float = 0.0
 
     # Critically damped spring natural angular frequency (zeta = 1.0)
-    spring_omega: float = 22.0
+    spring_omega: float = SPRING_OMEGA
 
     @property
     def is_visible_on_overlay(self) -> bool:
@@ -137,11 +153,11 @@ class CursorVisualState:
 
     @property
     def breathing_intensity(self) -> float:
-        """Gentle sinusoidal glow intensity in [0.68, 1.0] while docked."""
-        return 0.84 + 0.16 * math.sin(self.breath_phase)
+        """Gentle sinusoidal glow intensity in [0.74, 1.0] while docked."""
+        return 0.87 + 0.13 * math.sin(self.breath_phase)
 
     def launch_from_dock(self, tx: float, ty: float) -> None:
-        """Begin a curved cubic Bézier arc out of the right-side dock slot."""
+        """Begin a crisp 0.15s expo-out curved arc out of the right-side dock slot."""
         start_x = self.dock_x if self.dock_x or self.dock_y else self.x
         start_y = self.dock_y if self.dock_x or self.dock_y else self.y
         self.x = start_x
@@ -162,72 +178,85 @@ class CursorVisualState:
             return
 
         nx, ny = -dy / dist, dx / dist
-        bow = self.lane_curvature * min(dist, 700.0)
+        bow = self.lane_curvature * min(dist, 560.0)
 
         self.p0 = (start_x, start_y)
-        # Sweep smoothly leftward out of the vertical right-edge dock capsule
         self.p1 = (
-            start_x - min(dist * 0.30, 175.0),
-            start_y + bow * 0.48,
+            start_x - min(dist * 0.28, 145.0),
+            start_y + bow * 0.44,
         )
         self.p2 = (
-            start_x + dx * 0.72 + nx * bow * 0.65,
-            start_y + dy * 0.72 + ny * bow * 0.65,
+            start_x + dx * 0.76 + nx * bow * 0.55,
+            start_y + dy * 0.76 + ny * bow * 0.55,
         )
         self.p3 = (tx, ty)
         self.flight_t = 0.0
-        self.flight_dur = max(0.24, min(0.54, 0.22 + 0.00018 * dist))
+        self.flight_dur = LAUNCH_DURATION_S
         self.flight_mode = "launch"
 
     def glide_to_dock(self) -> None:
-        """Begin a smooth return arc gliding back into the exact dock slot."""
+        """Begin a swift 0.16s curved return glide back into the exact dock slot."""
         tx, ty = self.dock_x, self.dock_y
         dx = tx - self.x
         dy = ty - self.y
         dist = math.hypot(dx, dy)
         if dist < 4.0:
-            self.x, self.y = tx, ty
-            self.vx = 0.0
-            self.vy = 0.0
-            self.flight_mode = "none"
-            self.state = CursorState.DOCKED
-            self.shimmer_t = 0.0
-            self.trail.clear()
+            self.snap_to_dock(with_shimmer=True)
             return
 
         nx, ny = -dy / dist, dx / dist
-        bow = -self.lane_curvature * min(dist, 640.0) * 0.75
+        bow = -self.lane_curvature * min(dist, 520.0) * 0.65
 
         self.p0 = (self.x, self.y)
         self.p1 = (
             self.x + dx * 0.30 + nx * bow,
             self.y + dy * 0.30 + ny * bow,
         )
-        # Approach the right-side dock smoothly from the left
         self.p2 = (
-            tx - min(dist * 0.28, 150.0),
-            ty + bow * 0.35,
+            tx - min(dist * 0.26, 130.0),
+            ty + bow * 0.30,
         )
         self.p3 = (tx, ty)
         self.target_x = tx
         self.target_y = ty
         self.flight_t = 0.0
-        self.flight_dur = max(0.24, min(0.50, 0.20 + 0.00017 * dist))
+        self.flight_dur = RETURN_DURATION_S
         self.flight_mode = "return"
         self.state = CursorState.RETURNING
+
+    def snap_to_dock(self, *, with_shimmer: bool = False) -> None:
+        """Immediately seat this cursor in its dock slot (0ms)."""
+        self.x = self.dock_x
+        self.y = self.dock_y
+        self.target_x = self.dock_x
+        self.target_y = self.dock_y
+        self.vx = 0.0
+        self.vy = 0.0
+        self.flight_mode = "none"
+        self.state = CursorState.DOCKED
+        self.opacity = 0.0
+        self.tilt_deg = 0.0
+        self.scale = 1.0
+        self.click_pulse_t = -1.0
+        self.shimmer_t = 0.0 if with_shimmer else -1.0
+        self.trail.clear()
 
     def set_spring_target(self, tx: float, ty: float) -> None:
         """Update in-flight target for critically damped spring tracking."""
         self.target_x = tx
         self.target_y = ty
         if self.flight_mode == "launch":
-            # Redirect endpoint smoothly while preserving current Bezier arc
             self.p3 = (tx, ty)
 
     def trigger_click(self) -> ClickRipple:
-        """Trigger tactile scale micro-pulse and spawn an expanding click ripple."""
+        """Trigger tactile scale micro-pulse and spawn a crisp 200ms click ripple."""
         self.click_pulse_t = 0.0
-        return ClickRipple(x=self.x, y=self.y, color_hex=self.color_hex)
+        return ClickRipple(
+            x=self.x,
+            y=self.y,
+            color_hex=self.color_hex,
+            duration_s=CLICK_RIPPLE_DURATION_S,
+        )
 
     def step(self, dt: float, *, animate_breathing: bool = False) -> bool:
         """Advance kinematics by `dt` seconds. Returns True if still animating."""
@@ -239,7 +268,7 @@ class CursorVisualState:
             animating = True
             self.flight_t += dt
             u = min(1.0, self.flight_t / max(self.flight_dur, 1e-3))
-            s = ease_out_quint(u) if self.flight_mode == "launch" else smootherstep_quint(u)
+            s = ease_out_expo(u) if self.flight_mode == "launch" else smootherstep_quint(u)
             omt = 1.0 - s
 
             x = (
@@ -261,7 +290,7 @@ class CursorVisualState:
             if self.flight_mode == "return":
                 self.opacity = max(0.0, 1.0 - max(0.0, (u - 0.72) / 0.28))
             else:
-                self.opacity = min(1.0, u / 0.16) if u < 0.16 else 1.0
+                self.opacity = min(1.0, u / 0.14) if u < 0.14 else 1.0
 
             if u >= 1.0:
                 finished_mode = self.flight_mode
@@ -280,7 +309,7 @@ class CursorVisualState:
                         self.state = CursorState.MOVING
 
         elif self.state in ACTIVE_OVERLAY_STATES:
-            # Exact closed-form critically damped spring (zeta = 1.0)
+            # Exact closed-form critically damped spring (omega = 54.0, zeta = 1.0)
             omega = self.spring_omega
             exp_term = math.exp(-omega * dt)
 
@@ -295,38 +324,45 @@ class CursorVisualState:
             self.y, self.vy = new_y, new_vy
             self.opacity = 1.0
 
-            if math.hypot(self.x - self.target_x, self.y - self.target_y) > 0.35 or math.hypot(self.vx, self.vy) > 4.0:
+            if (
+                math.hypot(self.x - self.target_x, self.y - self.target_y) > 0.35
+                or math.hypot(self.vx, self.vy) > 6.0
+            ):
                 animating = True
             else:
                 self.x, self.y = self.target_x, self.target_y
                 self.vx, self.vy = 0.0, 0.0
 
-        # Velocity-coupled subtle tilt
-        target_tilt = max(-14.0, min(14.0, self.vx * 0.0075)) if self.is_visible_on_overlay else 0.0
-        self.tilt_deg += (target_tilt - self.tilt_deg) * (1.0 - math.exp(-16.0 * dt))
+        # Velocity-coupled crisp tilt
+        target_tilt = (
+            max(-12.0, min(12.0, self.vx * 0.0045)) if self.is_visible_on_overlay else 0.0
+        )
+        self.tilt_deg += (target_tilt - self.tilt_deg) * (1.0 - math.exp(-26.0 * dt))
         if abs(self.tilt_deg) > 0.15:
             animating = True
+        else:
+            self.tilt_deg = 0.0
 
-        # Click scale micro-pulse (1.0 -> 0.84 -> 1.05 -> 1.0 over 200ms)
+        # Crisp 140ms click scale micro-pulse
         if self.click_pulse_t >= 0.0:
-            self.click_pulse_t += dt / 0.20
+            self.click_pulse_t += dt / 0.14
             if self.click_pulse_t >= 1.0:
                 self.click_pulse_t = -1.0
                 self.scale = 1.0
             else:
                 t = self.click_pulse_t
                 if t < 0.35:
-                    self.scale = 1.0 - 0.16 * math.sin((t / 0.35) * (math.pi * 0.5))
+                    self.scale = 1.0 - 0.15 * math.sin((t / 0.35) * (math.pi * 0.5))
                 else:
                     rem = (t - 0.35) / 0.65
-                    self.scale = 0.84 + 0.16 * (1.0 - (1.0 - rem) ** 3) + 0.04 * math.sin(rem * math.pi)
+                    self.scale = 0.85 + 0.15 * (1.0 - (1.0 - rem) ** 3)
                 animating = True
         else:
             self.scale = 1.0
 
-        # Dock landing liquid shimmer (450ms)
+        # Subtle dock landing settle shimmer (260ms)
         if self.shimmer_t >= 0.0:
-            self.shimmer_t += dt / 0.45
+            self.shimmer_t += dt / 0.26
             if self.shimmer_t >= 1.0:
                 self.shimmer_t = -1.0
             else:
@@ -336,21 +372,21 @@ class CursorVisualState:
         if self.is_resting_in_dock and animate_breathing:
             self.breath_phase = (self.breath_phase + dt * (2.0 * math.pi / 2.6)) % (2.0 * math.pi)
 
-        # Motion trail sampling & aging (short translucent whisper when moving fast)
+        # Short crisp motion trail (0.11s lifetime)
         speed = math.hypot(self.vx, self.vy)
-        if self.is_visible_on_overlay and speed > 90.0:
+        if self.is_visible_on_overlay and speed > 140.0:
             self._trail_accum_s += dt
-            if self._trail_accum_s >= 0.014:
+            if self._trail_accum_s >= 0.012:
                 self._trail_accum_s = 0.0
                 self.trail.append((self.x, self.y, 0.0))
-                if len(self.trail) > 14:
-                    self.trail = self.trail[-14:]
+                if len(self.trail) > 9:
+                    self.trail = self.trail[-9:]
 
         if self.trail:
             aged: list[tuple[float, float, float]] = []
             for tx_pt, ty_pt, age in self.trail:
                 new_age = age + dt
-                if new_age < 0.22:
+                if new_age < 0.11:
                     aged.append((tx_pt, ty_pt, new_age))
             self.trail = aged
             if self.trail:
@@ -360,7 +396,7 @@ class CursorVisualState:
 
 
 class CursorPhysicsEngine:
-    """Coordinates 60fps physics, dock-slot arcs, ripples, and trails for all cursors."""
+    """Coordinates 60fps Skydive physics, dock-slot arcs, ripples, and trails."""
 
     def __init__(self) -> None:
         self._cursors: dict[str, CursorVisualState] = {}
@@ -421,7 +457,6 @@ class CursorPhysicsEngine:
                 )
                 self._cursors[snap.id] = vis
 
-            # Always refresh metadata & exact dock slot coordinates
             vis.name = snap.name
             vis.role = snap.role
             vis.color_hex = snap.color_hex or vis.color_hex
@@ -438,7 +473,6 @@ class CursorPhysicsEngine:
             prev_state = vis.state
             new_state = snap.state
 
-            # Handle state transitions with liquid Bézier launch & return arcs
             if new_state in ACTIVE_OVERLAY_STATES:
                 if vis.is_resting_in_dock or vis.flight_mode == "return":
                     vis.state = new_state
@@ -456,21 +490,18 @@ class CursorPhysicsEngine:
                     vis.x, vis.y = vis.dock_x, vis.dock_y
                     vis.target_x, vis.target_y = vis.dock_x, vis.dock_y
 
-            # Trigger click micro-pulse + ripple on new click edge or timestamp advance
             new_click = (snap.is_clicking and not vis.was_clicking) or (
                 snap.ripple_ts > 0.0 and snap.ripple_ts > vis.last_ripple_ts
             )
             if new_click and vis.is_visible_on_overlay:
                 vis.last_ripple_ts = max(vis.last_ripple_ts, snap.ripple_ts)
                 ripple = vis.trigger_click()
-                # Anchor ripple at snapshot click coordinate if provided
                 if snap.x or snap.y:
                     ripple.x = float(snap.x)
                     ripple.y = float(snap.y)
                 self._ripples.append(ripple)
             vis.was_clicking = snap.is_clicking
 
-        # Gracefully return any removed active cursors back to their dock slot
         for cid, vis in list(self._cursors.items()):
             if cid not in seen_ids:
                 if vis.is_resting_in_dock and vis.shimmer_t < 0.0:
@@ -479,21 +510,25 @@ class CursorPhysicsEngine:
                     vis.glide_to_dock()
 
     def return_all_to_dock(self) -> None:
-        """Immediately abort all flights and glide every active cursor back to its dock slot."""
+        """Swiftly glide every active cursor back into its dock slot (0.16s)."""
         for vis in self._cursors.values():
             if not vis.is_resting_in_dock:
                 vis.glide_to_dock()
 
+    def snap_all_to_dock(self) -> None:
+        """Immediately seat every cursor in its dock slot and clear transient effects."""
+        for vis in self._cursors.values():
+            vis.snap_to_dock(with_shimmer=False)
+        self._ripples.clear()
+        self._kill_flash_t = -1.0
+
     def trigger_kill_flash(self) -> None:
-        """Trigger a crisp 220ms crimson emergency-stop visual pulse and dock recall."""
+        """Trigger a crisp 180ms crimson emergency-stop pulse and swift dock recall."""
         self._kill_flash_t = 0.0
         self.return_all_to_dock()
 
     def step(self, dt: float, *, animate_breathing: bool = False) -> bool:
-        """Advance all cursor physics, ripples, and flash by `dt` seconds.
-
-        Returns True if another 60fps repaint frame is needed (False -> 0% idle CPU).
-        """
+        """Advance all cursor physics, ripples, and flash by `dt` seconds."""
         dt = max(1e-4, min(dt, 0.05))
         needs_frame = False
 
@@ -507,7 +542,7 @@ class CursorPhysicsEngine:
                 needs_frame = True
 
         if self._kill_flash_t >= 0.0:
-            self._kill_flash_t += dt / 0.22
+            self._kill_flash_t += dt / 0.18
             if self._kill_flash_t >= 1.0:
                 self._kill_flash_t = -1.0
             else:
@@ -518,9 +553,14 @@ class CursorPhysicsEngine:
 
 __all__ = [
     "ACTIVE_OVERLAY_STATES",
+    "CLICK_RIPPLE_DURATION_S",
+    "LAUNCH_DURATION_S",
+    "RETURN_DURATION_S",
+    "SPRING_OMEGA",
     "ClickRipple",
     "CursorPhysicsEngine",
     "CursorVisualState",
+    "ease_out_expo",
     "ease_out_quint",
     "smootherstep_quint",
 ]

@@ -311,3 +311,39 @@ def test_install_fl_studio_scripts_into_tmp_path(tmp_path: Path) -> None:
     assert pr_dst.is_file() and pr_dst.name == "aether_apply.pyscript"
     assert "Settings/Hardware/AetherBridge" in midi_dst.as_posix()
     assert "Settings/Piano roll scripts/Aether" in pr_dst.as_posix()
+
+
+def test_expert_loader_resolves_pyinstaller_meipass_cleanly(tmp_path: Path, monkeypatch) -> None:
+    """Verify ExpertRegistry and install_fl_studio_scripts resolve bundled experts under PyInstaller _MEIPASS."""
+    meipass_root = tmp_path / "_meipass_frozen"
+    bundled_experts = meipass_root / "aether" / "experts"
+
+    # Create a bundled custom pack + bundled FL scripts inside simulated _MEIPASS
+    pack_dir = bundled_experts / "frozen_demo_app"
+    pack_dir.mkdir(parents=True)
+    (pack_dir / "expert.yaml").write_text(
+        "id: frozen_demo_app\n"
+        "name: Frozen App\n"
+        "description: Loaded from PyInstaller _MEIPASS\n"
+        "prompt_keywords:\n"
+        "  - frozenapp\n",
+        encoding="utf-8",
+    )
+
+    fl_scripts = bundled_experts / "fl_studio" / "fl_scripts"
+    fl_scripts.mkdir(parents=True)
+    (fl_scripts / "device_AetherBridge.py").write_text("# frozen midi bridge\n", encoding="utf-8")
+    (fl_scripts / "aether_apply.pyscript").write_text("# frozen pianoroll script\n", encoding="utf-8")
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(meipass_root), raising=False)
+
+    reg = ExpertRegistry(custom_dir=tmp_path / "empty_custom")
+    packs = reg.load_all()
+    assert any(p.id == "frozen_demo_app" for p in packs)
+
+    fl_out = tmp_path / "FLUserFrozen"
+    res = install_fl_studio_scripts(fl_user_data_dir=fl_out)
+    assert res["ok"] is True
+    assert Path(res["midi_script_path"]).read_text(encoding="utf-8") == "# frozen midi bridge\n"
+    assert Path(res["pianoroll_script_path"]).read_text(encoding="utf-8") == "# frozen pianoroll script\n"

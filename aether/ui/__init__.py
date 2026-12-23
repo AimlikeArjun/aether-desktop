@@ -1,16 +1,21 @@
-"""Aether Liquid Translucent Windows 11 UI & 60fps Multi-Cursor Engine."""
+"""Aether Liquid Translucent Windows 11 UI & Skydive-Fast 60fps Multi-Cursor Engine."""
 
 from __future__ import annotations
 
-from aether.ui.command_bar import LiquidCommandBar, SpotlightCommandBar
+from aether.ui.command_bar import LiquidChatBox, LiquidCommandBar, SpotlightCommandBar
 from aether.ui.dock import FloatingGlassDock, RightCursorDock
 from aether.ui.icons import ICONS, build_svg_xml, make_icon, render_svg_pixmap
 from aether.ui.overlay import MultiCursorOverlay, MultiCursorOverlayManager
 from aether.ui.physics import (
     ACTIVE_OVERLAY_STATES,
+    CLICK_RIPPLE_DURATION_S,
+    LAUNCH_DURATION_S,
+    RETURN_DURATION_S,
+    SPRING_OMEGA,
     ClickRipple,
     CursorPhysicsEngine,
     CursorVisualState,
+    ease_out_expo,
     ease_out_quint,
     smootherstep_quint,
 )
@@ -30,12 +35,17 @@ from aether.ui.theme import (
 
 __all__ = [
     "ACTIVE_OVERLAY_STATES",
+    "CLICK_RIPPLE_DURATION_S",
     "ICONS",
+    "LAUNCH_DURATION_S",
+    "RETURN_DURATION_S",
+    "SPRING_OMEGA",
     "TOKENS",
     "ClickRipple",
     "CursorPhysicsEngine",
     "CursorVisualState",
     "FloatingGlassDock",
+    "LiquidChatBox",
     "LiquidCommandBar",
     "LiquidGlassPanel",
     "MultiCursorOverlay",
@@ -47,6 +57,7 @@ __all__ = [
     "apply_overlay_win11_glass",
     "apply_panel_liquid_glass",
     "build_svg_xml",
+    "ease_out_expo",
     "ease_out_quint",
     "liquid_qss",
     "make_font",

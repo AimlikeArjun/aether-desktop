@@ -1,20 +1,16 @@
-"""Dynamic zero-fixed-rule GoalPlanner & live DAG mutator powered by Gemini.
+"""Fast general-purpose GoalPlanner & live DAG mutator powered by Gemini.
 
 Key properties:
-- Zero rigid scripts: reasons from ANY user prompt + ANY current ScreenFrame
-  (including a completely blank Windows 11 Desktop) + dynamically matched
-  optional Expert Pack guidance & tools.
+- General-purpose autonomous desktop AI by default: reasons from ANY user prompt +
+  ANY current ScreenFrame (browser, terminal, files, editors, creative apps, etc.).
+- Optional Expert Packs (such as FL Studio or user custom packs) activate silently
+  ONLY when matched to the user's prompt or foreground app.
 - Produces elastic dependency DAGs:
-  - Sequential prerequisite tasks first (e.g., 1 solo Navigator cursor presses
-    Win, types app name, opens FL Studio).
-  - Parallelizable downstream tasks unlocked once prerequisites finish (e.g.,
-    Drums, Melody, 808 Bass, Chords, Audio Audit bursting up to `max_cursors`).
-- Prefers 0-token programmatic channels (`fl_midi`, `fl_pianoroll`, `shell_fs`,
-  `browser_cdp`, `uia_direct`) over pixel clicking whenever tools exist.
-- Structures prompts with static system instructions + Expert Pack knowledge at
-  the prefix to maximize Gemini's free implicit context caching (>=4,096 tokens).
-- Supports incremental `replan(...)` (`GraphPatch`) on unexpected popups, task
-  failures, Auditor escalations, or mid-run user steering without wiping done work.
+  - Simple or sequential goals stay 1 concise task (solo cursor, zero overhead).
+  - Multi-part goals requiring an app launch first use a solo prerequisite Navigator
+    task (`t1`), then unlock parallelizable subtasks (`dependencies=["t1"]`).
+- Compact prompts + low-latency media resolution target <500ms plan generation.
+- Supports incremental `replan(...)` (`GraphPatch`) without wiping completed work.
 """
 
 from __future__ import annotations
@@ -41,38 +37,26 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Prompt Builders (Prefix-Stable for Implicit Context Caching)
+# Compact General-Purpose System Prompt (Prefix-Stable for Caching & Speed)
 # ---------------------------------------------------------------------------
 
 _PLANNER_STATIC_SYSTEM = """\
-You are Aether's Autonomous Goal Planner on Windows 11.
-You have ZERO hardcoded scripts. Given ANY user prompt, the current live desktop screenshot,
-compact Windows UI Automation (UIA) elements, and optional contextual Expert Pack guidance,
-you produce a clean, practical, elastic Task DAG.
+You are Aether's fast Autonomous Desktop Planner on Windows 11.
+Given ANY user goal, the current screenshot, compact UIA controls, and optional matched Expert Pack tools,
+produce a minimal, fast, elastic TaskPlan in STRICT JSON.
 
-CRITICAL ARCHITECTURAL RULES:
-1. ELASTIC 1 -> N -> 1 SCALING:
-   - Look closely at the current screenshot and active window title/process.
-   - If the required application is NOT open or focused yet (e.g., we are on the Windows 11 Desktop),
-     create a SINGLE solo prerequisite task (`id="t1"`, `role_hint="navigator"`, `channel="gui_arbiter"`,
-     `dependencies=[]`) to launch/open/focus it cleanly (e.g., press Win key, search app name, press Enter, wait for launch).
-   - Put all downstream independent subtasks with `dependencies=["t1"]` so Aether stays at 1 cursor during
-     launch and then bursts smoothly to multiple parallel cursors once the app is open!
-   - If the goal is purely sequential, keep a clean linear chain so only 1 cursor is used.
-2. PREFER 0-TOKEN PROGRAMMATIC CHANNELS OVER PIXELS:
-   - `fl_midi` / `fl_pianoroll`: when FL Studio tools are available (generating MIDI, tempo, mixer, piano roll).
-   - `shell_fs`: file organization, creating folders, checking files, running safe scripts.
-   - `browser_cdp`: parallel web research/browsing when browser tools are available.
-   - `uia_direct`: standard Win32/WinUI controls visible in UIA.
-   - `audio_loopback`: listening/auditing DAW audio output.
-   - `gui_arbiter`: visual desktop interaction (Start menu, custom canvases, VSTs, clicks/hotkeys).
-3. NO RIGID PIXEL COORDINATES IN PLANS:
-   - Describe clear, verifiable task objectives and expected visual/tool outcomes.
-   - Workers ground live coordinates dynamically at execution time.
-4. CONCISE, HIGH-LEVERAGE TASKS:
-   - Aim for 1 to 7 well-scoped tasks (never micro-fragment every single click into separate tasks).
-   - Populate `shared_context_json` with key parameters everyone shares (e.g. `{"bpm": 140, "key": "F minor", "style": "dark trap"}`).
-   - Output STRICT valid JSON matching the requested schema.
+RULES:
+1. SPEED & MINIMALISM:
+   - Simple or single-app goals (e.g. open an app and search/type/click, run a command, organize files) -> emit 1 task (`t1`, `recommended_cursors=1`). Never split a quick workflow into tiny sequential steps!
+   - Multi-part parallel goals where the target app is NOT yet open -> emit 1 solo Navigator launch task (`id="t1"`, `role_hint="navigator"`, `channel="gui_arbiter"`, `dependencies=[]`), and put independent parallel subtasks with `dependencies=["t1"]` (2 to 6 tasks max).
+2. CHANNELS (prefer 0-token tools when available):
+   - `shell_fs`: files, folders, scripts, terminal commands when tools exist.
+   - `browser_cdp`: web research/browsing when browser tools exist.
+   - `uia_direct`: standard Windows controls visible in UIA.
+   - `gui_arbiter`: visual desktop interaction, app launch (Win key -> search -> Enter), custom canvases.
+   - Use any specialized Expert Pack channel ONLY if listed in the matched Expert Pack / Direct Tools section below.
+3. NO HARDCODED PIXELS: Describe clear, verifiable outcomes; workers ground live coordinates dynamically and batch actions.
+4. Put shared parameters (paths, URLs, queries, settings) in `shared_context_json` (JSON object string).
 """
 
 
@@ -88,17 +72,17 @@ def _format_experts_context(
         if pack.description:
             lines.append(pack.description)
         if pack.shortcuts:
-            shortcut_pairs = ", ".join(f"{k}={v}" for k, v in list(pack.shortcuts.items())[:24])
+            shortcut_pairs = ", ".join(f"{k}={v}" for k, v in list(pack.shortcuts.items())[:18])
             lines.append(f"Shortcuts: {shortcut_pairs}")
         if pack.knowledge_text:
-            lines.append(pack.knowledge_text[:3500])
+            lines.append(pack.knowledge_text[:1800])
         if pack.auditor_rubric:
-            lines.append(f"Quality Rubric: {pack.auditor_rubric[:800]}")
+            lines.append(f"Rubric: {pack.auditor_rubric[:400]}")
         sections.append("\n".join(lines))
 
     if available_tools:
-        tool_lines = ["### Available 0-Token Direct Tools:"]
-        for name, desc in list(available_tools.items())[:30]:
+        tool_lines = ["### Direct Tools (`action='tool_call'`):"]
+        for name, desc in list(available_tools.items())[:24]:
             tool_lines.append(f"- `{name}`: {desc}")
         sections.append("\n".join(tool_lines))
 
@@ -188,28 +172,23 @@ class GoalPlanner:
         *,
         available_tools: dict[str, str] | None = None,
         max_cursors: int = 5,
-        effort: ModelEffort = ModelEffort.BALANCED,
+        effort: ModelEffort = ModelEffort.FAST,
     ) -> TaskPlan:
-        """Generate an initial elastic TaskPlan from ANY user goal & desktop frame."""
+        """Generate an initial elastic TaskPlan from ANY user goal & desktop frame (<500ms target)."""
         experts_list = experts or []
         system_instruction = self._build_system_instruction(experts_list, available_tools)
 
         prompt = (
-            f"USER GOAL: {goal}\n"
-            f"MAX CONCURRENT CURSORS ALLOWED: {max_cursors}\n"
-            f"CURRENT SCREEN: {frame.width}x{frame.height}\n"
-            f"ACTIVE WINDOW: {frame.active_window_title or '(Desktop / Unknown)'}\n"
-            f"ACTIVE PROCESS: {frame.active_process_name or '(unknown)'}\n"
-            f"VISIBLE UIA ELEMENTS:\n{frame.format_uia_compact(limit=60)}\n\n"
-            "Inspect the attached desktop screenshot and create an optimal elastic TaskPlan.\n"
-            "- If an app must be launched first from Desktop/Start Menu, make t1 a solo sequential "
-            "Navigator task and have parallel tasks depend on t1.\n"
-            "- Use `shared_context_json` as a JSON object string for shared parameters.\n"
-            "- Set `recommended_cursors` between 1 and "
-            f"{min(6, max(1, max_cursors))} based on real parallelism."
+            f"GOAL: {goal}\n"
+            f"MAX_CURSORS: {min(6, max(1, max_cursors))} | SCREEN: {frame.width}x{frame.height}\n"
+            f"WINDOW: {frame.active_window_title or 'Desktop'} [{frame.active_process_name or 'explorer.exe'}]\n"
+            f"UIA:\n{frame.format_uia_compact(limit=40)}\n\n"
+            "Return the leanest elastic TaskPlan JSON. Use 1 task for simple goals; "
+            "use solo t1 launch + parallel tasks only when genuinely multi-stream."
         )
 
-        media_res = "high" if effort == ModelEffort.DEEP else "medium"
+        # Low-res vision for FAST/BALANCED keeps TTFT ultra-fast (<500ms)
+        media_res = "medium" if effort == ModelEffort.DEEP else "low"
         plan = await self._pool.generate_json(
             role="planner",
             prompt=prompt,
@@ -238,7 +217,7 @@ class GoalPlanner:
         experts: list[ExpertPackInfo] | None = None,
         *,
         available_tools: dict[str, str] | None = None,
-        effort: ModelEffort = ModelEffort.DEEP,
+        effort: ModelEffort = ModelEffort.BALANCED,
     ) -> GraphPatch:
         """Emit an incremental `GraphPatch` to adapt mid-run without losing DONE work."""
         experts_list = experts or []
@@ -250,28 +229,23 @@ class GoalPlanner:
                 "title": t.title,
                 "status": t.status.value,
                 "channel": t.channel.value,
-                "dependencies": t.dependencies,
+                "deps": t.dependencies,
                 "retries": t.retries,
-                "result_summary": t.result_summary[:140],
+                "summary": t.result_summary[:100],
             }
             for t in blackboard.tasks.values()
         ]
-        recent_hist = blackboard.recent_history(limit=12)
+        recent_hist = blackboard.recent_history(limit=8)
 
         prompt = (
-            f"ORIGINAL USER GOAL: {blackboard.goal}\n"
-            f"REPLAN TRIGGER REASON: {trigger_reason}\n"
-            f"SHARED CONTEXT: {json.dumps(blackboard.shared_context, ensure_ascii=False)}\n"
-            f"CURRENT TASK DAG:\n{json.dumps(current_tasks, indent=2, ensure_ascii=False)}\n"
-            f"RECENT ACTION HISTORY:\n{json.dumps(recent_hist, indent=2, ensure_ascii=False)}\n"
-            f"ACTIVE WINDOW: {frame.active_window_title or '(Desktop / Unknown)'} "
-            f"[{frame.active_process_name or 'unknown'}]\n"
-            f"VISIBLE UIA ELEMENTS:\n{frame.format_uia_compact(limit=60)}\n\n"
-            "Inspect the live screenshot and emit an incremental `GraphPatch`:\n"
-            "- NEVER modify or cancel tasks already in status `done`.\n"
-            "- If a popup/modal/login dialog is blocking progress, add a high-priority task to dismiss/handle it.\n"
-            "- If the user sent a live steering instruction, update/cancel/add tasks smoothly to honor it.\n"
-            "- Put any shared context changes in `context_updates_json` (JSON object string)."
+            f"GOAL: {blackboard.goal}\n"
+            f"TRIGGER: {trigger_reason}\n"
+            f"CONTEXT: {json.dumps(blackboard.shared_context, ensure_ascii=False)}\n"
+            f"DAG: {json.dumps(current_tasks, ensure_ascii=False)}\n"
+            f"HISTORY: {json.dumps(recent_hist, ensure_ascii=False)}\n"
+            f"WINDOW: {frame.active_window_title or 'Desktop'} [{frame.active_process_name or 'unknown'}]\n"
+            f"UIA:\n{frame.format_uia_compact(limit=40)}\n\n"
+            "Emit a concise incremental `GraphPatch` JSON. NEVER modify/cancel `done` tasks."
         )
 
         patch = await self._pool.generate_json(
@@ -280,7 +254,7 @@ class GoalPlanner:
             schema=GraphPatch,
             system_instruction=system_instruction,
             image_bytes=frame.jpeg_bytes or None,
-            media_resolution="high" if effort == ModelEffort.DEEP else "medium",
+            media_resolution="medium" if effort == ModelEffort.DEEP else "low",
             effort=effort,
             use_native_computer_use=False,
         )

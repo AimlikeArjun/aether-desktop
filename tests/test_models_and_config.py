@@ -144,15 +144,46 @@ def test_models_clamping_and_serialization() -> None:
 def test_mask_key_and_api_key_entry_redaction() -> None:
     assert mask_key("") == "<empty>"
     assert mask_key("short") == "****"
-    assert mask_key("AIzaSyDummyKeyValue1234567890ABCD") == "AIza...ABCD"
+    fake_aiza = "AIza" + "DummyTestVal00001234ABCD"
+    assert mask_key(fake_aiza) == "AIza...ABCD"
 
-    secret = "AIzaSySuperSecretNeverLogMe987654"
+    fake_aq = "AQ." + "TestAuthKeyPlaceholder9988"
+    assert mask_key(fake_aq) == "AQ.T...9988"
+
+    secret = "AQ." + "SuperSecretNeverLogMe987654"
     entry = ApiKeyEntry(label="  Proj A  ", key=f"  {secret}  ", project_hint=" proj-a ")
     assert entry.label == "Proj A"
     assert entry.key == secret
     assert secret not in repr(entry)
     assert secret not in str(entry)
-    assert "AIza...7654" in repr(entry)
+    assert "AQ.S...7654" in repr(entry)
+
+
+def test_v2_version_defaults_and_pyinstaller_meipass_helpers(tmp_path: Path, monkeypatch) -> None:
+    import sys
+
+    from aether import __version__
+    from aether.config import get_builtin_experts_dir, get_bundle_root
+
+    assert __version__ == "2.0.0"
+
+    cfg = AetherConfig()
+    assert cfg.min_idle_dock_ms == 350
+    assert cfg.action_pace == ActionPace.TURBO
+    # Retired gemini-2.0-flash must not be in default waterfalls
+    for models in (cfg.worker_models, cfg.planner_models, cfg.auditor_models):
+        assert "gemini-2.0-flash" not in models
+        assert any(m.startswith("gemini-2.5") for m in models)
+
+    # Simulate PyInstaller frozen onefile bundle with sys._MEIPASS
+    fake_bundle = tmp_path / "meipass_bundle"
+    fake_experts = fake_bundle / "aether" / "experts"
+    fake_experts.mkdir(parents=True)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(fake_bundle), raising=False)
+
+    assert get_bundle_root() == fake_bundle
+    assert get_builtin_experts_dir() == fake_experts
 
 
 def test_config_save_load_and_dotenv_merge(tmp_path: Path, monkeypatch) -> None:
@@ -164,10 +195,15 @@ def test_config_save_load_and_dotenv_merge(tmp_path: Path, monkeypatch) -> None:
     assert get_config_dir() == cfg_dir
     assert get_config_path() == cfg_dir / "config.json"
 
+    key1 = "AQ." + "TestKeyOne00000000000001"
+    key2 = "AIza" + "TestKeyTwo000000000002"
+    key3 = "AQ." + "EnvKeyThree000000000003"
+    key4 = "AIza" + "EnvKeyFour000000000004"
+
     cfg = AetherConfig(
         api_keys=[
-            ApiKeyEntry(label="P1", key="AIzaSyTestKeyOne0000000000000001", enabled=True),
-            ApiKeyEntry(label="P2", key="AIzaSyTestKeyTwo0000000000000002", enabled=False),
+            ApiKeyEntry(label="P1", key=key1, enabled=True),
+            ApiKeyEntry(label="P2", key=key2, enabled=False),
         ],
         max_cursors=99,
         min_idle_dock_ms=10,
@@ -184,24 +220,24 @@ def test_config_save_load_and_dotenv_merge(tmp_path: Path, monkeypatch) -> None:
 
     summary = cfg.redacted_summary()
     dumped_summary = json.dumps(summary)
-    assert "AIzaSyTestKeyOne0000000000000001" not in dumped_summary
-    assert "AIza...0001" in dumped_summary
+    assert key1 not in dumped_summary
+    assert mask_key(key1) in dumped_summary
 
     saved_path = save_config(cfg)
     assert saved_path.is_file()
 
-    # Write a .env in config dir and verify deduplicated merge
+    # Write a .env in config dir and verify deduplicated merge (AQ.* and AIza*)
     (cfg_dir / ".env").write_text(
-        'GEMINI_API_KEYS="AIzaSyTestKeyOne0000000000000001,AIzaSyEnvKeyThree00000000000003"\n'
-        "GEMINI_API_KEY=AIzaSyEnvKeyFour000000000000004\n",
+        f'GEMINI_API_KEYS="{key1},{key3}"\n'
+        f"GEMINI_API_KEY={key4}\n",
         encoding="utf-8",
     )
 
     loaded = load_config(saved_path, load_env=True)
     keys = [k.key for k in loaded.api_keys]
-    assert keys.count("AIzaSyTestKeyOne0000000000000001") == 1
-    assert "AIzaSyEnvKeyThree00000000000003" in keys
-    assert "AIzaSyEnvKeyFour000000000000004" in keys
+    assert keys.count(key1) == 1
+    assert key3 in keys
+    assert key4 in keys
 
     # Verify corrupt config falls back to defaults gracefully
     bad_path = tmp_path / "bad_config.json"

@@ -126,39 +126,114 @@ def test_screen_capturer_mock_diff_and_roi() -> None:
         uia.close()
 
 
-def test_input_engine_and_arbiter_dry_run_execution() -> None:
+def test_dwm_click_through_preserves_ws_ex_layered_and_transparent(monkeypatch) -> None:
+    """CRITICAL WIN11 REGRESSION TEST: click-through overlays MUST keep WS_EX_LAYERED | WS_EX_TRANSPARENT."""
+    import aether.platform.dwm as dwm_mod
+
+    required_click_through = (
+        dwm_mod.WS_EX_LAYERED
+        | dwm_mod.WS_EX_TRANSPARENT
+        | dwm_mod.WS_EX_TOPMOST
+        | dwm_mod.WS_EX_TOOLWINDOW
+        | dwm_mod.WS_EX_NOACTIVATE
+    )
+
+    # 1. Pure bitmask invariant: click_through=True MUST set BOTH WS_EX_LAYERED and WS_EX_TRANSPARENT
+    style_ct = dwm_mod._compute_overlay_ex_style(0, click_through=True)
+    assert (style_ct & required_click_through) == required_click_through
+
+    # Even if input ex_style already has WS_EX_LAYERED, click_through=True MUST NOT strip it
+    style_ct2 = dwm_mod._compute_overlay_ex_style(dwm_mod.WS_EX_LAYERED, click_through=True)
+    assert bool(style_ct2 & dwm_mod.WS_EX_LAYERED) is True
+    assert bool(style_ct2 & dwm_mod.WS_EX_TRANSPARENT) is True
+
+    # 2. Floating Acrylic windows (click_through=False) MUST clear WS_EX_TRANSPARENT & WS_EX_LAYERED
+    style_acrylic = dwm_mod._compute_overlay_ex_style(required_click_through, click_through=False)
+    assert bool(style_acrylic & dwm_mod.WS_EX_TRANSPARENT) is False
+    assert bool(style_acrylic & dwm_mod.WS_EX_LAYERED) is False
+    assert bool(style_acrylic & dwm_mod.WS_EX_TOPMOST) is True
+
+    # 3. Simulated Win32 path for configure_overlay_window / make_click_through_overlay
+    applied: dict[str, int] = {"ex_style": 0, "swp_calls": 0, "wda_calls": 0}
+
+    class _FakeUser32:
+        def SetWindowPos(self, *_args) -> int:
+            applied["swp_calls"] += 1
+            return 1
+
+        def SetWindowDisplayAffinity(self, *_args) -> int:
+            applied["wda_calls"] += 1
+            # Simulate Win11 ERROR_NOT_ENOUGH_MEMORY (8) best-effort fallback on layered windows
+            return 0
+
+    fake_u32 = _FakeUser32()
+    monkeypatch.setattr(dwm_mod.sys, "platform", "win32")
+    monkeypatch.setattr(dwm_mod, "_get_win32_libs", lambda: (None, fake_u32))
+    monkeypatch.setattr(dwm_mod, "_get_ex_style", lambda _u32, _hwnd: 0)
+    monkeypatch.setattr(
+        dwm_mod,
+        "_set_ex_style",
+        lambda _u32, _hwnd, val: applied.__setitem__("ex_style", int(val)),
+    )
+
+    ok = dwm_mod.make_click_through_overlay(12345, exclude_capture=True)
+    assert ok is True
+    assert (applied["ex_style"] & required_click_through) == required_click_through
+    assert applied["swp_calls"] == 1
+    assert applied["wda_calls"] == 1
+
+
+def test_input_engine_and_arbiter_dry_run_skydive_speed_and_abort() -> None:
     moves: list[tuple[int, int]] = []
     engine = InputEngine(dry_run=True, cursor_move_callback=lambda x, y: moves.append((x, y)))
     arbiter = InputArbiter(engine=engine)
     frame = ScreenFrame(width=1920, height=1080)
 
     async def _run() -> None:
+        t0 = time.perf_counter()
         click_act = AtomicAction(action="click", x=500, y=500)
         ok = await arbiter.execute_action("cursor-0", click_act, frame=frame, pace=ActionPace.TURBO)
         assert ok is True
-        assert moves, "Expected cursor_move_callback to be invoked during smooth move"
+        assert moves, "Expected cursor_move_callback to be invoked"
 
-        # Abort cancels execution cleanly
+        type_act = AtomicAction(action="type_text", text="Skydive fast typing!")
+        ok_type = await arbiter.execute_action("cursor-0", type_act, frame=frame, pace=ActionPace.TURBO)
+        assert ok_type is True
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.20, f"TURBO click+type took too long: {elapsed:.3f}s"
+
+        # Abort cancels execution cleanly and releases modifiers
         arbiter.abort_all()
+        assert arbiter.is_aborted is True
         ok_aborted = await arbiter.execute_action("cursor-0", click_act, frame=frame, pace=ActionPace.TURBO)
         assert ok_aborted is False
 
         arbiter.reset_abort()
-        type_act = AtomicAction(action="type_text", text="hello")
-        ok_type = await arbiter.execute_action("cursor-0", type_act, frame=frame, pace=ActionPace.TURBO)
-        assert ok_type is True
+        assert arbiter.is_aborted is False
 
     asyncio.run(_run())
 
 
-def test_safety_hook_manager_ignores_injected_and_detects_physical_events() -> None:
+def test_safety_hook_manager_chaining_ignores_injected_and_clears_on_stop() -> None:
+    import inspect
+    from aether.platform.safety_hooks import WM_MOUSEHWHEEL, WM_MOUSEWHEEL
+
     killed: list[bool] = []
     overridden: list[bool] = []
     spotlights: list[bool] = []
 
+    # Default move_deadzone_px raised to 22.0 in v2
+    default_hooks = SafetyHookManager()
+    assert default_hooks._move_deadzone_px == 22.0
+
+    # Verify Win32 low-level hook callbacks unconditionally chain to CallNextHookEx (never swallow events!)
+    pump_src = inspect.getsource(SafetyHookManager._run_win32_hook_pump)
+    assert "return int(user32.CallNextHookEx(None, n_code, w_param, l_param))" in pump_src
+    assert pump_src.count("CallNextHookEx(None, n_code, w_param, l_param)") >= 2
+
     hooks = SafetyHookManager(
         esc_window_s=0.45,
-        move_deadzone_px=12.0,
+        move_deadzone_px=22.0,
         override_cooldown_s=0.0,
         on_kill_switch=lambda: killed.append(True),
         on_user_override=lambda: overridden.append(True),
@@ -167,6 +242,7 @@ def test_safety_hook_manager_ignores_injected_and_detects_physical_events() -> N
     hooks.start()
     try:
         hooks.set_agents_active(True)
+        assert hooks.agents_active is True
 
         # 1. Synthetic/injected events MUST be ignored (LLMHF_INJECTED / LLKHF_INJECTED / AETHER_EXTRA_INFO)
         hooks.process_mouse_event(100, 100, LLMHF_INJECTED, AETHER_EXTRA_INFO, WM_MOUSEMOVE)
@@ -178,13 +254,20 @@ def test_safety_hook_manager_ignores_injected_and_detects_physical_events() -> N
         assert killed == []
         assert overridden == []
 
-        # 2. Physical mouse movement > deadzone while agents active -> user override
+        # 2. Scroll wheel events never block or falsely trigger override; tiny <22px jitters ignored
+        assert hooks.process_mouse_event(100, 100, 0, 0, WM_MOUSEWHEEL) is None
+        assert hooks.process_mouse_event(100, 100, 0, 0, WM_MOUSEHWHEEL) is None
         hooks.process_mouse_event(100, 100, 0, 0, WM_MOUSEMOVE)
+        hooks.process_mouse_event(110, 100, 0, 0, WM_MOUSEMOVE)  # 10px < 22px deadzone
+        time.sleep(0.05)
+        assert overridden == []
+
+        # 3. Physical mouse movement > 22px deadzone while agents active -> user override
         hooks.process_mouse_event(140, 100, 0, 0, WM_MOUSEMOVE)
         time.sleep(0.05)
         assert len(overridden) >= 1
 
-        # 3. Physical Ctrl+Space -> spotlight hotkey
+        # 4. Physical Ctrl+Space -> spotlight hotkey
         hooks.process_key_event(VK_CONTROL, 0, 0, WM_KEYDOWN)
         hooks.process_key_event(VK_SPACE, 0, 0, WM_KEYDOWN)
         hooks.process_key_event(VK_SPACE, 0, 0, WM_KEYUP)
@@ -192,7 +275,7 @@ def test_safety_hook_manager_ignores_injected_and_detects_physical_events() -> N
         time.sleep(0.05)
         assert len(spotlights) >= 1
 
-        # 4. Physical double-Esc within window -> kill switch
+        # 5. Physical double-Esc within window -> kill switch
         hooks.process_key_event(VK_ESCAPE, 0, 0, WM_KEYDOWN)
         hooks.process_key_event(VK_ESCAPE, 0, 0, WM_KEYUP)
         hooks.process_key_event(VK_ESCAPE, 0, 0, WM_KEYDOWN)
@@ -202,6 +285,9 @@ def test_safety_hook_manager_ignores_injected_and_detects_physical_events() -> N
         assert hooks.kill_event.is_set()
     finally:
         hooks.stop()
+
+    # CRITICAL v2 INVARIANT: stop() MUST clear agents_active to False
+    assert hooks.agents_active is False
 
 
 def test_audio_loopback_capturer_dsp_metrics() -> None:

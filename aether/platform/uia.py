@@ -64,27 +64,56 @@ PROCESS_QUERY_LIMITED_INFORMATION: int = 0x1000
 COINIT_MULTITHREADED: int = 0x0
 
 
-def _get_foreground_window_win32() -> tuple[int, str, str]:
-    """Return ``(hwnd, window_title, process_name)`` on Windows via pure ctypes."""
-    if sys.platform != "win32":
-        return 0, "", ""
+_uia_user32: Any = None
+_uia_kernel32: Any = None
 
-    try:
+
+def _get_uia_win32_libs() -> tuple[Any, Any]:
+    global _uia_user32, _uia_kernel32
+    if _uia_user32 is None or _uia_kernel32 is None:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
         user32.GetForegroundWindow.argtypes = []
         user32.GetForegroundWindow.restype = ctypes.c_void_p
-
-        hwnd = user32.GetForegroundWindow()
-        if not hwnd:
-            return 0, "", ""
-
-        # Window title
         user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
         user32.GetWindowTextLengthW.restype = ctypes.c_int
         user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
         user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowThreadProcessId.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        _uia_user32 = user32
+        _uia_kernel32 = kernel32
+    return _uia_user32, _uia_kernel32
+
+
+def _get_foreground_window_win32() -> tuple[int, str, str]:
+    """Return ``(hwnd, window_title, process_name)`` on Windows via cached pure ctypes."""
+    if sys.platform != "win32":
+        return 0, "", ""
+
+    try:
+        user32, kernel32 = _get_uia_win32_libs()
+
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return 0, "", ""
 
         length = int(user32.GetWindowTextLengthW(hwnd))
         title = ""
@@ -93,29 +122,10 @@ def _get_foreground_window_win32() -> tuple[int, str, str]:
             user32.GetWindowTextW(hwnd, buf, length + 1)
             title = buf.value.strip()
 
-        # Process executable basename
-        user32.GetWindowThreadProcessId.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_uint32),
-        ]
-        user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
-
         pid = ctypes.c_uint32(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         process_name = ""
         if pid.value:
-            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.QueryFullProcessImageNameW.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_uint32,
-                ctypes.c_wchar_p,
-                ctypes.POINTER(ctypes.c_uint32),
-            ]
-            kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.restype = ctypes.c_int
-
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid.value)
             if handle:
                 try:
@@ -186,7 +196,7 @@ class UIAInspector:
     Also exported as ``UIAutomationReader``.
     """
 
-    def __init__(self, *, timeout_s: float = 1.5) -> None:
+    def __init__(self, *, timeout_s: float = 0.75) -> None:
         self._timeout_s = max(0.1, float(timeout_s))
         self._closed = False
         self._lock = threading.Lock()

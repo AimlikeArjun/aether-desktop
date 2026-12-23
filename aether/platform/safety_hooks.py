@@ -5,11 +5,13 @@ Safety guarantees:
   ``LLKHF_INJECTED (0x10)`` or ``dwExtraInfo == AETHER_EXTRA_INFO (0xAE74E801)``.
 - Physical double-``Esc`` within ``esc_window_s`` (<450ms) triggers
   ``on_kill_switch`` in <5ms.
-- Physical mouse movement >12px or physical mouse click while agents are active
+- Physical mouse movement >22px or physical mouse click while agents are active
   triggers ``on_user_override`` in <2ms.
 - Physical ``Alt+Space`` or ``Ctrl+Space`` triggers ``on_spotlight_hotkey``.
 - Zero blocking inside Win32 hook callbacks (non-blocking ``SimpleQueue`` handoff
   to a lightweight dispatcher thread so Windows never hits ``LowLevelHooksTimeout``).
+- ``_kb_cb`` and ``_ms_cb`` unconditionally pass every event to ``CallNextHookEx``
+  and NEVER swallow clicks, moves, or ``WM_MOUSEWHEEL`` events.
 - Safe no-op with deterministic manual/simulation trigger methods on Linux/macOS.
 """
 
@@ -22,7 +24,7 @@ import queue
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 from aether.platform.input_driver import AETHER_EXTRA_INFO
 
@@ -44,6 +46,8 @@ WM_MOUSEMOVE: int = 0x0200
 WM_LBUTTONDOWN: int = 0x0201
 WM_RBUTTONDOWN: int = 0x0204
 WM_MBUTTONDOWN: int = 0x0207
+WM_MOUSEWHEEL: int = 0x020A
+WM_MOUSEHWHEEL: int = 0x020E
 
 WM_QUIT: int = 0x0012
 
@@ -113,7 +117,7 @@ class SafetyHookManager:
     def __init__(
         self,
         esc_window_s: float = 0.45,
-        move_deadzone_px: float = 12.0,
+        move_deadzone_px: float = 22.0,
         *,
         on_kill_switch: Callable[[], None] | None = None,
         on_user_override: Callable[[], None] | None = None,
@@ -149,6 +153,8 @@ class SafetyHookManager:
         self._dispatch_thread: threading.Thread | None = None
         self._hook_thread: threading.Thread | None = None
         self._hook_thread_id: int = 0
+        self._kb_hook: Any = None
+        self._ms_hook: Any = None
         self._kb_proc: Any = None
         self._ms_proc: Any = None
         self._user32: Any = None
@@ -161,13 +167,17 @@ class SafetyHookManager:
     def agents_active(self) -> bool:
         return self._agents_active
 
+    @property
+    def move_deadzone_px(self) -> float:
+        return self._move_deadzone_px
+
     def set_agents_active(self, active: bool) -> None:
         """Toggle physical-mouse override watching (enable only while cursors are running)."""
         flag = bool(active)
         self._agents_active = flag
+        # Always reset baseline anchor when toggling so stale coordinates never trigger
+        self._last_phys_pt = None
         if flag:
-            # Reset baseline point so the next physical move establishes a fresh anchor
-            self._last_phys_pt = None
             self.override_event.clear()
 
     def start(
@@ -216,8 +226,10 @@ class SafetyHookManager:
             self._hook_thread.start()
 
     def stop(self) -> None:
-        """Unhook Win32 hooks and stop background threads cleanly."""
+        """Unhook both ``WH_KEYBOARD_LL`` and ``WH_MOUSE_LL``, clear ``agents_active``, and stop threads."""
         with self._lock:
+            self._agents_active = False
+            self._last_phys_pt = None
             if not self._running:
                 return
             self._running = False
@@ -234,12 +246,41 @@ class SafetyHookManager:
 
         if self._hook_thread is not None and self._hook_thread.is_alive():
             self._hook_thread.join(timeout=1.5)
+            # Retry WM_QUIT once in case the message queue finished initializing right after first post
+            if self._hook_thread.is_alive() and sys.platform == "win32":
+                with self._lock:
+                    tid = self._hook_thread_id
+                    user32 = self._user32
+                if tid and user32 is not None:
+                    try:
+                        user32.PostThreadMessageW(tid, WM_QUIT, 0, 0)
+                    except Exception:
+                        pass
+                self._hook_thread.join(timeout=1.0)
+
+        # Guarantee both hooks are unhooked even if the pump thread exited abnormally
+        if sys.platform == "win32":
+            with self._lock:
+                kb_hook, self._kb_hook = self._kb_hook, None
+                ms_hook, self._ms_hook = self._ms_hook, None
+                u32 = self._user32
+            if u32 is not None:
+                for hhook in (kb_hook, ms_hook):
+                    if hhook:
+                        try:
+                            u32.UnhookWindowsHookEx(hhook)
+                        except Exception as exc:
+                            logger.debug("Fallback UnhookWindowsHookEx failed: %s", exc)
+
         if self._dispatch_thread is not None and self._dispatch_thread.is_alive():
             self._dispatch_thread.join(timeout=1.5)
 
         self._hook_thread = None
         self._dispatch_thread = None
         self._hook_thread_id = 0
+        self._kb_proc = None
+        self._ms_proc = None
+        self._user32 = None
 
     # ------------------------------------------------------------------
     # Pure event-classification core (shared by Win32 hooks & Linux tests)
@@ -474,30 +515,39 @@ class SafetyHookManager:
             kernel32.GetCurrentThreadId.argtypes = []
             kernel32.GetCurrentThreadId.restype = ctypes.c_uint32
 
-            self._user32 = user32
-            self._hook_thread_id = int(kernel32.GetCurrentThreadId())
+            with self._lock:
+                self._user32 = user32
+                self._hook_thread_id = int(kernel32.GetCurrentThreadId())
 
             def _kb_cb(n_code: int, w_param: int, l_param: int) -> int:
-                if n_code >= 0 and l_param:
-                    info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                    self.process_key_event(
-                        int(info.vkCode),
-                        int(info.flags),
-                        int(info.dwExtraInfo),
-                        int(w_param),
-                    )
+                try:
+                    if n_code >= 0 and l_param:
+                        info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                        self.process_key_event(
+                            int(info.vkCode),
+                            int(info.flags),
+                            int(info.dwExtraInfo),
+                            int(w_param),
+                        )
+                except Exception:
+                    pass
+                # NEVER swallow any keyboard event — unconditionally chain to next hook
                 return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
 
             def _ms_cb(n_code: int, w_param: int, l_param: int) -> int:
-                if n_code >= 0 and l_param and self._agents_active:
-                    info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    self.process_mouse_event(
-                        int(info.pt.x),
-                        int(info.pt.y),
-                        int(info.flags),
-                        int(info.dwExtraInfo),
-                        int(w_param),
-                    )
+                try:
+                    if n_code >= 0 and l_param and self._agents_active:
+                        info = ctypes.cast(l_param, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                        self.process_mouse_event(
+                            int(info.pt.x),
+                            int(info.pt.y),
+                            int(info.flags),
+                            int(info.dwExtraInfo),
+                            int(w_param),
+                        )
+                except Exception:
+                    pass
+                # NEVER swallow any mouse click, move, or WM_MOUSEWHEEL event!
                 return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
 
             # Store strong references on self so ctypes closures are never GC'd
@@ -506,6 +556,11 @@ class SafetyHookManager:
 
             kb_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_proc, None, 0)
             ms_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._ms_proc, None, 0)
+            with self._lock:
+                self._kb_hook = kb_hook
+                self._ms_hook = ms_hook
+                still_running = self._running
+
             if not kb_hook or not ms_hook:
                 logger.warning(
                     "SetWindowsHookExW returned kb=%s ms=%s (err=%d)",
@@ -516,14 +571,18 @@ class SafetyHookManager:
 
             msg = _MSG()
             try:
-                while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                    user32.TranslateMessage(ctypes.byref(msg))
-                    user32.DispatchMessageW(ctypes.byref(msg))
+                if still_running:
+                    while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+                        user32.TranslateMessage(ctypes.byref(msg))
+                        user32.DispatchMessageW(ctypes.byref(msg))
             finally:
-                if kb_hook:
-                    user32.UnhookWindowsHookEx(kb_hook)
-                if ms_hook:
-                    user32.UnhookWindowsHookEx(ms_hook)
+                with self._lock:
+                    kh, self._kb_hook = self._kb_hook, None
+                    mh, self._ms_hook = self._ms_hook, None
+                if kh:
+                    user32.UnhookWindowsHookEx(kh)
+                if mh:
+                    user32.UnhookWindowsHookEx(mh)
         except Exception as exc:
             logger.warning("Win32 safety hook pump terminated with error: %s", exc)
 
@@ -558,7 +617,9 @@ __all__ = [
     "WM_KEYUP",
     "WM_LBUTTONDOWN",
     "WM_MBUTTONDOWN",
+    "WM_MOUSEHWHEEL",
     "WM_MOUSEMOVE",
+    "WM_MOUSEWHEEL",
     "WM_QUIT",
     "WM_RBUTTONDOWN",
     "WM_SYSKEYDOWN",

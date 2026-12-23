@@ -1,15 +1,16 @@
-"""Full-screen click-through 60fps multi-cursor canvas & Coach Mode annotation overlay.
+"""Full-screen click-through 60fps multi-cursor canvas & annotation overlay.
 
-Implements the strict Windows 11 composition rule from RESEARCH_WIN11_UI.md:
-- On Windows 11 (`sys.platform == "win32"`), NEVER sets `Qt.WA_TranslucentBackground`!
-  Uses `Qt.WA_NoSystemBackground`, `QPainter.CompositionMode_Clear`, and
-  `apply_overlay_win11_glass(hwnd)` (`apply_sheet_of_glass` + `make_click_through_overlay`
-  + `exclude_from_capture`) so `WDA_EXCLUDEFROMCAPTURE` succeeds without
-  `ERROR_NOT_ENOUGH_MEMORY = 8` and cursors remain invisible to Gemini screenshots.
-- On non-Windows (Linux headless tests, macOS), cleanly falls back to
-  `Qt.WA_TranslucentBackground`.
-- Runs its 60fps `QTimer` ONLY while cursors, ripples, trails, annotations, or a kill
-  flash are active -> 0% CPU usage when completely idle!
+Critical Windows 11 click/scroll pass-through invariants:
+1. ALWAYS uses `Qt.WidgetAttribute.WA_TranslucentBackground` (including on `win32`)
+   paired with `apply_overlay_win11_glass(hwnd)` (`make_click_through_overlay` setting
+   `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`)
+   re-applied on every `showEvent`. This guarantees 100% native click-through AND
+   scroll-wheel pass-through across all Windows 11 apps.
+2. AUTO-HIDE WHEN IDLE/STOPPED: Whenever every cursor is `DOCKED` and no ripples,
+   annotations, or kill-flash remain, `MultiCursorOverlay` automatically calls
+   `self.hide()` and stops its 60fps timer (0% CPU, zero window over the desktop).
+   The instant any cursor launches or an annotation appears, it calls `self.show()`
+   with `WA_ShowWithoutActivating`.
 """
 
 from __future__ import annotations
@@ -37,7 +38,6 @@ from PySide6.QtGui import (
     QPainter,
     QPainterPath,
     QPen,
-    QRadialGradient,
     QScreen,
 )
 from PySide6.QtWidgets import QWidget
@@ -63,14 +63,14 @@ class _ActiveAnnotation:
         ttl = float(max(100, self.mark.ttl_ms))
         if age <= 0.0:
             return 0.0
-        fade_in = min(1.0, age / 140.0)
+        fade_in = min(1.0, age / 120.0)
         remaining = ttl - age
-        fade_out = min(1.0, max(0.0, remaining / 360.0))
+        fade_out = min(1.0, max(0.0, remaining / 300.0))
         return fade_in * fade_out
 
 
 class MultiCursorOverlay(QWidget):
-    """Per-screen or primary full-screen click-through 60fps multi-cursor canvas."""
+    """Per-screen full-screen 100% click/scroll-through 60fps cursor canvas."""
 
     def __init__(
         self,
@@ -93,15 +93,14 @@ class MultiCursorOverlay(QWidget):
         self._annotations: list[_ActiveAnnotation] = []
         self._run_state: str = "idle"
         self._status_detail: str = ""
-        self._glass_applied = False
 
-        # Fonts cached once (zero per-frame allocations)
+        # Cached crisp fonts (zero per-frame allocations)
         self._pill_name_font = make_font(11, QFont.Weight.DemiBold)
         self._pill_status_font = make_font(11, QFont.Weight.Normal)
         self._top_pill_font = make_font(11, QFont.Weight.Medium)
         self._callout_font = make_font(12, QFont.Weight.Medium)
 
-        # Frameless topmost click-through non-activating overlay
+        # Frameless topmost click/scroll-through non-activating overlay
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -109,30 +108,38 @@ class MultiCursorOverlay(QWidget):
             | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.WindowDoesNotAcceptFocus
         )
+        # ALWAYS use WA_TranslucentBackground (including Win11) + Win32 WS_EX_LAYERED|WS_EX_TRANSPARENT
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
-        if sys.platform == "win32":
-            # CRITICAL WIN11 RULE: Never WA_TranslucentBackground with WDA_EXCLUDEFROMCAPTURE
-            self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-            self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
-        else:
-            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-
-        # 60fps PreciseTimer — automatically sleeps when idle (0% CPU)
+        # 60fps PreciseTimer — sleeps & auto-hides window when idle (0% CPU)
         self._elapsed = QElapsedTimer()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(16)  # ~60fps
+        self._timer.setInterval(16)
         self._timer.timeout.connect(self._on_frame)
 
         self.sync_to_screen()
+        self.hide()
 
     # -- Configuration & Public API -----------------------------------------
 
     @property
     def physics(self) -> CursorPhysicsEngine:
         return self._physics
+
+    def has_annotations(self) -> bool:
+        return bool(self._annotations)
+
+    def has_visual_content(self) -> bool:
+        """True iff any cursor, ripple, annotation, or kill-flash needs rendering."""
+        return (
+            self._physics.has_active_cursors()
+            or bool(self._physics.ripples)
+            or bool(self._annotations)
+            or self._physics.kill_flash_progress >= 0.0
+        )
 
     def set_dock_slot_provider(
         self, provider: Callable[[int], tuple[float, float]] | None
@@ -146,93 +153,122 @@ class MultiCursorOverlay(QWidget):
         else:
             self.setGeometry(0, 0, 1920, 1080)
 
+    def sync_visibility(self) -> None:
+        """Auto-show on active cursors/annotations; auto-hide the instant we are idle."""
+        if self.has_visual_content():
+            if not self.isVisible():
+                self.sync_to_screen()
+                self.show()
+            if self._owns_physics:
+                self._wake_timer()
+            self.update()
+        else:
+            if self._timer.isActive():
+                self._timer.stop()
+            if self.isVisible():
+                self.hide()
+
     def set_status(self, state: str, detail: str = "") -> None:
         self._run_state = (state or "idle").lower()
         self._status_detail = detail or ""
-        self._ensure_repaint_or_timer()
+        if self._run_state in ("idle", "stopped", "paused") and not self.has_visual_content():
+            if self._timer.isActive():
+                self._timer.stop()
+            if self.isVisible():
+                self.hide()
+            return
+        self.sync_visibility()
 
     def update_cursors(
         self,
         snapshots: list[CursorSnapshot],
         dock_anchor: tuple[float, float] | None = None,
     ) -> None:
-        """Ingest new cursor snapshots and wake the 60fps physics loop."""
+        """Ingest cursor snapshots; auto-show when active, auto-hide when all docked."""
         slot_fn = self._dock_slot_provider
         if slot_fn is None and dock_anchor is not None:
             ax, ay = float(dock_anchor[0]), float(dock_anchor[1])
-            slot_fn = lambda slot: (ax, ay + slot * 38.0)
+            slot_fn = lambda slot: (ax, ay + slot * 34.0)
 
         if self._owns_physics:
             self._physics.sync_snapshots(snapshots, slot_pos_fn=slot_fn)
-        self._wake_timer()
-        self.update()
+        self.sync_visibility()
 
     def add_annotation(self, mark: AnnotationMark) -> None:
-        """Add or replace a Skydive-style Coach Mode visual annotation."""
+        """Add or replace a minimal visual annotation and reveal the overlay."""
         now = time.monotonic()
         self._annotations = [a for a in self._annotations if a.mark.id != mark.id]
         self._annotations.append(_ActiveAnnotation(mark=mark, created_monotonic=now))
+        if not self.isVisible():
+            self.sync_to_screen()
+            self.show()
         self._wake_timer()
         self.update()
 
     def clear_annotations(self) -> None:
         self._annotations.clear()
-        self.update()
+        self.sync_visibility()
 
     def trigger_kill_flash(self) -> None:
-        """Flash crimson emergency vignette and smoothly return all cursors to dock."""
+        """Flash brief crimson edge pulse and swiftly recall all cursors to dock."""
         if self._owns_physics:
             self._physics.trigger_kill_flash()
+        if not self.isVisible():
+            self.sync_to_screen()
+            self.show()
         self._wake_timer()
         self.update()
+
+    def force_hide_idle(self) -> None:
+        """Immediately stop rendering, clear annotations, and hide the overlay."""
+        self._annotations.clear()
+        if self._owns_physics:
+            self._physics.snap_all_to_dock()
+        if self._timer.isActive():
+            self._timer.stop()
+        if self.isVisible():
+            self.hide()
 
     def is_animating(self) -> bool:
         return self._timer.isActive()
 
-    # -- Win11 DWM activation -----------------------------------------------
+    # -- Win11 Click/Scroll-Through Enforcement -----------------------------
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if not self._glass_applied and sys.platform == "win32":
+        # Re-apply WS_EX_LAYERED | WS_EX_TRANSPARENT on EVERY showEvent so Qt never
+        # drops Win32 click/scroll pass-through across hide()/show() cycles!
+        if sys.platform == "win32":
             apply_overlay_win11_glass(int(self.winId()), exclude_capture=True)
-            self._glass_applied = True
 
-    # -- 60fps Loop with 0% Idle CPU Hygiene --------------------------------
+    # -- 60fps Loop with Auto-Hide & 0% Idle CPU ----------------------------
 
     def _wake_timer(self) -> None:
         if not self._timer.isActive():
             self._elapsed.start()
             self._timer.start()
 
-    def _ensure_repaint_or_timer(self) -> None:
-        if self._physics.has_active_cursors() or self._annotations or self._physics.kill_flash_progress >= 0.0:
-            self._wake_timer()
-        self.update()
-
     def _on_frame(self) -> None:
-        dt = max(0.001, min(self._elapsed.restart() * 1e-9, 0.05))
-        still_moving = False
+        dt = max(0.001, min(self._elapsed.nsecsElapsed() * 1e-9, 0.05))
+        self._elapsed.restart()
         if self._owns_physics:
-            still_moving = self._physics.step(dt, animate_breathing=False)
+            self._physics.step(dt, animate_breathing=False)
 
         now = time.monotonic()
         if self._annotations:
             self._annotations = [a for a in self._annotations if not a.is_expired(now)]
 
-        has_work = (
-            still_moving
-            or bool(self._annotations)
-            or bool(self._physics.ripples)
-            or self._physics.kill_flash_progress >= 0.0
-        )
+        has_work = self.has_visual_content()
 
-        self.update()
-
-        if not has_work:
-            # 0% CPU when completely idle (all cursors docked, no ripples/annotations)
+        if has_work:
+            self.update()
+        else:
+            # Auto-hide the instant every cursor is DOCKED and transient effects finish
             self._timer.stop()
+            if self.isVisible():
+                self.hide()
 
-    # -- Coordinate conversion (global screen -> local overlay widget) ------
+    # -- Coordinate Conversion (Global Screen -> Local Overlay Widget) ------
 
     def _to_local(self, gx: float, gy: float) -> QPointF:
         geo = self.geometry()
@@ -245,24 +281,24 @@ class MultiCursorOverlay(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
-        # CRITICAL WIN11 RULE: Clear backing store to alpha=0 every frame
+        # Clear backing store to full alpha=0 every frame
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
         painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
 
         now = time.monotonic()
 
-        # 1. Coach Mode Annotations (underneath cursors)
+        # 1. Visual annotations (underneath cursors)
         for active in self._annotations:
             alpha = active.opacity(now)
             if alpha > 0.01:
                 self._paint_annotation(painter, active.mark, alpha, now - active.created_monotonic)
 
-        # 2. Click ripples
+        # 2. Minimal 200ms click ripples
         for ripple in self._physics.ripples:
             self._paint_ripple(painter, ripple)
 
-        # 3. Active (non-docked) cursors: motion trail -> shadow -> glass pointer -> pill
+        # 3. Active (non-docked) cursors
         active_count = 0
         for vis in self._physics.cursors.values():
             if not vis.is_visible_on_overlay:
@@ -271,13 +307,11 @@ class MultiCursorOverlay(QWidget):
                 active_count += 1
             self._paint_cursor(painter, vis)
 
-        # 4. Razor-thin top-center minimal pill ONLY when agents are running/paused
-        if self._show_top_pill and (
-            self._run_state in ("running", "planning", "paused") or active_count > 0
-        ):
+        # 4. Ultra-minimal top-center pill ONLY while cursors are actively out
+        if self._show_top_pill and active_count > 0:
             self._paint_top_status_pill(painter, active_count)
 
-        # 5. Subtle crimson edge flash on Esc+Esc kill switch
+        # 5. Brief crimson edge pulse on Esc x2 kill switch
         kf = self._physics.kill_flash_progress
         if kf >= 0.0:
             self._paint_kill_flash(painter, kf)
@@ -288,25 +322,21 @@ class MultiCursorOverlay(QWidget):
         pt = self._to_local(ripple.x, ripple.y)
         t = max(0.0, min(1.0, ripple.progress))
         ease = 1.0 - (1.0 - t) ** 3
-        radius = 4.0 + 25.0 * ease
-        stroke_w = max(0.6, 2.2 * (1.0 - t))
+        radius = 4.0 + 20.0 * ease
+        stroke_w = max(0.6, 1.8 * (1.0 - t))
 
         color = QColor(ripple.color_hex)
-        color.setAlpha(int(round(170 * (1.0 - t))))
+        color.setAlpha(int(round(185 * (1.0 - t))))
 
-        # Soft translucent ring
         painter.setPen(QPen(color, stroke_w))
-        fill = QColor(ripple.color_hex)
-        fill.setAlpha(int(round(36 * (1.0 - t))))
-        painter.setBrush(fill)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawEllipse(pt, radius, radius)
 
-        # Brief crisp white core flash at click start
-        if t < 0.35:
-            core_alpha = int(round(200 * (1.0 - t / 0.35)))
+        if t < 0.30:
+            core_alpha = int(round(190 * (1.0 - t / 0.30)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, core_alpha))
-            painter.drawEllipse(pt, 3.2 * (1.0 - t), 3.2 * (1.0 - t))
+            painter.drawEllipse(pt, 2.6 * (1.0 - t), 2.6 * (1.0 - t))
 
     def _paint_cursor(self, painter: QPainter, vis: CursorVisualState) -> None:
         pt = self._to_local(vis.x, vis.y)
@@ -315,21 +345,21 @@ class MultiCursorOverlay(QWidget):
         if base_opacity <= 0.01:
             return
 
-        # 1. Faint curved motion trail behind fast-moving cursors
+        # 1. Crisp, whisper-short motion trail during rapid Skydive flights
         if len(vis.trail) >= 2:
             painter.save()
             for i in range(1, len(vis.trail)):
-                x0, y0, age0 = vis.trail[i - 1]
+                x0, y0, _ = vis.trail[i - 1]
                 x1, y1, age1 = vis.trail[i]
-                frac = max(0.0, 1.0 - (age1 / 0.22))
+                frac = max(0.0, 1.0 - (age1 / 0.11))
                 c = QColor(accent)
-                c.setAlpha(int(round(58 * frac * base_opacity)))
-                pen = QPen(c, max(0.8, 2.4 * frac), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+                c.setAlpha(int(round(48 * frac * base_opacity)))
+                pen = QPen(c, max(0.7, 2.0 * frac), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
                 painter.setPen(pen)
                 painter.drawLine(self._to_local(x0, y0), self._to_local(x1, y1))
             painter.restore()
 
-        # 2. Vector pointer with soft drop shadow, white outer contour, glass-tinted fill
+        # 2. Crisp vector pointer with clean drop shadow & 1.4px white contour
         painter.save()
         painter.setOpacity(base_opacity)
         painter.translate(pt)
@@ -338,47 +368,33 @@ class MultiCursorOverlay(QWidget):
         if abs(vis.scale - 1.0) > 0.002:
             painter.scale(vis.scale, vis.scale)
 
-        # Subtle ambient glow strictly around active cursor tip
-        glow = QRadialGradient(QPointF(5.0, 7.0), 18.0)
-        g0 = QColor(accent)
-        g0.setAlpha(42)
-        g1 = QColor(accent)
-        g1.setAlpha(0)
-        glow.setColorAt(0.0, g0)
-        glow.setColorAt(1.0, g1)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(glow)
-        painter.drawEllipse(QPointF(5.0, 7.0), 18.0, 18.0)
-
-        # Sleek 20x20 pointer vector (hotspot at exact 0,0)
         ptr = QPainterPath()
         ptr.moveTo(0.0, 0.0)
-        ptr.lineTo(0.0, 17.6)
-        ptr.lineTo(4.6, 13.7)
-        ptr.lineTo(7.9, 19.6)
-        ptr.lineTo(10.5, 18.2)
-        ptr.lineTo(7.3, 12.4)
-        ptr.lineTo(13.6, 11.8)
+        ptr.lineTo(0.0, 17.0)
+        ptr.lineTo(4.4, 13.3)
+        ptr.lineTo(7.6, 19.0)
+        ptr.lineTo(10.0, 17.7)
+        ptr.lineTo(7.0, 12.0)
+        ptr.lineTo(13.2, 11.4)
         ptr.closeSubpath()
 
-        # Soft drop shadow
+        # Crisp soft drop shadow
         painter.save()
-        painter.translate(1.2, 2.2)
+        painter.translate(1.0, 2.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 95))
+        painter.setBrush(QColor(0, 0, 0, 105))
         painter.drawPath(ptr)
         painter.restore()
 
-        # Glass-tinted gradient fill + 1.5px crisp white outer contour
-        grad = QLinearGradient(0.0, 0.0, 12.0, 18.0)
-        grad.setColorAt(0.0, QColor(accent).lighter(126))
-        grad.setColorAt(0.55, accent)
-        grad.setColorAt(1.0, QColor(accent).darker(118))
+        grad = QLinearGradient(0.0, 0.0, 11.0, 18.0)
+        grad.setColorAt(0.0, QColor(accent).lighter(118))
+        grad.setColorAt(0.6, accent)
+        grad.setColorAt(1.0, QColor(accent).darker(115))
 
         painter.setPen(
             QPen(
-                QColor(255, 255, 255, 238),
-                1.5,
+                QColor(255, 255, 255, 240),
+                1.4,
                 Qt.PenStyle.SolidLine,
                 Qt.PenCapStyle.RoundCap,
                 Qt.PenJoinStyle.RoundJoin,
@@ -388,7 +404,7 @@ class MultiCursorOverlay(QWidget):
         painter.drawPath(ptr)
         painter.restore()
 
-        # 3. Rounded liquid-glass name / status pill
+        # 3. Clean obsidian label pill beside pointer
         self._paint_cursor_pill(painter, pt, vis, base_opacity)
 
     def _paint_cursor_pill(
@@ -400,8 +416,8 @@ class MultiCursorOverlay(QWidget):
     ) -> None:
         name = vis.name or "Aether"
         status = (vis.status_text or "").strip()
-        if len(status) > 34:
-            status = status[:33] + "…"
+        if len(status) > 30:
+            status = status[:29] + "…"
 
         fm_name = QFontMetricsF(self._pill_name_font)
         fm_status = QFontMetricsF(self._pill_status_font)
@@ -410,14 +426,13 @@ class MultiCursorOverlay(QWidget):
         sep_w = fm_status.horizontalAdvance(" · ") if status else 0.0
         status_w = fm_status.horizontalAdvance(status) if status else 0.0
 
-        dot_space = 13.0
+        dot_space = 12.0
         pad_x = 9.0
         pill_w = pad_x + dot_space + name_w + sep_w + status_w + pad_x
-        pill_h = 23.0
+        pill_h = 22.0
 
-        # Position gracefully beside pointer, keeping inside screen bounds
-        px = pt.x() + 15.0
-        py = pt.y() + 17.0
+        px = pt.x() + 14.0
+        py = pt.y() + 16.0
         if px + pill_w > self.width() - 10.0:
             px = max(10.0, pt.x() - pill_w - 8.0)
         if py + pill_h > self.height() - 10.0:
@@ -429,46 +444,33 @@ class MultiCursorOverlay(QWidget):
         painter.save()
         painter.setOpacity(opacity)
 
-        # Liquid obsidian pill body
         path = QPainterPath()
         path.addRoundedRect(rect, pill_h * 0.5, pill_h * 0.5)
-        bg_grad = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
-        bg_grad.setColorAt(0.0, QColor(20, 24, 34, 224))
-        bg_grad.setColorAt(1.0, QColor(12, 15, 22, 232))
-        painter.setBrush(bg_grad)
-
-        rim_grad = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
-        rim_c = QColor(accent)
-        rim_c.setAlpha(150)
-        rim_grad.setColorAt(0.0, QColor(255, 255, 255, 76))
-        rim_grad.setColorAt(0.45, rim_c)
-        rim_grad.setColorAt(1.0, QColor(255, 255, 255, 28))
-        painter.setPen(QPen(rim_grad, 1.0))
+        painter.setBrush(QColor(14, 16, 22, 224))
+        painter.setPen(QPen(QColor(255, 255, 255, 40), 1.0))
         painter.drawPath(path)
 
-        # Colored role dot (or tiny auditor ring)
-        dot_center = QPointF(rect.left() + pad_x + 3.2, rect.center().y())
+        dot_center = QPointF(rect.left() + pad_x + 3.0, rect.center().y())
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(accent)
-        painter.drawEllipse(dot_center, 3.0, 3.0)
+        painter.drawEllipse(dot_center, 2.8, 2.8)
         if vis.role == CursorRole.AUDITOR:
             ring_c = QColor(accent)
-            ring_c.setAlpha(120)
+            ring_c.setAlpha(130)
             painter.setPen(QPen(ring_c, 1.0))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(dot_center, 5.0, 5.0)
+            painter.drawEllipse(dot_center, 4.8, 4.8)
 
-        # Name + status text
         text_x = rect.left() + pad_x + dot_space
         baseline = rect.top() + (pill_h + fm_name.ascent() - fm_name.descent()) * 0.5 - 0.5
 
         painter.setFont(self._pill_name_font)
-        painter.setPen(QColor("#F4F6FA"))
+        painter.setPen(QColor("#F4F5F7"))
         painter.drawText(QPointF(text_x, baseline), name)
 
         if status:
             painter.setFont(self._pill_status_font)
-            painter.setPen(QColor("#9CA3B4"))
+            painter.setPen(QColor("#9A9FA8"))
             painter.drawText(QPointF(text_x + name_w, baseline), f" · {status}")
 
         painter.restore()
@@ -480,8 +482,7 @@ class MultiCursorOverlay(QWidget):
         alpha: float,
         age_s: float,
     ) -> None:
-        """Render Skydive-style Coach Mode annotations (box, ring, callout, arrow)."""
-        accent = QColor(mark.color_hex or TOKENS["accent.primary"])
+        accent = QColor(mark.color_hex or TOKENS["accent.active"])
         pt = self._to_local(mark.x, mark.y)
 
         painter.save()
@@ -492,36 +493,39 @@ class MultiCursorOverlay(QWidget):
             h = max(24.0, float(mark.h))
             box = QRectF(pt.x(), pt.y(), w, h)
             fill = QColor(accent)
-            fill.setAlpha(28)
+            fill.setAlpha(20)
+            rim = QColor(accent)
+            rim.setAlpha(200)
+            painter.setBrush(fill)
+            painter.setPen(QPen(rim, 1.5))
+            painter.drawRoundedRect(box, 9.0, 9.0)
+            if mark.text:
+                self._paint_callout_badge(
+                    painter, QPointF(box.left(), max(12.0, box.top() - 30.0)), mark.text, accent
+                )
+
+        elif mark.kind == "ring":
+            pulse = 1.0 + 0.06 * math.sin(age_s * 7.5)
+            r = max(14.0, float(mark.w or 34.0) * 0.5) * pulse
+            fill = QColor(accent)
+            fill.setAlpha(18)
             rim = QColor(accent)
             rim.setAlpha(210)
             painter.setBrush(fill)
             painter.setPen(QPen(rim, 1.6))
-            painter.drawRoundedRect(box, 10.0, 10.0)
-            if mark.text:
-                self._paint_callout_badge(painter, QPointF(box.left(), max(12.0, box.top() - 32.0)), mark.text, accent)
-
-        elif mark.kind == "ring":
-            pulse = 1.0 + 0.08 * math.sin(age_s * 7.5)
-            r = max(14.0, float(mark.w or 36.0) * 0.5) * pulse
-            fill = QColor(accent)
-            fill.setAlpha(24)
-            rim = QColor(accent)
-            rim.setAlpha(220)
-            painter.setBrush(fill)
-            painter.setPen(QPen(rim, 1.8))
             painter.drawEllipse(pt, r, r)
             if mark.text:
-                self._paint_callout_badge(painter, QPointF(pt.x() + r + 8.0, pt.y() - 13.0), mark.text, accent)
+                self._paint_callout_badge(
+                    painter, QPointF(pt.x() + r + 8.0, pt.y() - 12.0), mark.text, accent
+                )
 
         elif mark.kind == "arrow":
-            start = QPointF(pt.x() - 44.0, pt.y() - 34.0)
-            pen = QPen(accent, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            start = QPointF(pt.x() - 42.0, pt.y() - 32.0)
+            pen = QPen(accent, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.drawLine(start, pt)
-            # Crisp arrowhead
             angle = math.atan2(pt.y() - start.y(), pt.x() - start.x())
-            head_len = 9.0
+            head_len = 8.5
             a1 = QPointF(
                 pt.x() - head_len * math.cos(angle - 0.52),
                 pt.y() - head_len * math.sin(angle - 0.52),
@@ -533,14 +537,18 @@ class MultiCursorOverlay(QWidget):
             painter.drawLine(pt, a1)
             painter.drawLine(pt, a2)
             if mark.text:
-                self._paint_callout_badge(painter, QPointF(start.x() - 12.0, start.y() - 30.0), mark.text, accent)
+                self._paint_callout_badge(
+                    painter, QPointF(start.x() - 10.0, start.y() - 28.0), mark.text, accent
+                )
 
         else:  # "callout"
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(accent)
-            painter.drawEllipse(pt, 4.0, 4.0)
+            painter.drawEllipse(pt, 3.6, 3.6)
             if mark.text:
-                self._paint_callout_badge(painter, QPointF(pt.x() + 10.0, pt.y() - 14.0), mark.text, accent)
+                self._paint_callout_badge(
+                    painter, QPointF(pt.x() + 10.0, pt.y() - 13.0), mark.text, accent
+                )
 
         painter.restore()
 
@@ -553,75 +561,61 @@ class MultiCursorOverlay(QWidget):
     ) -> None:
         fm = QFontMetricsF(self._callout_font)
         tw = fm.horizontalAdvance(text)
-        pad_x = 11.0
+        pad_x = 10.0
         w = tw + pad_x * 2.0
-        h = 26.0
+        h = 25.0
         x = max(10.0, min(self.width() - w - 10.0, origin.x()))
         y = max(10.0, min(self.height() - h - 10.0, origin.y()))
         rect = QRectF(x, y, w, h)
 
         path = QPainterPath()
-        path.addRoundedRect(rect, 11.0, 11.0)
-        painter.setBrush(QColor(16, 19, 26, 226))
-        rim = QColor(accent)
-        rim.setAlpha(170)
-        painter.setPen(QPen(rim, 1.0))
+        path.addRoundedRect(rect, 10.0, 10.0)
+        painter.setBrush(QColor(14, 16, 22, 228))
+        painter.setPen(QPen(QColor(255, 255, 255, 42), 1.0))
         painter.drawPath(path)
 
         baseline = rect.top() + (h + fm.ascent() - fm.descent()) * 0.5 - 0.5
         painter.setFont(self._callout_font)
-        painter.setPen(QColor("#F4F6FA"))
+        painter.setPen(QColor("#F4F5F7"))
         painter.drawText(QPointF(rect.left() + pad_x, baseline), text)
 
     def _paint_top_status_pill(self, painter: QPainter, active_count: int) -> None:
-        if self._run_state == "paused":
-            label = "Paused · click dock to resume · Esc ×2 to stop"
-            dot_color = QColor(TOKENS["state.yield"])
-        elif self._run_state == "planning" and active_count == 0:
-            label = "Planning · Esc ×2 to stop"
-            dot_color = QColor(TOKENS["accent.violet"])
-        else:
-            count_txt = f"{active_count} active" if active_count > 0 else "Running"
-            label = f"{count_txt} · Esc ×2 to stop"
-            dot_color = QColor(TOKENS["accent.primary"])
+        label = f"Aether · {active_count} active · Esc ×2 to stop"
+        dot_color = QColor(TOKENS["accent.active"])
 
         fm = QFontMetricsF(self._top_pill_font)
         tw = fm.horizontalAdvance(label)
-        pill_w = tw + 34.0
-        pill_h = 26.0
+        pill_w = tw + 32.0
+        pill_h = 25.0
         rect = QRectF((self.width() - pill_w) * 0.5, 12.0, pill_w, pill_h)
 
         path = QPainterPath()
         path.addRoundedRect(rect, pill_h * 0.5, pill_h * 0.5)
-        painter.setBrush(QColor(16, 19, 26, 206))
-
-        rim = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.bottom())
-        rim.setColorAt(0.0, QColor(255, 255, 255, 58))
-        rim.setColorAt(1.0, QColor(255, 255, 255, 16))
-        painter.setPen(QPen(rim, 1.0))
+        painter.setBrush(QColor(14, 16, 22, 214))
+        painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
         painter.drawPath(path)
 
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(dot_color)
-        painter.drawEllipse(QPointF(rect.left() + 13.0, rect.center().y()), 3.2, 3.2)
+        painter.drawEllipse(QPointF(rect.left() + 12.0, rect.center().y()), 2.8, 2.8)
 
         baseline = rect.top() + (pill_h + fm.ascent() - fm.descent()) * 0.5 - 0.5
         painter.setFont(self._top_pill_font)
-        painter.setPen(QColor("#E6ECF7"))
-        painter.drawText(QPointF(rect.left() + 23.0, baseline), label)
+        painter.setPen(QColor("#E5E7EB"))
+        painter.drawText(QPointF(rect.left() + 21.0, baseline), label)
 
     def _paint_kill_flash(self, painter: QPainter, progress: float) -> None:
-        alpha = int(round(125 * (1.0 - max(0.0, min(1.0, progress)))))
+        alpha = int(round(110 * (1.0 - max(0.0, min(1.0, progress)))))
         if alpha <= 0:
             return
-        pen = QPen(QColor(248, 113, 113, alpha), 3.0)
+        pen = QPen(QColor(239, 68, 68, alpha), 2.5)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5))
 
 
 class MultiCursorOverlayManager(QObject):
-    """Manages one per-screen `MultiCursorOverlay` per monitor (mixed-DPI Win11 safe)."""
+    """Manages one per-screen click-through `MultiCursorOverlay` with auto-hide."""
 
     def __init__(
         self,
@@ -649,6 +643,14 @@ class MultiCursorOverlayManager(QObject):
     @property
     def primary_overlay(self) -> MultiCursorOverlay | None:
         return self._overlays[0] if self._overlays else None
+
+    def _has_any_content(self) -> bool:
+        return (
+            self._physics.has_active_cursors()
+            or bool(self._physics.ripples)
+            or self._physics.kill_flash_progress >= 0.0
+            or any(ov.has_annotations() for ov in self._overlays)
+        )
 
     def set_dock_slot_provider(
         self, provider: Callable[[int], tuple[float, float]] | None
@@ -682,13 +684,32 @@ class MultiCursorOverlayManager(QObject):
             self._overlays.append(ov)
 
     def show_all(self) -> None:
+        """Sync screen geometries; only reveal overlays if active content exists."""
+        has_content = self._has_any_content()
         for ov in self._overlays:
             ov.sync_to_screen()
-            ov.show()
+            if has_content:
+                if not ov.isVisible():
+                    ov.show()
+            elif ov.isVisible():
+                ov.hide()
+
+    def hide_all(self) -> None:
+        """Immediately hide all overlays and reset idle state (100% user control)."""
+        self._timer.stop()
+        self._physics.snap_all_to_dock()
+        for ov in self._overlays:
+            ov.force_hide_idle()
 
     def set_status(self, state: str, detail: str = "") -> None:
+        norm = (state or "idle").lower()
         for ov in self._overlays:
-            ov.set_status(state, detail)
+            ov.set_status(norm, detail)
+        if norm in ("idle", "stopped", "paused") and not self._has_any_content():
+            self._timer.stop()
+            for ov in self._overlays:
+                if ov.isVisible():
+                    ov.hide()
 
     def update_cursors(
         self,
@@ -698,30 +719,50 @@ class MultiCursorOverlayManager(QObject):
         slot_fn = self._dock_slot_provider
         if slot_fn is None and dock_anchor is not None:
             ax, ay = float(dock_anchor[0]), float(dock_anchor[1])
-            slot_fn = lambda slot: (ax, ay + slot * 38.0)
+            slot_fn = lambda slot: (ax, ay + slot * 34.0)
 
         self._physics.sync_snapshots(snapshots, slot_pos_fn=slot_fn)
-        if not self._timer.isActive():
-            self._elapsed.start()
-            self._timer.start()
-        for ov in self._overlays:
-            ov.update()
+        if self._has_any_content():
+            for ov in self._overlays:
+                if not ov.isVisible():
+                    ov.sync_to_screen()
+                    ov.show()
+                ov.update()
+            if not self._timer.isActive():
+                self._elapsed.start()
+                self._timer.start()
+        else:
+            self._timer.stop()
+            for ov in self._overlays:
+                if ov.isVisible():
+                    ov.hide()
 
     def add_annotation(self, mark: AnnotationMark) -> None:
         for ov in self._overlays:
             ov.add_annotation(mark)
+        if not self._timer.isActive():
+            self._elapsed.start()
+            self._timer.start()
 
     def clear_annotations(self) -> None:
         for ov in self._overlays:
             ov.clear_annotations()
+        if not self._has_any_content():
+            self._timer.stop()
+            for ov in self._overlays:
+                if ov.isVisible():
+                    ov.hide()
 
     def trigger_kill_flash(self) -> None:
         self._physics.trigger_kill_flash()
+        for ov in self._overlays:
+            if not ov.isVisible():
+                ov.sync_to_screen()
+                ov.show()
+            ov.update()
         if not self._timer.isActive():
             self._elapsed.start()
             self._timer.start()
-        for ov in self._overlays:
-            ov.update()
 
     def close_all(self) -> None:
         self._timer.stop()
@@ -731,12 +772,26 @@ class MultiCursorOverlayManager(QObject):
         self._overlays.clear()
 
     def _on_tick(self) -> None:
-        dt = max(0.001, min(self._elapsed.restart() * 1e-9, 0.05))
-        still_moving = self._physics.step(dt, animate_breathing=False)
+        dt = max(0.001, min(self._elapsed.nsecsElapsed() * 1e-9, 0.05))
+        self._elapsed.restart()
+        self._physics.step(dt, animate_breathing=False)
+
+        now = time.monotonic()
         for ov in self._overlays:
-            ov.update()
-        if not still_moving and not self._physics.ripples and self._physics.kill_flash_progress < 0.0:
+            if ov._annotations:
+                ov._annotations = [a for a in ov._annotations if not a.is_expired(now)]
+
+        if self._has_any_content():
+            for ov in self._overlays:
+                if not ov.isVisible():
+                    ov.sync_to_screen()
+                    ov.show()
+                ov.update()
+        else:
             self._timer.stop()
+            for ov in self._overlays:
+                if ov.isVisible():
+                    ov.hide()
 
 
 __all__ = ["MultiCursorOverlay", "MultiCursorOverlayManager"]

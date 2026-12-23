@@ -324,6 +324,19 @@ class Blackboard:
         self.emit_plan()
         return False
 
+    def requeue_running_tasks(self) -> int:
+        """Return interrupted RUNNING/AUDIT_PENDING tasks to READY on pause without burning retries."""
+        requeued = 0
+        for task in self.tasks.values():
+            if task.status in (TaskStatus.RUNNING, TaskStatus.AUDIT_PENDING):
+                task.status = TaskStatus.READY
+                task.assigned_cursor_id = None
+                requeued += 1
+        if requeued:
+            self.board_rev += 1
+            self.emit_plan()
+        return requeued
+
     def is_finished(self) -> bool:
         if not self.tasks:
             return True

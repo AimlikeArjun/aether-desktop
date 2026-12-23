@@ -29,41 +29,67 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Default Late-2026 Free-Tier Gemini Model Waterfalls
+# Default Late-2026 + Stable Free-Tier Gemini Model Waterfalls
 # ---------------------------------------------------------------------------
 
 DEFAULT_WORKER_MODELS: list[str] = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
 ]
 
 DEFAULT_PLANNER_MODELS: list[str] = [
     "gemini-helium",
-    "gemini-4-hydrogen",
     "gemini-3.8-flash",
     "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
 ]
 
 DEFAULT_AUDITOR_MODELS: list[str] = [
     "gemini-decision-2",
     "gemini-decision-1",
     "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
 ]
 
 
 # ---------------------------------------------------------------------------
-# Key Masking & Path Helpers
+# Key Masking & Path Helpers (Dev + PyInstaller Frozen .exe)
 # ---------------------------------------------------------------------------
 
 
 def mask_key(key: str) -> str:
-    """Mask an API key so raw credentials are never written to logs or UI labels."""
+    """Mask an API key (`AQ.*` or `AIza*`) so raw credentials are never logged or shown."""
     cleaned = (key or "").strip()
     if not cleaned:
         return "<empty>"
     if len(cleaned) <= 8:
         return "****"
     return f"{cleaned[:4]}...{cleaned[-4:]}"
+
+
+def get_bundle_root() -> Path:
+    """Return the package root in both dev source checkouts and PyInstaller frozen bundles."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    if getattr(sys, "frozen", False) and meipass:
+        return Path(meipass)
+    return Path(__file__).resolve().parent.parent
+
+
+def get_builtin_experts_dir() -> Path:
+    """Resolve the bundled `aether/experts` directory in dev and PyInstaller frozen `.exe`."""
+    root = get_bundle_root()
+    candidates = [
+        root / "aether" / "experts",
+        root / "experts",
+        Path(__file__).resolve().parent / "experts",
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0]
 
 
 def get_config_dir() -> Path:
@@ -95,7 +121,7 @@ def get_config_path() -> Path:
 
 
 class ApiKeyEntry(BaseModel):
-    """A single Google AI Studio API key entry in the multi-project rotation pool."""
+    """A single Google AI Studio API key (`AQ.*` or `AIza*`) in the rotation pool."""
 
     label: str = "Project 1"
     key: str
@@ -105,6 +131,7 @@ class ApiKeyEntry(BaseModel):
     @field_validator("key", mode="before")
     @classmethod
     def _strip_key(cls, v: Any) -> str:
+        # Zero prefix restrictions: accepts AQ.* (Auth keys), AIza*, and any valid key
         return str(v or "").strip()
 
     @field_validator("label", "project_hint", mode="before")
@@ -135,9 +162,9 @@ class AetherConfig(BaseModel):
     auditor_models: list[str] = Field(default_factory=lambda: list(DEFAULT_AUDITOR_MODELS))
     use_native_computer_use: bool = False
     max_cursors: int = Field(default=5, ge=1, le=8)
-    min_idle_dock_ms: int = Field(default=2500, ge=250, le=30000)
+    min_idle_dock_ms: int = Field(default=350, ge=250, le=30000)
     model_effort: ModelEffort = ModelEffort.BALANCED
-    action_pace: ActionPace = ActionPace.SMOOTH
+    action_pace: ActionPace = ActionPace.TURBO
     dock_opacity: float = Field(default=0.88, ge=0.35, le=1.0)
     enable_audio_audit: bool = True
     require_approval_for_destructive: bool = True
@@ -225,9 +252,11 @@ def _collect_env_keys(extra_env_dirs: list[Path] | None = None) -> list[str]:
     env_values: dict[str, str] = {}
     candidate_dirs: list[Path] = [
         get_config_dir(),
-        Path(__file__).resolve().parent.parent,
+        get_bundle_root(),
         Path.cwd(),
     ]
+    if getattr(sys, "frozen", False):
+        candidate_dirs.append(Path(sys.executable).resolve().parent)
     if extra_env_dirs:
         candidate_dirs.extend(extra_env_dirs)
 
@@ -345,6 +374,8 @@ __all__ = [
     "DEFAULT_WORKER_MODELS",
     "AetherConfig",
     "ApiKeyEntry",
+    "get_builtin_experts_dir",
+    "get_bundle_root",
     "get_config_dir",
     "get_config_path",
     "load_config",

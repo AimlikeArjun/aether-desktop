@@ -2,16 +2,20 @@
 
 Architecture invariants enforced here:
 1. Per-Monitor DPI v2 (`enable_per_monitor_dpi_v2`) is enabled BEFORE creating
-   `QApplication` so multi-monitor coordinates and Win11 DWM Acrylic stay crisp.
+   `QApplication` so multi-monitor coordinates and Win11 DWM glass stay crisp.
 2. `AsyncBridge` runs a dedicated daemon thread hosting the `asyncio` event loop
    for `SwarmOrchestrator` and marshals every `SwarmEvent` onto the Qt GUI thread
    via queued Qt signals.
 3. Dock slot pixel coordinates are cached in a lock-protected map on the Qt GUI
    thread so the background asyncio orchestrator never touches QWidget APIs off
    the main thread while cursors still launch/land on exact right-dock slots.
-4. `SafetyHookManager` (`Esc ×2` kill switch, physical-mouse takeover pause, and
-   `Ctrl+Space` / `Alt+Space` global command-bar hotkey) triggers immediate
-   thread-safe abort/pause plus crimson glass feedback.
+4. Instant Full Control: on `emergency_stop()`, `pause()`, human mouse takeover,
+   or task completion (`finished`), Aether IMMEDIATELY calls
+   `overlay_manager.hide_all()` and `safety_hooks.set_agents_active(False)` so
+   zero overlay window or input hook ever interferes with mouse clicks or scroll.
+5. Normal Quit (`×`): Chatbox `×`, Right Dock right-click `Quit`, and System Tray
+   `Quit Aether` all route to `quit_app()`, which cleanly halts the orchestrator,
+   hides overlays, unhooks Win32 hooks, and exits Qt.
 """
 
 from __future__ import annotations
@@ -22,14 +26,22 @@ import logging
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QGuiApplication
+from PySide6.QtGui import QAction, QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from aether import __app_name__, __version__
-from aether.config import AetherConfig, load_config, save_config
+from aether.config import (
+    AetherConfig,
+    ApiKeyEntry,
+    get_bundle_root,
+    load_config,
+    mask_key,
+    save_config,
+)
 from aether.core.orchestrator import SwarmOrchestrator
 from aether.models import (
     ActionPace,
@@ -58,6 +70,28 @@ from aether.ui import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# App Icon & Bundled Asset Resolution (Dev + PyInstaller Frozen .exe)
+# ---------------------------------------------------------------------------
+
+
+def _load_app_icon() -> QIcon:
+    """Load Aether's custom obsidian cursor icon from `assets/` with SVG fallback."""
+    root = get_bundle_root()
+    candidates = [
+        root / "assets" / "aether.ico",
+        root / "assets" / "aether.png",
+        Path(__file__).resolve().parent.parent / "assets" / "aether.ico",
+        Path(__file__).resolve().parent.parent / "assets" / "aether.png",
+    ]
+    for path in candidates:
+        if path.is_file():
+            icon = QIcon(str(path))
+            if not icon.isNull():
+                return icon
+    return make_icon("cursor", size=32, color=TOKENS["text.primary"])
 
 
 # ---------------------------------------------------------------------------
@@ -108,7 +142,7 @@ def _try_create_fl_audio_auditor(audio_capturer: Any | None) -> Any | None:
 def install_fl_bridge_scripts(fl_user_data_dir: str | None = None) -> dict[str, Any]:
     """Run the 1-click FL Studio bridge & Piano Roll script installer.
 
-    Used by both the Settings Dialog button and `python -m aether --install-fl-bridge`.
+    Used by both the Settings -> Experts button and `aether --install-fl-bridge`.
     """
     registry = _load_expert_registry()
     if registry is not None:
@@ -365,14 +399,6 @@ class AsyncBridge(QObject):
             return
         self._schedule_coro(lambda o: o.steer(cleaned))
 
-    def run_demo(self, screen_width: int = 1920, screen_height: int = 1080) -> None:
-        self._schedule_coro(
-            lambda o: o.run_choreography_demo(
-                screen_width=screen_width,
-                screen_height=screen_height,
-            )
-        )
-
     def pause(self, reason: str = "user") -> None:
         self._call_soon(lambda o: o.pause(reason=reason))
 
@@ -431,9 +457,11 @@ class AsyncBridge(QObject):
             ok = bool(res.get("ok", False))
             if ok:
                 model = res.get("model", "")
+                mode = res.get("mode", "")
                 latency = res.get("latency_ms", 0)
                 if model and latency:
-                    return (True, f"{model} ({latency} ms)")
+                    mode_tag = f" · {mode}" if mode else ""
+                    return (True, f"{model}{mode_tag} ({latency} ms)")
                 return (True, str(res.get("message") or "Connected"))
             return (False, str(res.get("message") or "Key check failed"))
 
@@ -459,13 +487,11 @@ class AetherApp(QObject):
         qt_app: QApplication,
         *,
         config: AetherConfig | None = None,
-        auto_demo: bool = False,
         initial_prompt: str | None = None,
     ) -> None:
         super().__init__(qt_app)
         self.qt_app = qt_app
         self.config: AetherConfig = config if config is not None else load_config()
-        self._auto_demo = auto_demo
         self._initial_prompt = (initial_prompt or "").strip() or None
         self._shutting_down = False
         self._run_state: str = "idle"
@@ -481,7 +507,9 @@ class AetherApp(QObject):
         self.audio_auditor = _try_create_fl_audio_auditor(self.audio_capturer)
         self.safety_hooks = SafetyHookManager()
 
-        # Apply global obsidian liquid QSS theme
+        # Apply global obsidian liquid QSS theme and custom app icon
+        self.app_icon = _load_app_icon()
+        self.qt_app.setWindowIcon(self.app_icon)
         self.qt_app.setQuitOnLastWindowClosed(False)
         self.qt_app.setStyleSheet(liquid_qss())
 
@@ -490,10 +518,13 @@ class AetherApp(QObject):
             max_cursors=self.config.max_cursors,
             opacity=self.config.dock_opacity,
         )
-        self.overlay = MultiCursorOverlayManager(
+        self.overlay_manager = MultiCursorOverlayManager(
             dock_slot_provider=self.dock.get_slot_anchor,
             parent=self,
         )
+        # Compatibility alias
+        self.overlay = self.overlay_manager
+
         self.command_bar = LiquidCommandBar(
             effort=self.config.model_effort,
             pace=self.config.action_pace,
@@ -570,14 +601,18 @@ class AetherApp(QObject):
             if self._slot_anchors:
                 max_key = max(self._slot_anchors.keys())
                 return self._slot_anchors[min(max(0, slot), max_key)]
-        return (1880.0, 320.0 + slot * 38.0)
+        return (1880.0, 320.0 + slot * 34.0)
 
-    def _primary_screen_size(self) -> tuple[int, int]:
-        screen = QGuiApplication.primaryScreen()
-        if screen is not None:
-            geo = screen.geometry()
-            return max(640, geo.width()), max(480, geo.height())
-        return (1920, 1080)
+    def _release_full_user_control(self) -> None:
+        """Immediately hide all overlays and disarm agent hook tracking."""
+        try:
+            self.safety_hooks.set_agents_active(False)
+        except Exception:
+            pass
+        try:
+            self.overlay_manager.hide_all()
+        except Exception:
+            pass
 
     # -- System Tray --------------------------------------------------------
 
@@ -586,22 +621,18 @@ class AetherApp(QObject):
             return
 
         tray = QSystemTrayIcon(self)
-        tray.setIcon(make_icon("sparkles", size=32, color=TOKENS["accent.primary"]))
+        tray.setIcon(self.app_icon)
         tray.setToolTip(f"{__app_name__} v{__version__} · Ready (Ctrl+Space)")
 
         menu = QMenu()
 
-        act_toggle = QAction("Show / Hide Command Bar  (Ctrl+Space)", menu)
+        act_toggle = QAction("Open / Hide Aether  (Ctrl+Space)", menu)
         act_toggle.triggered.connect(self.command_bar.toggle)
         menu.addAction(act_toggle)
 
-        act_demo = QAction("Run Live Multi-Cursor Demo", menu)
-        act_demo.triggered.connect(self.start_demo)
-        menu.addAction(act_demo)
-
         menu.addSeparator()
 
-        act_pause = QAction("Pause Swarm", menu)
+        act_pause = QAction("Pause", menu)
         act_pause.setEnabled(False)
         act_pause.triggered.connect(self._toggle_pause_resume)
         menu.addAction(act_pause)
@@ -618,7 +649,7 @@ class AetherApp(QObject):
         menu.addAction(act_settings)
 
         act_quit = QAction("Quit Aether", menu)
-        act_quit.triggered.connect(self.quit)
+        act_quit.triggered.connect(self.quit_app)
         menu.addAction(act_quit)
 
         tray.setContextMenu(menu)
@@ -639,7 +670,7 @@ class AetherApp(QObject):
         # 1. AsyncBridge -> UI surfaces
         self.bridge.cursor_updated.connect(self._on_cursors_updated)
         self.bridge.plan_updated.connect(self._on_plan_updated)
-        self.bridge.annotation_added.connect(self.overlay.add_annotation)
+        self.bridge.annotation_added.connect(self.overlay_manager.add_annotation)
         self.bridge.safety_requested.connect(self._on_safety_requested)
         self.bridge.status_changed.connect(self._on_status_changed)
         self.bridge.log_received.connect(self.command_bar.append_log)
@@ -652,25 +683,27 @@ class AetherApp(QObject):
         self.bridge.spotlight_hotkey_triggered.connect(self.command_bar.toggle)
 
         # 3. RightCursorDock -> App / Bridge
-        # Note: RightCursorDock emits both command_bar_requested and spotlight_requested
-        # on the same click; connect only command_bar_requested to prevent double toggle.
+        # RightCursorDock emits both command_bar_requested and spotlight_requested
+        # on the same click; connect only command_bar_requested to avoid double toggle.
         self.dock.command_bar_requested.connect(self.command_bar.toggle)
-        self.dock.demo_requested.connect(self.start_demo)
-        self.dock.pause_requested.connect(lambda: self.bridge.pause("user"))
-        self.dock.resume_requested.connect(self.bridge.resume)
+        self.dock.pause_requested.connect(lambda: self.pause_swarm("user"))
+        self.dock.resume_requested.connect(self.resume_swarm)
         self.dock.stop_requested.connect(self.trigger_emergency_stop)
         self.dock.settings_requested.connect(self.open_settings)
+        self.dock.quit_requested.connect(self.quit_app)
         self.dock.speed_changed.connect(self._on_speed_changed)
 
         # 4. LiquidCommandBar -> App / Bridge
         self.command_bar.goal_submitted.connect(self.start_goal)
         self.command_bar.steer_submitted.connect(self.bridge.submit_steer)
+        self.command_bar.quick_key_submitted.connect(self._on_quick_key_submitted)
         self.command_bar.speed_changed.connect(self._on_speed_changed)
-        self.command_bar.demo_requested.connect(self.start_demo)
-        self.command_bar.pause_requested.connect(lambda: self.bridge.pause("user"))
-        self.command_bar.resume_requested.connect(self.bridge.resume)
+        self.command_bar.pause_requested.connect(lambda: self.pause_swarm("user"))
+        self.command_bar.resume_requested.connect(self.resume_swarm)
         self.command_bar.stop_requested.connect(self.trigger_emergency_stop)
         self.command_bar.settings_requested.connect(self.open_settings)
+        self.command_bar.quit_requested.connect(self.quit_app)
+        self.command_bar.safety_decided.connect(self._on_safety_decision)
 
         # 5. SettingsDialog & SafetyModal -> App / Bridge
         self.settings_dialog.config_saved.connect(self._on_config_saved)
@@ -686,38 +719,46 @@ class AetherApp(QObject):
     # -- Lifecycle ----------------------------------------------------------
 
     def start(self) -> None:
-        """Show liquid glass UI surfaces, start asyncio swarm, and arm Win32 hooks."""
+        """Show the Right-Side Cursor Dock and Liquid Chatbox, start engine, arm hooks."""
+        # 1. Right-side liquid dock (always visible, resting slots)
         self.dock.position_on_right_edge()
         self.dock.show()
         self._refresh_slot_anchors()
 
-        self.overlay.show_all()
+        # 2. Keep click-through overlay hidden while idle (auto-shows on cursor launch)
+        self.overlay_manager.hide_all()
 
-        # Start asyncio orchestrator thread
+        # 3. Start background asyncio orchestrator thread
         self.bridge.start()
 
-        # Arm low-level Win32 safety & spotlight hooks
+        # 4. Arm low-level Win32 safety & spotlight hooks (inactive until swarm runs)
+        self.safety_hooks.set_agents_active(False)
         self.safety_hooks.start(
             on_kill_switch=self._on_hook_kill_switch,
             on_user_override=self._on_hook_user_override,
             on_spotlight_hotkey=self.bridge.spotlight_hotkey_triggered.emit,
         )
 
-        # Startup trigger behavior
-        if self._auto_demo:
-            QTimer.singleShot(420, self.start_demo)
-        elif self._initial_prompt:
+        # 5. Open straight into the Liquid Chatbox (no Demo mode, no CLI spam)
+        QTimer.singleShot(60, self.command_bar.summon)
+
+        if self._initial_prompt:
             prompt = self._initial_prompt
-            QTimer.singleShot(420, lambda: self.start_goal(prompt))
-        elif not self.config.has_api_keys():
-            # Zero-key first boot: summon command bar with subtle Add Key / Demo strip
-            QTimer.singleShot(260, self.command_bar.summon)
+
+            def _launch_initial() -> None:
+                self.command_bar.add_user_message(prompt)
+                self.start_goal(prompt)
+
+            QTimer.singleShot(260, _launch_initial)
 
     def shutdown(self) -> None:
-        """Idempotent teardown of hooks, background asyncio thread, tray, and windows."""
+        """Idempotent teardown of hooks, overlays, background asyncio thread, tray, and windows."""
         if self._shutting_down:
             return
         self._shutting_down = True
+
+        # Immediately release user control before any blocking teardown
+        self._release_full_user_control()
 
         try:
             self.safety_hooks.stop()
@@ -730,18 +771,29 @@ class AetherApp(QObject):
             logger.debug("Async bridge stop error: %s", exc)
 
         if self.tray is not None:
-            self.tray.hide()
+            try:
+                self.tray.hide()
+            except Exception:
+                pass
 
-        self.overlay.close_all()
+        try:
+            self.overlay_manager.close_all()
+        except Exception:
+            pass
+
         for widget in (self.safety_modal, self.settings_dialog, self.command_bar, self.dock):
             try:
                 widget.close()
             except Exception:
                 pass
 
-    def quit(self) -> None:
+    def quit_app(self) -> None:
+        """Clean normal quit wired to Chatbox `×`, Dock right-click `Quit`, and Tray `Quit`."""
         self.shutdown()
         self.qt_app.quit()
+
+    # Backwards-compatible alias
+    quit = quit_app
 
     # -- User Actions -------------------------------------------------------
 
@@ -749,59 +801,117 @@ class AetherApp(QObject):
         cleaned = (goal or "").strip()
         if not cleaned:
             return
+        if not self.config.has_api_keys():
+            self.command_bar.set_has_api_keys(False)
+            self.command_bar.add_assistant_message(
+                "Paste a free Google AI Studio API key (AQ.* or AIza*) above and click Save to start.",
+                kind="warn",
+            )
+            return
         self._refresh_slot_anchors()
         self.bridge.submit_goal(cleaned)
-
-    def start_demo(self) -> None:
-        self._refresh_slot_anchors()
-        w, h = self._primary_screen_size()
-        self.bridge.run_demo(screen_width=w, screen_height=h)
 
     def open_settings(self) -> None:
         self.settings_dialog.load_from_config(self.config, self._list_experts())
         self.settings_dialog.show_centered()
 
+    def pause_swarm(self, reason: str = "user") -> None:
+        """Immediately yield full mouse/scroll control and pause the swarm."""
+        self._release_full_user_control()
+        self.bridge.pause(reason=reason)
+
+    def resume_swarm(self) -> None:
+        self._refresh_slot_anchors()
+        self.bridge.resume()
+
     def trigger_emergency_stop(self) -> None:
+        """Immediately halt all cursors, hide overlays, and restore 100% user control."""
+        self._release_full_user_control()
         self.bridge.emergency_stop()
         self._on_kill_switch_ui()
 
     def _toggle_pause_resume(self) -> None:
         if self._run_state == "paused":
-            self.bridge.resume()
+            self.resume_swarm()
         elif self._run_state in ("running", "planning"):
-            self.bridge.pause("user")
+            self.pause_swarm("user")
+
+    # -- Inline Quick Key Save (Chatbox) ------------------------------------
+
+    def _on_quick_key_submitted(self, raw_key: str) -> None:
+        """Save an inline Google AI Studio key (`AQ.*` or `AIza*`), hot-reload pool, hide key bar."""
+        key = (raw_key or "").strip()
+        if not key:
+            return
+
+        updated_entries = list(self.config.api_keys)
+        existing_idx = next((i for i, e in enumerate(updated_entries) if e.key == key), None)
+        if existing_idx is not None:
+            updated_entries[existing_idx] = updated_entries[existing_idx].model_copy(
+                update={"enabled": True}
+            )
+        else:
+            updated_entries.append(
+                ApiKeyEntry(
+                    label=f"Project {len(updated_entries) + 1}",
+                    key=key,
+                    enabled=True,
+                )
+            )
+
+        self.config = self.config.model_copy(update={"api_keys": updated_entries})
+        try:
+            save_config(self.config)
+        except Exception as exc:
+            logger.warning("Failed saving inline API key: %s", exc)
+            self.command_bar.add_assistant_message(
+                f"Could not save config to disk: {exc}",
+                kind="error",
+            )
+            return
+
+        # Hot-reload GeminiKeyPool in running orchestrator and hide inline key bar
+        self.bridge.update_config(self.config)
+        self.command_bar.set_has_api_keys(True)
+        self.command_bar.add_assistant_message(
+            f"API key saved ({mask_key(key)}). Ready — tell Aether what to do.",
+            kind="success",
+        )
 
     # -- Hardware Hook Callbacks (invoked on SafetyHookManager thread) ------
 
     def _on_hook_kill_switch(self) -> None:
         # Execute immediate thread-safe stop before Qt event queue even wakes
+        self.safety_hooks.set_agents_active(False)
         self.bridge.emergency_stop()
         self.bridge.kill_switch_triggered.emit()
 
     def _on_hook_user_override(self) -> None:
+        self.safety_hooks.set_agents_active(False)
         self.bridge.pause("user_takeover")
         self.bridge.user_override_triggered.emit()
 
     # -- Qt Main-Thread Event Handlers --------------------------------------
 
     def _on_kill_switch_ui(self) -> None:
+        # Guarantee zero overlay remains on screen so clicks & scrolling pass straight through
+        self._release_full_user_control()
         self.dock.pulse_kill()
-        self.overlay.trigger_kill_flash()
         if self.safety_modal.isVisible():
             self.safety_modal.hide()
 
     def _on_user_override_ui(self) -> None:
-        self.command_bar.append_log(
-            "info",
-            "Safety",
-            "Paused automatically — you moved the mouse or clicked.",
+        self._release_full_user_control()
+        self.command_bar.add_assistant_message(
+            "Paused — you took over the mouse.",
+            kind="info",
         )
 
     def _on_cursors_updated(self, snapshots: list[CursorSnapshot]) -> None:
         for snap in snapshots:
             self._cursor_meta[snap.id] = (snap.name, snap.color_hex)
         self.dock.set_cursors(snapshots)
-        self.overlay.update_cursors(snapshots)
+        self.overlay_manager.update_cursors(snapshots)
         self.command_bar.set_cursors(snapshots)
 
     def _on_plan_updated(self, plan: TaskPlan, _board_rev: int) -> None:
@@ -817,8 +927,17 @@ class AetherApp(QObject):
 
     def _on_status_changed(self, state: str, detail: str) -> None:
         self._run_state = (state or "idle").lower()
+
+        if self._run_state in ("idle", "paused", "stopped", "error"):
+            self._release_full_user_control()
+        elif self._run_state in ("running", "planning"):
+            try:
+                self.safety_hooks.set_agents_active(True)
+            except Exception:
+                pass
+
         self.dock.set_status(self._run_state, detail)
-        self.overlay.set_status(self._run_state, detail)
+        self.overlay_manager.set_status(self._run_state, detail)
         self.command_bar.set_status(self._run_state, detail)
 
         if self.tray is not None:
@@ -826,26 +945,33 @@ class AetherApp(QObject):
             self.tray.setToolTip(f"{__app_name__} · {tip_detail[:64]}")
         if self._tray_pause_action is not None:
             if self._run_state == "paused":
-                self._tray_pause_action.setText("Resume Swarm")
+                self._tray_pause_action.setText("Resume")
                 self._tray_pause_action.setEnabled(True)
             elif self._run_state in ("running", "planning"):
-                self._tray_pause_action.setText("Pause Swarm")
+                self._tray_pause_action.setText("Pause")
                 self._tray_pause_action.setEnabled(True)
             else:
-                self._tray_pause_action.setText("Pause Swarm")
+                self._tray_pause_action.setText("Pause")
                 self._tray_pause_action.setEnabled(False)
 
         # Dock height changes slightly when Stop button appears/hides -> refresh anchor cache
         self._refresh_slot_anchors()
 
     def _on_error_received(self, message: str, recoverable: bool) -> None:
-        self.command_bar.append_log("error", "Aether", message)
+        if not recoverable:
+            self._release_full_user_control()
+        self.command_bar.add_assistant_message(message, kind="error")
         if not self.command_bar.isVisible() and ("API key" in message or not recoverable):
             self.command_bar.summon()
 
     def _on_finished_received(self, _goal: str, success: bool, summary: str) -> None:
-        level = "info" if success else "warn"
-        self.command_bar.append_log(level, "Aether", summary)
+        # Immediately release overlay and input hooks on completion
+        self._release_full_user_control()
+        if summary:
+            self.command_bar.add_assistant_message(
+                summary,
+                kind="success" if success else "warn",
+            )
 
     def _on_speed_changed(self, effort: object, pace: object) -> None:
         new_effort = effort if isinstance(effort, ModelEffort) else self.config.model_effort
@@ -894,8 +1020,11 @@ class AetherApp(QObject):
 
     def _on_screens_changed(self, *_args: Any) -> None:
         self.dock.position_on_right_edge()
-        self.overlay.rebuild_screens()
-        self.overlay.show_all()
+        self.overlay_manager.rebuild_screens()
+        if self._run_state in ("running", "planning"):
+            self.overlay_manager.show_all()
+        else:
+            self.overlay_manager.hide_all()
         if self.command_bar.isVisible():
             self.command_bar.reposition_bottom_center()
         self._refresh_slot_anchors()
@@ -907,7 +1036,7 @@ class AetherApp(QObject):
         return self.bridge.test_api_key_blocking(api_key)
 
     def _install_fl_bridge_for_dialog(self) -> str:
-        """Adapter for 1-click FL Studio Bridge button in Settings -> Expert Packs."""
+        """Adapter for 1-click FL Studio Bridge button in Settings -> Experts."""
         result = install_fl_bridge_scripts()
         if not result.get("ok", True):
             raise RuntimeError(
@@ -976,16 +1105,14 @@ def create_qapplication(argv: list[str] | None = None) -> QApplication:
 
 def run_gui(
     *,
-    auto_demo: bool = False,
     initial_prompt: str | None = None,
     config: AetherConfig | None = None,
 ) -> int:
-    """Boot Aether's full liquid-glass Windows 11 GUI and run the Qt event loop."""
+    """Boot Aether's native liquid-glass Windows 11 GUI and run the Qt event loop."""
     qt_app = create_qapplication(sys.argv)
     controller = AetherApp(
         qt_app,
         config=config,
-        auto_demo=auto_demo,
         initial_prompt=initial_prompt,
     )
     controller.start()

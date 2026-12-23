@@ -1,4 +1,4 @@
-"""Minimal liquid-glass review pause modal (`SafetyModal`) for destructive actions."""
+"""Minimal obsidian liquid-glass review modal (`SafetyModal`) for destructive actions."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from aether.ui.theme import LiquidGlassPanel, TOKENS, make_font
 
 
 class SafetyModal(LiquidGlassPanel):
-    """Obsidian translucent confirmation card pausing before destructive actions."""
+    """Restrained obsidian confirmation card pausing before destructive actions."""
 
     decision_made = Signal(str, bool)  # (request_id, approved)
     approved = Signal(str)
@@ -38,24 +38,23 @@ class SafetyModal(LiquidGlassPanel):
             parent=parent,
         )
         self.setObjectName("SafetyModal")
-        self.setFixedWidth(440)
+        self.setFixedWidth(420)
         self._current_request: SafetyPromptRequest | None = None
         self._build_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 18)
-        root.setSpacing(14)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
 
-        # Header row: shield icon + title + risk badge
         header = QHBoxLayout()
-        header.setSpacing(10)
+        header.setSpacing(9)
 
         self._icon_lbl = QLabel()
-        self._icon_lbl.setPixmap(render_svg_pixmap("shield_alert", size=18, color=TOKENS["state.danger"]))
+        self._icon_lbl.setPixmap(render_svg_pixmap("shield_alert", size=17, color=TOKENS["state.danger"]))
         header.addWidget(self._icon_lbl)
 
-        title = QLabel("Review Before Continuing")
+        title = QLabel("Confirm Action")
         title.setFont(make_font(14, QFont.Weight.DemiBold))
         header.addWidget(title)
         header.addStretch(1)
@@ -63,33 +62,32 @@ class SafetyModal(LiquidGlassPanel):
         self._risk_badge = QLabel("DESTRUCTIVE")
         self._risk_badge.setFont(make_font(10, QFont.Weight.DemiBold, mono=True))
         self._risk_badge.setStyleSheet(
-            "background: rgba(248, 113, 113, 0.16);"
-            "border: 1px solid rgba(248, 113, 113, 0.42);"
-            "border-radius: 7px;"
-            "padding: 2px 8px;"
+            "background: rgba(239, 68, 68, 0.16);"
+            "border: 1px solid rgba(239, 68, 68, 0.38);"
+            "border-radius: 6px;"
+            "padding: 2px 7px;"
             "color: #FCA5A5;"
         )
         header.addWidget(self._risk_badge)
         root.addLayout(header)
 
-        # Action summary card
         card = QFrame()
         card.setStyleSheet(
             "QFrame {"
-            "  background: rgba(255, 255, 255, 0.045);"
-            "  border: 1px solid rgba(255, 255, 255, 0.085);"
-            "  border-radius: 13px;"
+            "  background: rgba(255, 255, 255, 0.04);"
+            "  border: 1px solid rgba(255, 255, 255, 0.09);"
+            "  border-radius: 12px;"
             "}"
         )
         card_lay = QVBoxLayout(card)
-        card_lay.setContentsMargins(14, 12, 14, 12)
-        card_lay.setSpacing(8)
+        card_lay.setContentsMargins(12, 10, 12, 10)
+        card_lay.setSpacing(6)
 
         meta_row = QHBoxLayout()
-        meta_row.setSpacing(8)
+        meta_row.setSpacing(7)
 
         self._cursor_dot = QLabel("●")
-        self._cursor_dot.setStyleSheet("color: #38BDF8; font-size: 11px;")
+        self._cursor_dot.setStyleSheet("color: #E5E7EB; font-size: 10px;")
         meta_row.addWidget(self._cursor_dot)
 
         self._cursor_lbl = QLabel("Navigator")
@@ -100,9 +98,9 @@ class SafetyModal(LiquidGlassPanel):
         self._action_pill.setFont(make_font(11, QFont.Weight.Medium, mono=True))
         self._action_pill.setStyleSheet(
             "background: rgba(255, 255, 255, 0.07);"
-            "border-radius: 6px;"
-            "padding: 2px 7px;"
-            "color: #CBD5E1;"
+            "border-radius: 5px;"
+            "padding: 2px 6px;"
+            "color: #C8CDD6;"
         )
         meta_row.addWidget(self._action_pill)
         meta_row.addStretch(1)
@@ -111,24 +109,23 @@ class SafetyModal(LiquidGlassPanel):
         self._summary_lbl = QLabel("")
         self._summary_lbl.setWordWrap(True)
         self._summary_lbl.setFont(make_font(13, QFont.Weight.Normal))
-        self._summary_lbl.setStyleSheet("color: #F4F6FA;")
+        self._summary_lbl.setStyleSheet("color: #F4F5F7;")
         card_lay.addWidget(self._summary_lbl)
 
         self._reason_lbl = QLabel("")
         self._reason_lbl.setWordWrap(True)
-        self._reason_lbl.setFont(make_font(12, QFont.Weight.Normal))
-        self._reason_lbl.setStyleSheet("color: #9CA3B4;")
+        self._reason_lbl.setFont(make_font(11, QFont.Weight.Normal))
+        self._reason_lbl.setStyleSheet("color: #9A9FA8;")
         card_lay.addWidget(self._reason_lbl)
 
         root.addWidget(card)
 
-        # Footer buttons
         footer = QHBoxLayout()
-        footer.setSpacing(10)
+        footer.setSpacing(8)
 
         hint = QLabel("Esc to deny")
         hint.setProperty("mono", True)
-        hint.setStyleSheet("color: #646C7E;")
+        hint.setStyleSheet("color: #626873;")
         footer.addWidget(hint)
         footer.addStretch(1)
 
@@ -153,32 +150,32 @@ class SafetyModal(LiquidGlassPanel):
         request: SafetyPromptRequest,
         *,
         cursor_name: str = "",
-        cursor_color: str = "#38BDF8",
+        cursor_color: str = "#E5E7EB",
     ) -> None:
-        """Populate and present the translucent review pause card."""
+        """Populate and present the review confirmation card."""
         self._current_request = request
 
         is_destructive = request.risk_level == RiskLevel.DESTRUCTIVE
         risk_color = TOKENS["state.danger"] if is_destructive else TOKENS["state.yield"]
-        self.set_accent_rim(risk_color, 0.80)
-        self.set_ambient_glow(risk_color, 0.45)
+        self.set_accent_rim(risk_color, 0.70)
+        self.set_ambient_glow(risk_color, 0.30)
 
-        self._icon_lbl.setPixmap(render_svg_pixmap("shield_alert", size=18, color=risk_color))
+        self._icon_lbl.setPixmap(render_svg_pixmap("shield_alert", size=17, color=risk_color))
         self._risk_badge.setText(request.risk_level.value.upper())
         if is_destructive:
             self._risk_badge.setStyleSheet(
-                "background: rgba(248, 113, 113, 0.16);"
-                "border: 1px solid rgba(248, 113, 113, 0.42);"
-                "border-radius: 7px; padding: 2px 8px; color: #FCA5A5;"
+                "background: rgba(239, 68, 68, 0.16);"
+                "border: 1px solid rgba(239, 68, 68, 0.38);"
+                "border-radius: 6px; padding: 2px 7px; color: #FCA5A5;"
             )
         else:
             self._risk_badge.setStyleSheet(
-                "background: rgba(251, 191, 36, 0.14);"
-                "border: 1px solid rgba(251, 191, 36, 0.40);"
-                "border-radius: 7px; padding: 2px 8px; color: #FDE68A;"
+                "background: rgba(245, 158, 11, 0.14);"
+                "border: 1px solid rgba(245, 158, 11, 0.36);"
+                "border-radius: 6px; padding: 2px 7px; color: #FDE68A;"
             )
 
-        self._cursor_dot.setStyleSheet(f"color: {QColor(cursor_color).name()}; font-size: 11px;")
+        self._cursor_dot.setStyleSheet(f"color: {QColor(cursor_color).name()}; font-size: 10px;")
         self._cursor_lbl.setText(cursor_name or request.cursor_id)
 
         act = request.action

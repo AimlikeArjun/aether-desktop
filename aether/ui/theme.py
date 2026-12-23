@@ -1,14 +1,13 @@
 """Obsidian liquid translucent glass theme tokens, typography, noise, and base panel.
 
-Implements the critical Windows 11 DWM composition contract from RESEARCH_WIN11_UI.md:
-- On Windows 11, floating liquid-glass panels and overlays MUST NOT set
-  `Qt.WidgetAttribute.WA_TranslucentBackground` when using DWM Desktop Acrylic or
-  `WDA_EXCLUDEFROMCAPTURE` (avoids `ERROR_NOT_ENOUGH_MEMORY = 8` and black boxes).
-- Instead, Windows 11 windows use `Qt.WidgetAttribute.WA_NoSystemBackground`,
-  `DwmExtendFrameIntoClientArea(MARGINS(-1,-1,-1,-1))` / `apply_liquid_acrylic`,
-  and clear their backing store with `QPainter.CompositionMode.CompositionMode_Clear`.
-- On non-Windows platforms (Linux headless CI/tests, macOS), widgets gracefully fall
-  back to `Qt.WidgetAttribute.WA_TranslucentBackground`.
+Refined Apple VisionOS / Raycast / Linear restraint:
+- Deep monochrome obsidian liquid glass (`rgba(14, 16, 22, 0.78)`), razor-thin `1px`
+  specular white glass border (`rgba(255, 255, 255, 0.13)`), and subtle top sheen.
+- Zero cluttered neon glow or AI-slop chrome.
+- Click-through overlays (`apply_overlay_win11_glass`) ALWAYS pair
+  `Qt.WA_TranslucentBackground` with `make_click_through_overlay(hwnd)`
+  (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`)
+  so Windows 11 passes 100% of clicks and scroll-wheel events cleanly through.
 """
 
 from __future__ import annotations
@@ -34,44 +33,44 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QWidget
 
 # ---------------------------------------------------------------------------
-# Design Tokens — Dark Obsidian Liquid Glass (Windows 11)
+# Design Tokens — Monochrome Obsidian Liquid Glass
 # ---------------------------------------------------------------------------
 
 TOKENS: dict[str, Any] = {
     # Surfaces
-    "glass.base_rgb": (16, 19, 26),          # #10131A
-    "glass.base_alpha": 184,                 # ~0.72 opacity
-    "glass.elevated_rgb": (22, 26, 36),      # #161A24
-    "glass.elevated_alpha": 208,             # ~0.82 opacity
-    "glass.pill_rgb": (14, 16, 22),          # #0E1016
-    "glass.pill_alpha": 220,                 # ~0.86 opacity
-    "glass.input": "rgba(255, 255, 255, 0.055)",
-    "glass.input_hover": "rgba(255, 255, 255, 0.085)",
-    "glass.input_focus": "rgba(56, 189, 248, 0.10)",
-    "glass.well": "rgba(255, 255, 255, 0.04)",
+    "glass.base_rgb": (14, 16, 22),           # #0E1016
+    "glass.base_alpha": 199,                  # ~0.78 opacity
+    "glass.elevated_rgb": (20, 22, 30),       # #14161E
+    "glass.elevated_alpha": 218,              # ~0.85 opacity
+    "glass.pill_rgb": (14, 16, 22),           # #0E1016
+    "glass.pill_alpha": 226,                  # ~0.89 opacity
+    "glass.input": "rgba(255, 255, 255, 0.045)",
+    "glass.input_hover": "rgba(255, 255, 255, 0.075)",
+    "glass.input_focus": "rgba(255, 255, 255, 0.09)",
+    "glass.well": "rgba(255, 255, 255, 0.035)",
     "glass.divider": "rgba(255, 255, 255, 0.075)",
-    # Specular rims & refraction
-    "glass.rim.top": QColor(255, 255, 255, 48),       # ~0.19 white specular
-    "glass.rim.cyan": QColor(200, 236, 255, 28),      # subtle cool liquid tint
-    "glass.rim.mid": QColor(255, 255, 255, 11),       # ~0.04
-    "glass.rim.bottom": QColor(255, 255, 255, 24),    # ~0.09
-    "glass.caustic.top": QColor(255, 255, 255, 22),   # top glass sheen
+    # Specular rims & top sheen (pure crisp white glass, no neon)
+    "glass.rim.top": QColor(255, 255, 255, 42),        # subtle top specular catch
+    "glass.rim.mid": QColor(255, 255, 255, 24),        # clean 1px glass edge
+    "glass.rim.bottom": QColor(255, 255, 255, 18),     # soft lower edge
+    "glass.caustic.top": QColor(255, 255, 255, 16),    # whisper-thin top sheen
     "glass.caustic.bottom": QColor(255, 255, 255, 0),
-    # Typography colors
-    "text.primary": "#F4F6FA",
-    "text.secondary": "#9CA3B4",
-    "text.muted": "#646C7E",
-    # Semantic states
-    "accent.primary": "#38BDF8",             # Ice Cyan
-    "accent.violet": "#A78BFA",
-    "state.success": "#34D399",
-    "state.yield": "#FBBF24",
-    "state.danger": "#F87171",
+    # Typography colors (clean monochrome hierarchy)
+    "text.primary": "#F4F5F7",
+    "text.secondary": "#9A9FA8",
+    "text.muted": "#626873",
+    # Restrained semantic accents (used sparingly for active state only)
+    "accent.primary": "#E5E7EB",              # Crisp silver-white primary
+    "accent.active": "#5AC8FA",               # Subtle ice tint for live indicator
+    "accent.violet": "#A78BFA",               # Planning/auditor accent
+    "state.success": "#34D399",               # Clean emerald
+    "state.yield": "#F59E0B",                 # Clean amber
+    "state.danger": "#EF4444",                # Crisp stop red
     # DWM backdrop constants (matching dwmapi.h)
     "dwm.mica": 2,
     "dwm.acrylic": 3,
     "dwm.tabbed": 4,
-    "dwm.tint_abgr": 0xB81A1310,             # ~72% alpha #10131A in little-endian ABGR
+    "dwm.tint_abgr": 0xC716100E,              # ~78% alpha #0E1016 in ABGR
 }
 
 
@@ -103,8 +102,8 @@ def ui_font_family() -> str:
                 "Segoe UI Variable Text",
                 "Segoe UI Variable",
                 "Inter",
-                "Segoe UI",
                 "SF Pro Text",
+                "Segoe UI",
                 "Ubuntu",
                 "DejaVu Sans",
             ),
@@ -121,6 +120,7 @@ def mono_font_family() -> str:
             (
                 "Cascadia Mono",
                 "JetBrains Mono",
+                "SF Mono",
                 "Consolas",
                 "DejaVu Sans Mono",
                 "Monospace",
@@ -154,11 +154,7 @@ def make_font(
 
 @lru_cache(maxsize=4)
 def make_glass_noise_tile(size: int = 128, seed: int = 42) -> QPixmap:
-    """Generate and cache a tileable monochrome frosted-glass grain QPixmap.
-
-    Uses NumPy when installed (<1 ms), with a pure-Python fallback so headless
-    environments never fail.
-    """
+    """Generate and cache a subtle tileable monochrome frosted-glass grain QPixmap."""
     try:
         import numpy as np
 
@@ -185,7 +181,7 @@ def make_glass_noise_tile(size: int = 128, seed: int = 42) -> QPixmap:
 
 
 # ---------------------------------------------------------------------------
-# Safe Windows 11 DWM Integration Bridge
+# Safe Windows 11 DWM & Click-Through Integration Bridge
 # ---------------------------------------------------------------------------
 
 
@@ -206,7 +202,7 @@ def apply_panel_liquid_glass(
     dark_mode: bool = True,
     exclude_capture: bool = True,
     no_activate: bool = False,
-    tint_abgr: int = 0xB81A1310,
+    tint_abgr: int = 0xC716100E,
 ) -> bool:
     """Apply native Windows 11 DWM liquid acrylic + capture exclusion to a panel HWND.
 
@@ -279,9 +275,12 @@ def apply_panel_liquid_glass(
 
 
 def apply_overlay_win11_glass(hwnd: int, *, exclude_capture: bool = True) -> bool:
-    """Apply Win11 sheet-of-glass + click-through + capture exclusion to overlay HWND.
+    """Enforce 100% click-through & scroll-through on a Windows 11 overlay HWND.
 
-    CRITICAL: Never combine with `Qt.WA_TranslucentBackground` on Windows 11!
+    Pairs `Qt.WA_TranslucentBackground` with `dwm.make_click_through_overlay(hwnd)`
+    (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`)
+    so mouse clicks and scroll wheel events ALWAYS pass through natively to Windows 11 apps.
+    Capture exclusion (`WDA_EXCLUDEFROMCAPTURE`) is applied strictly best-effort.
     """
     if sys.platform != "win32" or not hwnd:
         return False
@@ -289,32 +288,34 @@ def apply_overlay_win11_glass(hwnd: int, *, exclude_capture: bool = True) -> boo
     if dwm is None:
         return False
 
-    ok = True
+    ok = False
     try:
-        if hasattr(dwm, "apply_sheet_of_glass"):
-            dwm.apply_sheet_of_glass(hwnd)
         if hasattr(dwm, "make_click_through_overlay"):
-            dwm.make_click_through_overlay(hwnd)
+            try:
+                ok = bool(dwm.make_click_through_overlay(hwnd, exclude_capture=exclude_capture))
+            except TypeError:
+                ok = bool(dwm.make_click_through_overlay(hwnd))
+                if exclude_capture and hasattr(dwm, "exclude_from_capture"):
+                    try:
+                        dwm.exclude_from_capture(hwnd)
+                    except Exception:
+                        pass
         elif hasattr(dwm, "configure_overlay_window"):
-            dwm.configure_overlay_window(
-                hwnd,
-                click_through=True,
-                exclude_from_capture=exclude_capture,
-                no_activate=True,
+            ok = bool(
+                dwm.configure_overlay_window(
+                    hwnd,
+                    click_through=True,
+                    exclude_from_capture=exclude_capture,
+                    no_activate=True,
+                )
             )
-            return True
-        if exclude_capture:
-            if hasattr(dwm, "exclude_from_capture"):
-                dwm.exclude_from_capture(hwnd)
-            elif hasattr(dwm, "set_capture_excluded"):
-                dwm.set_capture_excluded(hwnd, True)
     except Exception:
         ok = False
     return ok
 
 
 # ---------------------------------------------------------------------------
-# Shared QSS Helpers (Minimal Liquid Obsidian Controls)
+# Shared QSS Helpers (Monochrome Obsidian Liquid Controls)
 # ---------------------------------------------------------------------------
 
 
@@ -324,10 +325,10 @@ def liquid_qss() -> str:
     mono = mono_font_family()
     return f"""
     QWidget {{
-        color: #F4F6FA;
+        color: #F4F5F7;
         font-family: "{family}", "Inter", "Segoe UI", sans-serif;
         font-size: 13px;
-        selection-background-color: rgba(56, 189, 248, 0.32);
+        selection-background-color: rgba(255, 255, 255, 0.22);
         selection-color: #FFFFFF;
     }}
     QLabel {{
@@ -335,80 +336,86 @@ def liquid_qss() -> str:
         border: none;
     }}
     QLineEdit, QPlainTextEdit {{
-        background: rgba(255, 255, 255, 0.05);
-        border: 1px solid rgba(255, 255, 255, 0.09);
+        background: rgba(255, 255, 255, 0.045);
+        border: 1px solid rgba(255, 255, 255, 0.10);
         border-radius: 10px;
         padding: 7px 11px;
-        color: #F4F6FA;
+        color: #F4F5F7;
     }}
     QLineEdit:focus, QPlainTextEdit:focus {{
         background: rgba(255, 255, 255, 0.075);
-        border: 1px solid rgba(56, 189, 248, 0.48);
+        border: 1px solid rgba(255, 255, 255, 0.28);
     }}
     QPushButton {{
         background: rgba(255, 255, 255, 0.06);
-        border: 1px solid rgba(255, 255, 255, 0.10);
+        border: 1px solid rgba(255, 255, 255, 0.11);
         border-radius: 9px;
         padding: 6px 13px;
-        color: #E8ECF4;
+        color: #E5E7EB;
         font-weight: 500;
     }}
     QPushButton:hover {{
         background: rgba(255, 255, 255, 0.11);
-        border-color: rgba(255, 255, 255, 0.18);
+        border-color: rgba(255, 255, 255, 0.20);
+        color: #FFFFFF;
     }}
     QPushButton:pressed {{
         background: rgba(255, 255, 255, 0.04);
     }}
     QPushButton:disabled {{
-        color: #646C7E;
+        color: #626873;
         background: rgba(255, 255, 255, 0.025);
         border-color: rgba(255, 255, 255, 0.05);
     }}
     QPushButton[variant="primary"] {{
-        background: rgba(56, 189, 248, 0.22);
-        border: 1px solid rgba(56, 189, 248, 0.45);
-        color: #F0F9FF;
+        background: rgba(244, 245, 247, 0.92);
+        border: 1px solid rgba(255, 255, 255, 0.96);
+        color: #0E1016;
         font-weight: 600;
     }}
     QPushButton[variant="primary"]:hover {{
-        background: rgba(56, 189, 248, 0.32);
-        border-color: rgba(56, 189, 248, 0.65);
+        background: #FFFFFF;
+        border-color: #FFFFFF;
+        color: #0E1016;
+    }}
+    QPushButton[variant="primary"]:pressed {{
+        background: rgba(226, 232, 240, 0.85);
     }}
     QPushButton[variant="danger"] {{
-        background: rgba(248, 113, 113, 0.18);
-        border: 1px solid rgba(248, 113, 113, 0.42);
-        color: #FEE2E2;
+        background: rgba(239, 68, 68, 0.18);
+        border: 1px solid rgba(239, 68, 68, 0.42);
+        color: #FCA5A5;
         font-weight: 600;
     }}
     QPushButton[variant="danger"]:hover {{
-        background: rgba(248, 113, 113, 0.28);
-        border-color: rgba(248, 113, 113, 0.65);
+        background: rgba(239, 68, 68, 0.28);
+        border-color: rgba(239, 68, 68, 0.65);
+        color: #FEE2E2;
     }}
     QPushButton[variant="ghost"] {{
         background: transparent;
         border: 1px solid transparent;
-        color: #9CA3B4;
-        padding: 5px 8px;
+        color: #9A9FA8;
+        padding: 4px 8px;
     }}
     QPushButton[variant="ghost"]:hover {{
         background: rgba(255, 255, 255, 0.08);
-        color: #F4F6FA;
+        color: #F4F5F7;
     }}
     QCheckBox {{
         spacing: 8px;
-        color: #E2E7F0;
+        color: #E5E7EB;
     }}
     QCheckBox::indicator {{
-        width: 16px;
-        height: 16px;
+        width: 15px;
+        height: 15px;
         border-radius: 5px;
-        border: 1px solid rgba(255, 255, 255, 0.20);
-        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.22);
+        background: rgba(255, 255, 255, 0.04);
     }}
     QCheckBox::indicator:checked {{
-        border-color: rgba(56, 189, 248, 0.75);
-        background: rgba(56, 189, 248, 0.72);
+        border-color: rgba(244, 245, 247, 0.92);
+        background: rgba(244, 245, 247, 0.92);
     }}
     QSlider::groove:horizontal {{
         height: 4px;
@@ -418,15 +425,36 @@ def liquid_qss() -> str:
     QSlider::sub-page:horizontal {{
         height: 4px;
         border-radius: 2px;
-        background: rgba(56, 189, 248, 0.75);
+        background: rgba(244, 245, 247, 0.78);
     }}
     QSlider::handle:horizontal {{
         width: 14px;
         height: 14px;
         margin: -5px 0;
         border-radius: 7px;
-        background: #F4F6FA;
-        border: 1px solid rgba(56, 189, 248, 0.65);
+        background: #F4F5F7;
+        border: 1px solid rgba(14, 16, 22, 0.65);
+    }}
+    QMenu {{
+        background: rgba(16, 18, 24, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 11px;
+        padding: 5px;
+        color: #F4F5F7;
+    }}
+    QMenu::item {{
+        padding: 6px 14px;
+        border-radius: 7px;
+        background: transparent;
+    }}
+    QMenu::item:selected {{
+        background: rgba(255, 255, 255, 0.10);
+        color: #FFFFFF;
+    }}
+    QMenu::separator {{
+        height: 1px;
+        background: rgba(255, 255, 255, 0.08);
+        margin: 4px 8px;
     }}
     QScrollArea {{
         background: transparent;
@@ -434,13 +462,13 @@ def liquid_qss() -> str:
     }}
     QScrollBar:vertical {{
         background: transparent;
-        width: 6px;
+        width: 5px;
         margin: 2px 0;
     }}
     QScrollBar::handle:vertical {{
         background: rgba(255, 255, 255, 0.16);
-        border-radius: 3px;
-        min-height: 24px;
+        border-radius: 2px;
+        min-height: 22px;
     }}
     QScrollBar::handle:vertical:hover {{
         background: rgba(255, 255, 255, 0.28);
@@ -461,18 +489,17 @@ def liquid_qss() -> str:
 
 
 class LiquidGlassPanel(QWidget):
-    """Frameless Windows 11 liquid-glass base widget.
+    """Frameless Windows 11 monochrome obsidian liquid-glass base widget.
 
-    Combines native Win11 DWM Desktop Acrylic + WDA_EXCLUDEFROMCAPTURE with a
-    multi-stop obsidian liquid-glass QPainter pass (refraction caustic sheen,
-    cached monochrome frosted grain, and 1px diagonal specular white/cyan rim)
-    so it looks super-premium even when DWM blur is disabled or on Linux.
+    Pairs native Win11 DWM Acrylic backdrop with a restrained dark obsidian fill
+    (`rgba(14, 16, 22, 0.78)`), subtle top specular sheen, faint micro-grain, and
+    razor-thin `1px` specular white border (`rgba(255, 255, 255, 0.13)`).
     """
 
     def __init__(
         self,
         *,
-        radius: float = 18.0,
+        radius: float = 20.0,
         backdrop: int = 3,
         opacity: float = 0.88,
         exclude_from_capture: bool = True,
@@ -485,7 +512,7 @@ class LiquidGlassPanel(QWidget):
         super().__init__(parent)
         self._radius = float(radius)
         self._backdrop = int(backdrop)
-        self._glass_opacity = max(0.35, min(1.0, float(opacity)))
+        self._glass_opacity = max(0.45, min(1.0, float(opacity)))
         self._exclude_from_capture = bool(exclude_from_capture)
         self._no_activate = bool(no_activate)
         self._draggable = bool(draggable)
@@ -507,7 +534,6 @@ class LiquidGlassPanel(QWidget):
         self.setWindowFlags(flags)
 
         if sys.platform == "win32":
-            # CRITICAL WIN11 RULE: Never use WA_TranslucentBackground with DWM/WDA
             self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
             self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
         else:
@@ -518,17 +544,17 @@ class LiquidGlassPanel(QWidget):
     # -- Appearance controls ------------------------------------------------
 
     def set_glass_opacity(self, opacity: float) -> None:
-        self._glass_opacity = max(0.35, min(1.0, float(opacity)))
+        self._glass_opacity = max(0.45, min(1.0, float(opacity)))
         self.update()
 
     def set_accent_rim(self, color: QColor | str | None, strength: float = 0.0) -> None:
-        """Temporarily tint the 1px specular rim (e.g. kill pulse or safety alert)."""
+        """Temporarily tint the 1px specular rim (e.g. kill pulse or safety review)."""
         self._accent_rim_color = QColor(color) if color is not None else None
         self._accent_rim_strength = max(0.0, min(1.0, float(strength)))
         self.update()
 
     def set_ambient_glow(self, color: QColor | str | None, strength: float = 0.0) -> None:
-        """Render a soft internal ambient glow behind active states only."""
+        """Render a whisper-subtle internal tint for critical alerts only."""
         self._ambient_glow_color = QColor(color) if color is not None else None
         self._ambient_glow_strength = max(0.0, min(1.0, float(strength)))
         self.update()
@@ -550,7 +576,7 @@ class LiquidGlassPanel(QWidget):
             )
             self._glass_applied = True
 
-    # -- Optional smooth dragging for modals/panels -------------------------
+    # -- Smooth window dragging ---------------------------------------------
 
     def mousePressEvent(self, event) -> None:
         if self._draggable and event.button() == Qt.MouseButton.LeftButton:
@@ -574,14 +600,14 @@ class LiquidGlassPanel(QWidget):
     # -- Liquid glass surface paint pass ------------------------------------
 
     def paint_glass_surface(self, painter: QPainter, rect: QRectF | None = None) -> None:
-        """Paint the multi-stop obsidian translucent liquid-glass card/pill."""
+        """Paint the restrained obsidian translucent liquid-glass surface."""
         r = rect if rect is not None else QRectF(self.rect())
         if r.width() <= 1.0 or r.height() <= 1.0:
             return
 
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # 1. Clear backing store to alpha=0 so Win11 DWM Acrylic composites cleanly
+        # 1. Clear backing store to alpha=0 so DWM Acrylic composites cleanly
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
         painter.fillRect(r, Qt.GlobalColor.transparent)
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
@@ -594,63 +620,64 @@ class LiquidGlassPanel(QWidget):
         painter.save()
         painter.setClipPath(clip)
 
-        # 2. Multi-stop obsidian liquid glass body fill
-        base_alpha = int(round(188 * self._glass_opacity))
-        deep_alpha = int(round(212 * self._glass_opacity))
-        body_grad = QLinearGradient(inset.left(), inset.top(), inset.right(), inset.bottom())
-        body_grad.setColorAt(0.0, QColor(20, 24, 34, base_alpha))
-        body_grad.setColorAt(0.55, QColor(15, 18, 25, deep_alpha))
-        body_grad.setColorAt(1.0, QColor(12, 14, 20, min(238, deep_alpha + 14)))
+        # 2. Dark obsidian liquid translucency — rgba(14, 16, 22, 0.78) nominal
+        top_alpha = int(round(199 * self._glass_opacity))
+        bot_alpha = int(round(218 * self._glass_opacity))
+        body_grad = QLinearGradient(inset.left(), inset.top(), inset.left(), inset.bottom())
+        body_grad.setColorAt(0.0, QColor(17, 19, 26, top_alpha))
+        body_grad.setColorAt(0.5, QColor(14, 16, 22, top_alpha + 8))
+        body_grad.setColorAt(1.0, QColor(11, 13, 18, min(242, bot_alpha)))
         painter.fillPath(clip, body_grad)
 
-        # 3. Optional soft ambient glow behind active states only
+        # 3. Very subtle optional semantic tint (e.g. crimson review modal only)
         if self._ambient_glow_color is not None and self._ambient_glow_strength > 0.01:
             glow = QRadialGradient(
                 inset.center().x(),
-                inset.top() + inset.height() * 0.22,
-                max(inset.width(), inset.height()) * 0.72,
+                inset.top() + inset.height() * 0.15,
+                max(inset.width(), inset.height()) * 0.65,
             )
             c = QColor(self._ambient_glow_color)
-            c.setAlpha(int(round(44 * self._ambient_glow_strength)))
+            c.setAlpha(int(round(24 * self._ambient_glow_strength)))
             c_end = QColor(c)
             c_end.setAlpha(0)
             glow.setColorAt(0.0, c)
             glow.setColorAt(1.0, c_end)
             painter.fillRect(inset, glow)
 
-        # 4. Top-edge caustic refraction highlight (subtle liquid sheen)
-        sheen = QLinearGradient(0.0, inset.top(), 0.0, inset.top() + inset.height() * 0.34)
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 22))
-        sheen.setColorAt(0.45, QColor(215, 240, 255, 8))
+        # 4. Subtle top specular sheen (refined liquid glass refraction)
+        sheen = QLinearGradient(0.0, inset.top(), 0.0, inset.top() + min(52.0, inset.height() * 0.30))
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 16))
+        sheen.setColorAt(0.5, QColor(255, 255, 255, 4))
         sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
         painter.fillRect(inset, sheen)
 
-        # 5. Cached 128x128 frosted micro-grain texture
+        # 5. Whisper-fine frosted micro-grain texture
         painter.save()
-        painter.setOpacity(0.028)
+        painter.setOpacity(0.020)
         painter.drawTiledPixmap(self.rect(), self._noise)
         painter.restore()
 
         painter.restore()
 
-        # 6. Razor-thin 1px specular white/cyan gradient rim
-        rim = QLinearGradient(inset.left(), inset.top(), inset.right(), inset.bottom())
+        # 6. Razor-thin 1px specular white glass border (rgba(255,255,255,0.13))
         if self._accent_rim_color is not None and self._accent_rim_strength > 0.01:
+            rim = QLinearGradient(inset.left(), inset.top(), inset.right(), inset.bottom())
             ac = QColor(self._accent_rim_color)
             ac_hi = QColor(ac)
-            ac_hi.setAlpha(int(round(190 * self._accent_rim_strength)))
+            ac_hi.setAlpha(int(round(175 * self._accent_rim_strength)))
             ac_lo = QColor(ac)
-            ac_lo.setAlpha(int(round(65 * self._accent_rim_strength)))
+            ac_lo.setAlpha(int(round(60 * self._accent_rim_strength)))
             rim.setColorAt(0.0, ac_hi)
             rim.setColorAt(0.5, ac_lo)
             rim.setColorAt(1.0, ac_hi)
+            painter.setPen(QPen(rim, 1.0))
         else:
-            rim.setColorAt(0.00, QColor(255, 255, 255, 50))
-            rim.setColorAt(0.28, QColor(196, 236, 255, 24))
-            rim.setColorAt(0.68, QColor(255, 255, 255, 10))
-            rim.setColorAt(1.00, QColor(255, 255, 255, 28))
+            rim = QLinearGradient(inset.left(), inset.top(), inset.left(), inset.bottom())
+            rim.setColorAt(0.00, QColor(255, 255, 255, 46))   # ~0.18 crisp top specular
+            rim.setColorAt(0.25, QColor(255, 255, 255, 33))   # ~0.13 standard specular
+            rim.setColorAt(1.00, QColor(255, 255, 255, 22))   # ~0.09 clean base
+            painter.setPen(QPen(rim, 1.0))
 
-        painter.setPen(QPen(rim, 1.0))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(clip)
 

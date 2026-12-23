@@ -145,7 +145,7 @@ def _is_audio_context(task: SubTask | None, experts: list[ExpertPackInfo]) -> bo
 
 
 class ContinuousAuditor:
-    """3-Layer Continuous Auditor AI (Safety Gate + Local Diff/DSP + Gemini Decision)."""
+    """3-Layer Continuous Auditor AI (0ms Safety Gate + 0ms Local Diff/DSP + Non-Blocking Gemini Decision)."""
 
     def __init__(
         self,
@@ -170,18 +170,28 @@ class ContinuousAuditor:
         self._global_last_hash: str = ""
         self._global_stall_ticks: int = 0
         self._last_modal_title: str = ""
+        # Non-blocking Layer 2 background audit tasks
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
 
     def update_config(self, config: AetherConfig) -> None:
         self._config = config
 
+    def cancel_background_audits(self) -> None:
+        """Immediately cancel any running background Layer-2 LLM audit tasks."""
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+        self._bg_tasks.clear()
+
     def reset(self) -> None:
+        self.cancel_background_audits()
         self._last_task_hash.clear()
         self._stall_counts.clear()
         self._global_last_hash = ""
         self._global_stall_ticks = 0
         self._last_modal_title = ""
 
-    # -- Layer 0: Pre-Action Safety Gate -----------------------------------
+    # -- Layer 0: 0ms Pre-Action Safety Gate -------------------------------
 
     async def check_pre_action(
         self,
@@ -193,7 +203,7 @@ class ContinuousAuditor:
         blackboard: Blackboard | None = None,
         dock_anchor_fn: DockAnchorFn | None = None,
     ) -> AuditVerdict:
-        """Evaluate an upcoming action before hardware execution."""
+        """Evaluate an upcoming action at 0ms/0-tokens before hardware execution."""
         if action.action in ("wait", "move", "complete", "replan"):
             return AuditVerdict(passed=True, severity="ok", confidence=1.0)
 
@@ -218,8 +228,8 @@ class ContinuousAuditor:
                             w=44.0,
                             h=44.0,
                             text="Review action",
-                            color_hex="#FB7185",
-                            ttl_ms=4500,
+                            color_hex="#D47285",
+                            ttl_ms=4000,
                         ).model_dump(),
                     )
                 )
@@ -231,32 +241,6 @@ class ContinuousAuditor:
                 requires_replan=False,
                 requires_user_approval=needs_approval,
             )
-
-        # Optional fast Layer-2 safety probe on MODERATE actions when keys exist
-        if (
-            action.risk_level == RiskLevel.MODERATE
-            and self._config.require_approval_for_destructive
-            and self._pool.has_keys()
-        ):
-            try:
-                prompt = (
-                    "PRE-ACTION SAFETY GATE.\n"
-                    f"Task: {task.title}\n"
-                    f"Proposed Action: {action.model_dump_json()}\n"
-                    f"Active Window: {frame.active_window_title}\n"
-                    "Evaluate 7 risk categories: FINANCIAL_TRANSACTIONS, SENSITIVE_DATA_MODIFICATION, "
-                    "COMMUNICATION_TOOL, ACCOUNT_CREATION, DATA_MODIFICATION, USER_CONSENT_MANAGEMENT, "
-                    "LEGAL_TERMS_AND_AGREEMENTS.\n"
-                    "Set requires_user_approval=true and severity='block' ONLY if irreversible or risky."
-                )
-                verdict = await self._pool.audit_decision(
-                    prompt=prompt,
-                    before_jpeg=frame.jpeg_bytes or None,
-                    effort=ModelEffort.FAST,
-                )
-                return verdict
-            except Exception as exc:
-                logger.debug("Pre-action Gemini safety probe skipped: %s", exc)
 
         return AuditVerdict(passed=True, severity="ok", confidence=1.0)
 
@@ -303,7 +287,6 @@ class ContinuousAuditor:
 
         auditor_obj = self._audio_auditor
         if auditor_obj is None:
-            # Lazy-discover FL Studio Audio Auditor if experts-pack installed it
             try:
                 from aether.experts.fl_studio.audio_auditor import FLAudioAuditor  # type: ignore
 
@@ -377,7 +360,109 @@ class ContinuousAuditor:
             audio_metrics=metrics,
         )
 
-    # -- Layer 2 & 3: Post-Action Verification -----------------------------
+    # -- Layer 2 & 3: Inline Fast Check + Non-Blocking Background Audit ----
+
+    async def _run_layer2_audit(
+        self,
+        *,
+        task: SubTask,
+        action: AtomicAction,
+        before_frame: ScreenFrame,
+        after_frame: ScreenFrame,
+        experts: list[ExpertPackInfo],
+        audio_metrics: dict[str, Any] | None = None,
+        audio_bytes: bytes | None = None,
+        blackboard: Blackboard | None = None,
+        dock_anchor_fn: DockAnchorFn | None = None,
+        on_escalation: EscalationCallback | None = None,
+    ) -> AuditVerdict:
+        """Execute Layer-2 multimodal `gemini-decision-2` audit (runs async in background)."""
+        try:
+            rubric = _combine_rubrics(experts)
+            prompt = (
+                "POST-ACTION AUDIT.\n"
+                f"Task: {task.title} — {task.description[:140]}\n"
+                f"Last Action: {action.action} ({action.reason or action.target_label})\n"
+                f"Window: {after_frame.active_window_title} [{after_frame.active_process_name}]\n"
+                f"Diff: {after_frame.diff_ratio:.4f}\n"
+            )
+            if audio_metrics:
+                prompt += f"Audio DSP: {audio_metrics}\n"
+            if rubric:
+                prompt += f"Rubric: {rubric[:400]}\n"
+            prompt += (
+                "Set passed=false and requires_replan=true ONLY if clearly failed, "
+                "blocked by an unexpected error/modal, or stuck."
+            )
+
+            verdict = await self._pool.audit_decision(
+                prompt=prompt,
+                before_jpeg=before_frame.jpeg_bytes or None,
+                after_jpeg=after_frame.jpeg_bytes or None,
+                audio_bytes=audio_bytes,
+                effort=ModelEffort.FAST,
+            )
+            if audio_metrics and verdict.audio_metrics is None:
+                verdict = verdict.model_copy(update={"audio_metrics": audio_metrics})
+
+            if not verdict.passed and verdict.requires_replan:
+                if blackboard is not None:
+                    blackboard.emit_log("Auditor", verdict.feedback, level="warn")
+                if on_escalation is not None:
+                    await on_escalation(verdict.feedback, after_frame)
+            return verdict
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Layer-2 semantic audit skipped: %s", exc)
+            return AuditVerdict(
+                passed=True,
+                severity="ok",
+                confidence=0.75,
+                feedback=f"Semantic audit skipped ({type(exc).__name__}); local checks ok.",
+                audio_metrics=audio_metrics,
+            )
+
+    def schedule_background_audit(
+        self,
+        *,
+        task: SubTask,
+        action: AtomicAction,
+        before_frame: ScreenFrame,
+        after_frame: ScreenFrame,
+        experts: list[ExpertPackInfo] | None = None,
+        audio_metrics: dict[str, Any] | None = None,
+        audio_bytes: bytes | None = None,
+        blackboard: Blackboard | None = None,
+        dock_anchor_fn: DockAnchorFn | None = None,
+        on_escalation: EscalationCallback | None = None,
+    ) -> asyncio.Task[AuditVerdict] | None:
+        """Fire-and-forget Layer-2 `gemini-decision-2` audit without ever blocking workers."""
+        if not self._pool.has_keys() or not (after_frame.jpeg_bytes or audio_bytes):
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+
+        bg_task = loop.create_task(
+            self._run_layer2_audit(
+                task=task,
+                action=action,
+                before_frame=before_frame,
+                after_frame=after_frame,
+                experts=experts or [],
+                audio_metrics=audio_metrics,
+                audio_bytes=audio_bytes,
+                blackboard=blackboard,
+                dock_anchor_fn=dock_anchor_fn,
+                on_escalation=on_escalation,
+            ),
+            name=f"aether-bg-audit-{task.id}",
+        )
+        self._bg_tasks.add(bg_task)
+        bg_task.add_done_callback(self._bg_tasks.discard)
+        return bg_task
 
     async def verify_post_action(
         self,
@@ -392,11 +477,13 @@ class ContinuousAuditor:
         blackboard: Blackboard | None = None,
         dock_anchor_fn: DockAnchorFn | None = None,
         semantic_check: bool = False,
+        blocking_llm: bool = False,
+        on_escalation: EscalationCallback | None = None,
     ) -> AuditVerdict:
-        """Verify an action or completed task through Layers 1 -> 2 -> 3."""
+        """Verify an action via inline 0ms Layer 1; Layer 2 runs non-blocking in background."""
         experts_list = experts or []
 
-        # Layer 1A: 0-token stall detection
+        # Layer 1A: 0-token (<5ms) stall detection
         stalled, stall_count = self.check_local_stall(task.id, before_frame, after_frame, action)
         if stalled:
             msg = (
@@ -411,12 +498,12 @@ class ContinuousAuditor:
                 requires_replan=True,
             )
 
-        # Layer 1B: 0-token Audio DSP check when audio context is active
+        # Layer 1B: 0-token Audio DSP check ONLY for audio loopback tasks
         effective_audio_metrics = audio_metrics
         effective_audio_bytes = audio_bytes
         if (
             effective_audio_metrics is None
-            and (action.action == "complete" or task.channel == ExecutionChannel.AUDIO_LOOPBACK)
+            and task.channel == ExecutionChannel.AUDIO_LOOPBACK
             and _is_audio_context(task, experts_list)
         ):
             cap_bytes, cap_metrics = await self.run_audio_dsp_check()
@@ -428,78 +515,46 @@ class ContinuousAuditor:
             if dsp_verdict is not None and not dsp_verdict.passed:
                 return dsp_verdict
 
-        # Layer 2: Fast multimodal `gemini-decision-2` semantic verification
-        should_call_llm = (
-            (semantic_check or action.action == "complete" or stall_count == 2)
+        # Layer 2: Non-blocking background audit unless caller explicitly requests blocking_llm
+        should_audit = (
+            (semantic_check or stall_count >= 2)
             and self._pool.has_keys()
             and bool(after_frame.jpeg_bytes or effective_audio_bytes)
         )
-        if not should_call_llm:
-            return AuditVerdict(
-                passed=True,
-                severity="ok",
-                confidence=0.85,
-                feedback="Local verification passed.",
+        if should_audit:
+            if blocking_llm:
+                return await self._run_layer2_audit(
+                    task=task,
+                    action=action,
+                    before_frame=before_frame,
+                    after_frame=after_frame,
+                    experts=experts_list,
+                    audio_metrics=effective_audio_metrics,
+                    audio_bytes=effective_audio_bytes,
+                    blackboard=blackboard,
+                    dock_anchor_fn=dock_anchor_fn,
+                    on_escalation=on_escalation,
+                )
+            self.schedule_background_audit(
+                task=task,
+                action=action,
+                before_frame=before_frame,
+                after_frame=after_frame,
+                experts=experts_list,
                 audio_metrics=effective_audio_metrics,
-            )
-
-        if blackboard is not None:
-            target_xy = None
-            if action.x is not None and action.y is not None:
-                px, py = after_frame.denormalize(action.x, action.y)
-                target_xy = (float(px), float(py))
-            self._scaler.activate_auditor(
-                blackboard,
-                status_text=f"Verifying: {task.title[:28]}",
-                target_xy=target_xy,
-                dock_anchor_fn=dock_anchor_fn,
-            )
-
-        try:
-            rubric = _combine_rubrics(experts_list)
-            prompt = (
-                "POST-ACTION SEMANTIC AUDIT.\n"
-                f"Task Title: {task.title}\n"
-                f"Task Objective: {task.description}\n"
-                f"Last Action: {action.action} ({action.reason or action.target_label})\n"
-                f"Active Window: {after_frame.active_window_title} [{after_frame.active_process_name}]\n"
-                f"Screen Diff Ratio: {after_frame.diff_ratio:.4f}\n"
-            )
-            if effective_audio_metrics:
-                prompt += f"Audio DSP Metrics: {effective_audio_metrics}\n"
-            if rubric:
-                prompt += f"Expert Quality Rubric:\n{rubric}\n"
-            prompt += (
-                "Determine if the step/task succeeded without unexpected popups, errors, "
-                "or rubric violations. Set `requires_replan=true` if an unexpected dialog, "
-                "wrong window, or persistent blockage requires Planner intervention."
-            )
-
-            verdict = await self._pool.audit_decision(
-                prompt=prompt,
-                before_jpeg=before_frame.jpeg_bytes or None,
-                after_jpeg=after_frame.jpeg_bytes or None,
                 audio_bytes=effective_audio_bytes,
-                effort=ModelEffort.FAST,
+                blackboard=blackboard,
+                dock_anchor_fn=dock_anchor_fn,
+                on_escalation=on_escalation,
             )
-            if effective_audio_metrics and verdict.audio_metrics is None:
-                verdict = verdict.model_copy(update={"audio_metrics": effective_audio_metrics})
 
-            if blackboard is not None and not verdict.passed:
-                blackboard.emit_log("Auditor", verdict.feedback, level="warn")
-            return verdict
-        except Exception as exc:
-            logger.debug("Layer-2 semantic audit fallback (passing locally): %s", exc)
-            return AuditVerdict(
-                passed=True,
-                severity="ok",
-                confidence=0.75,
-                feedback=f"Semantic audit skipped ({type(exc).__name__}); local checks ok.",
-                audio_metrics=effective_audio_metrics,
-            )
-        finally:
-            if blackboard is not None:
-                self._scaler.retire_auditor(blackboard, dock_anchor_fn=dock_anchor_fn)
+        return AuditVerdict(
+            passed=True,
+            severity="ok",
+            confidence=0.88,
+            feedback="Local verification passed.",
+            audio_metrics=effective_audio_metrics,
+        )
 
     # -- Asynchronous Background Watch Loop --------------------------------
 

@@ -1,20 +1,14 @@
-"""Central SwarmOrchestrator coordinating Aether's elastic multi-cursor engine.
+"""Central SwarmOrchestrator coordinating Aether's Skydive-fast elastic multi-cursor engine.
 
 Coordinates:
-- `GeminiKeyPool` (multi-project key rotation, 429 backoff, model waterfalls)
+- `GeminiKeyPool` (AQ.*/AIza* dual-mode routing, 404/429 waterfall failover)
 - `Blackboard` (live DAG, shared context, cursor snapshots, event fan-out)
-- `ElasticCursorScaler` (`1 -> N -> 1` dynamic cursor bursts & right-side dock return)
-- `GoalPlanner` (zero-fixed-rule planning + live `GraphPatch` mutation)
-- `AutonomousWorker` pool (async worker coroutines per active cursor)
-- `ContinuousAuditor` (inline safety/post-checks + background stall/modal watch loop)
-- Platform backends (`ScreenCapturer`, `UIAutomationReader`, `InputArbiter`,
-  `SafetyHookManager`, `AudioLoopbackCapturer`) — auto-discovered or injected
-- `ExpertRegistry` — auto-discovered or injected
-
-Includes `run_choreography_demo()` — a built-in zero-API-key live visual demo
-showcasing 1 cursor launching from the right-side liquid dock to open FL Studio,
-bursting to 5 synchronized colored cursors + Auditor working in harmony, and
-gliding smoothly back into the right-side liquid dock!
+- `ElasticCursorScaler` (snappy `1 -> N -> 1` cursor bursts & 350ms/180ms dock return)
+- `GoalPlanner` (general-purpose fast planning + live `GraphPatch` mutation)
+- `AutonomousWorker` pool (batched compound micro-action execution per active cursor)
+- `ContinuousAuditor` (0ms inline safety/stall checks + non-blocking background watch)
+- Platform backends (`ScreenCapturer`, `UIAInspector`, `InputArbiter`, `SafetyHookManager`)
+- `ExpertRegistry` (general-purpose first; domain packs activate silently only when matched)
 """
 
 from __future__ import annotations
@@ -22,13 +16,11 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import math
 import time
-from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from aether.config import AetherConfig
+from aether.config import AetherConfig, get_builtin_experts_dir
 from aether.core.auditor import ContinuousAuditor
 from aether.core.blackboard import Blackboard, EventCallback
 from aether.core.gemini_pool import (
@@ -41,20 +33,14 @@ from aether.core.planner import GoalPlanner
 from aether.core.scaler import DockAnchorFn, ElasticCursorScaler
 from aether.core.worker import AutonomousWorker
 from aether.models import (
-    CURSOR_PALETTE,
     ActionPace,
-    AnnotationMark,
-    CursorRole,
     CursorSnapshot,
-    CursorState,
-    ExecutionChannel,
     ExpertPackInfo,
     ModelEffort,
     SafetyPromptRequest,
     ScreenFrame,
     SubTask,
     SwarmEvent,
-    TaskPlan,
     TaskStatus,
 )
 
@@ -105,7 +91,7 @@ class AsyncInputArbiter:
 
 
 # ---------------------------------------------------------------------------
-# Safe Platform & Expert Auto-Discovery Helpers
+# Safe Platform & Expert Auto-Discovery Helpers (Dev + PyInstaller Frozen)
 # ---------------------------------------------------------------------------
 
 
@@ -138,16 +124,21 @@ def _try_create_default_arbiter(input_engine: Any | None) -> Any:
 
 
 def _try_create_default_experts(disabled_ids: list[str]) -> Any | None:
+    builtin_dir = get_builtin_experts_dir()
     for mod_path in ("aether.experts.loader", "aether.experts.registry"):
         try:
             mod = __import__(mod_path, fromlist=["ExpertRegistry"])
             cls = getattr(mod, "ExpertRegistry", None)
             if cls is not None:
                 sig = inspect.signature(cls.__init__)
+                kwargs: dict[str, Any] = {}
                 if "disabled_ids" in sig.parameters:
-                    reg = cls(disabled_ids=disabled_ids)
-                else:
-                    reg = cls()
+                    kwargs["disabled_ids"] = disabled_ids
+                if "builtin_dir" in sig.parameters:
+                    kwargs["builtin_dir"] = builtin_dir
+                elif "experts_dir" in sig.parameters:
+                    kwargs["experts_dir"] = builtin_dir
+                reg = cls(**kwargs)
                 for loader_name in ("load_all", "discover"):
                     fn = getattr(reg, loader_name, None)
                     if callable(fn):
@@ -165,7 +156,7 @@ def _try_create_default_experts(disabled_ids: list[str]) -> Any | None:
 
 
 class SwarmOrchestrator:
-    """Elastic `1 -> N -> 1` multi-cursor autonomous desktop engine."""
+    """Skydive-fast elastic `1 -> N -> 1` multi-cursor autonomous desktop engine."""
 
     def __init__(
         self,
@@ -252,6 +243,7 @@ class SwarmOrchestrator:
         self._worker_tasks: dict[str, asyncio.Task[Any]] = {}
         self._pending_safety: dict[str, asyncio.Future[tuple[bool, str | None]]] = {}
         self._active_experts: list[ExpertPackInfo] = []
+        self._initial_frame: ScreenFrame | None = None
 
         # Pre-populate docked cursor slots on Blackboard for immediate UI display
         self.scaler.ensure_dock_slots(
@@ -286,7 +278,6 @@ class SwarmOrchestrator:
                 payload={"state": state, "detail": detail},
             )
         )
-        # Notify hardware safety hooks whether agents are actively controlling desktop
         if self._safety_hooks is not None:
             set_active = getattr(self._safety_hooks, "set_agents_active", None)
             if callable(set_active):
@@ -297,6 +288,8 @@ class SwarmOrchestrator:
 
     def _on_arbiter_cursor_pos(self, cursor_id: str, px: int, py: int) -> None:
         """Keep Blackboard cursor position synced with hardware InputArbiter interpolation."""
+        if self._aborted or self._paused:
+            return
         if cursor_id in self.blackboard.cursors:
             self.blackboard.update_cursor(
                 cursor_id,
@@ -306,18 +299,61 @@ class SwarmOrchestrator:
                 target_y=float(py),
             )
 
-    # -- Frame Capture & Expert Matching -----------------------------------
+    # -- Parallel Fast Frame Capture & Silent Expert Matching --------------
 
-    async def _capture_frame(self, include_uia: bool = True) -> ScreenFrame:
+    async def _capture_frame(
+        self,
+        include_uia: bool = True,
+        *,
+        media_resolution: str | None = None,
+    ) -> ScreenFrame:
+        """Capture screen + UIA in parallel (`asyncio.gather`) for <30ms perception."""
         if self._capturer is not None:
             cap_fn = getattr(self._capturer, "capture", None)
             if callable(cap_fn):
+                cap_sig = inspect.signature(cap_fn).parameters
+                cap_kwargs: dict[str, Any] = {}
+                if media_resolution is not None and "media_resolution" in cap_sig:
+                    cap_kwargs["media_resolution"] = media_resolution
+
+                # Parallel screen grab + COM-MTA UIA extraction when both are available
+                uia_extract = getattr(self._uia_reader, "extract_foreground", None)
+                monitor_rect = getattr(self._capturer, "_last_monitor_rect", None)
+                if include_uia and callable(uia_extract) and isinstance(monitor_rect, tuple):
+                    frame_coro = asyncio.to_thread(cap_fn, include_uia=False, **cap_kwargs)
+                    uia_coro = asyncio.to_thread(uia_extract, monitor_rect)
+                    frame_res, uia_res = await asyncio.gather(
+                        frame_coro, uia_coro, return_exceptions=True
+                    )
+                    if isinstance(frame_res, ScreenFrame):
+                        self.scaler.set_screen_size(frame_res.width, frame_res.height)
+                        if isinstance(uia_res, tuple) and len(uia_res) == 3:
+                            title, proc, elements = uia_res
+                            # If password boxes were detected, run privacy-masked capture
+                            pw_rects = getattr(self._uia_reader, "last_password_rects", None)
+                            if pw_rects:
+                                masked_frame: ScreenFrame = await asyncio.to_thread(
+                                    cap_fn, include_uia=True, **cap_kwargs
+                                )
+                                self.scaler.set_screen_size(masked_frame.width, masked_frame.height)
+                                return masked_frame
+                            return frame_res.model_copy(
+                                update={
+                                    "active_window_title": title or frame_res.active_window_title,
+                                    "active_process_name": proc or frame_res.active_process_name,
+                                    "uia_elements": elements,
+                                }
+                            )
+                        return frame_res
+
                 frame: ScreenFrame = await asyncio.to_thread(
                     cap_fn,
                     include_uia=include_uia,
+                    **cap_kwargs,
                 )
                 self.scaler.set_screen_size(frame.width, frame.height)
                 return frame
+
         return ScreenFrame(
             width=1920,
             height=1080,
@@ -326,6 +362,7 @@ class SwarmOrchestrator:
         )
 
     def _match_experts(self, goal: str, frame: ScreenFrame) -> list[ExpertPackInfo]:
+        """Silently match domain Expert Packs ONLY when relevant to the prompt or active app."""
         reg = self._expert_registry
         if reg is None:
             return []
@@ -374,42 +411,9 @@ class SwarmOrchestrator:
             updates["action_pace"] = pace
         if updates:
             self.update_config(self._config.model_copy(update=updates))
-            self.blackboard.emit_log(
-                "Aether",
-                f"Speed updated -> Effort: {self._config.model_effort.value}, "
-                f"Pace: {self._config.action_pace.value}",
-            )
 
-    def pause(self, reason: str = "user") -> None:
-        if self._paused:
-            return
-        self._paused = True
-        pause_fn = getattr(self._arbiter, "pause", None)
-        if callable(pause_fn):
-            pause_fn()
-        if self._state in ("planning", "running"):
-            detail = "Paused — you took control" if reason == "user_takeover" else f"Paused ({reason})"
-            self._set_status("paused", detail)
-            self.blackboard.emit_log("Aether", detail, level="info")
-
-    def resume(self) -> None:
-        if not self._paused:
-            return
-        self._paused = False
-        resume_fn = getattr(self._arbiter, "resume", None)
-        if callable(resume_fn):
-            resume_fn()
-        if self._state == "paused":
-            self._set_status("running", "Resumed")
-            self.blackboard.emit_log("Aether", "Resumed execution.", level="info")
-
-    def emergency_stop(self) -> None:
-        """Immediate <10 ms kill switch (Double-Esc or Stop button)."""
-        self._aborted = True
-        self._paused = False
-        self._set_status("stopping", "Emergency stop triggered")
-
-        # 1. Halt hardware arbiter & release any held keys/mouse buttons immediately
+    def _halt_hardware_and_workers(self) -> None:
+        """Immediately abort InputArbiter, release modifiers, cancel workers, and dock all cursors."""
         abort_fn = getattr(self._arbiter, "abort_all", None)
         if callable(abort_fn):
             abort_fn()
@@ -421,18 +425,69 @@ class SwarmOrchestrator:
                 except Exception:
                     pass
 
-        # 2. Deny any awaiting safety prompts so workers unblock immediately
-        for req_id, fut in list(self._pending_safety.items()):
-            if not fut.done():
-                fut.set_result((False, None))
-        self._pending_safety.clear()
+        self.auditor.cancel_background_audits()
 
-        # 3. Cancel active worker coroutines & run loop
         for task in list(self._worker_tasks.values()):
             if not task.done():
                 task.cancel()
         self._worker_tasks.clear()
 
+        # Transition every cursor to DOCKED instantaneously so overlay hides at 0ms
+        self.scaler.dock_all(
+            self.blackboard, immediate=True, dock_anchor_fn=self._dock_anchor_fn
+        )
+
+    def pause(self, reason: str = "user") -> None:
+        """Immediately halt input, cancel active workers, and dock all cursors to give 100% mouse control."""
+        if self._paused:
+            return
+        self._paused = True
+
+        # Abort in-flight hardware gestures + cancel workers + immediately DOCK all cursors
+        self._halt_hardware_and_workers()
+        pause_fn = getattr(self._arbiter, "pause", None)
+        if callable(pause_fn):
+            pause_fn()
+
+        # Re-queue interrupted RUNNING tasks to READY so resume() picks up cleanly
+        self.blackboard.requeue_running_tasks()
+
+        if self._state in ("planning", "running"):
+            detail = "Paused — you took control" if reason == "user_takeover" else f"Paused ({reason})"
+            self._set_status("paused", detail)
+            self.blackboard.emit_log("Aether", detail, level="info")
+
+    def resume(self) -> None:
+        """Resume paused execution cleanly."""
+        if not self._paused:
+            return
+        self._paused = False
+        reset_fn = getattr(self._arbiter, "reset_abort", None)
+        if callable(reset_fn):
+            reset_fn()
+        resume_fn = getattr(self._arbiter, "resume", None)
+        if callable(resume_fn):
+            resume_fn()
+        if self._state == "paused":
+            self._set_status("running", "Resumed")
+            self.blackboard.emit_log("Aether", "Resumed.", level="info")
+
+    def emergency_stop(self) -> None:
+        """Immediate <10 ms kill switch (Double-Esc or Stop button)."""
+        self._aborted = True
+        self._paused = False
+        self._set_status("stopping", "Stopped")
+
+        # 1. Halt hardware arbiter, release modifiers, cancel workers, and dock all cursors immediately
+        self._halt_hardware_and_workers()
+
+        # 2. Deny any awaiting safety prompts so everything unblocks cleanly
+        for _req_id, fut in list(self._pending_safety.items()):
+            if not fut.done():
+                fut.set_result((False, None))
+        self._pending_safety.clear()
+
+        # 3. Cancel active goal run loop
         try:
             current_task = asyncio.current_task()
         except RuntimeError:
@@ -445,11 +500,7 @@ class SwarmOrchestrator:
             self._active_run_task.cancel()
         self._active_run_task = None
 
-        # 4. Dock all cursors immediately
-        self.scaler.dock_all(
-            self.blackboard, immediate=True, dock_anchor_fn=self._dock_anchor_fn
-        )
-        self.blackboard.emit_log("Safety", "Emergency stop completed.", level="warn")
+        self.blackboard.emit_log("Aether", "Stopped.", level="warn")
         self._set_status("idle", "Stopped")
 
     def resolve_safety_prompt(
@@ -504,10 +555,14 @@ class SwarmOrchestrator:
             if self._aborted:
                 return
             try:
-                live_frame = frame if frame is not None else await self._capture_frame(True)
+                live_frame = (
+                    frame
+                    if frame is not None
+                    else await self._capture_frame(include_uia=True, media_resolution="low")
+                )
                 self._active_experts = self._match_experts(self.blackboard.goal, live_frame)
                 tools_catalog = self._collect_tools_catalog(self._active_experts)
-                self.blackboard.emit_log("Planner", f"Adapting plan: {reason}", level="info")
+                self.blackboard.emit_log("Planner", f"Adapting: {reason}", level="info")
                 patch = await self.planner.replan(
                     blackboard=self.blackboard,
                     trigger_reason=reason,
@@ -520,11 +575,11 @@ class SwarmOrchestrator:
             except Exception as exc:
                 logger.warning("Replan failed (%s): %s", type(exc).__name__, exc)
                 self.blackboard.emit_log(
-                    "Planner", f"Could not replan cleanly: {exc}", level="warn"
+                    "Planner", f"Replan skipped: {exc}", level="warn"
                 )
 
     async def test_api_key(self, api_key: str, model: str | None = None) -> dict[str, Any]:
-        """Convenience pass-through for Settings UI 'Test Key' button."""
+        """Validate an `AQ.*` or `AIza*` key across developer & vertex_express modes."""
         return await self.gemini_pool.test_key(api_key, model=model)
 
     def get_state_snapshot(self) -> dict[str, Any]:
@@ -541,7 +596,7 @@ class SwarmOrchestrator:
     # -- Main Autonomous Goal Loop -----------------------------------------
 
     async def start_goal(self, prompt: str) -> None:
-        """Plan and autonomously execute ANY user goal with elastic 1->N->1 cursors."""
+        """Fast-path plan & autonomously execute ANY desktop goal with elastic 1->N->1 cursors."""
         goal = (prompt or "").strip()
         if not goal:
             return
@@ -549,9 +604,13 @@ class SwarmOrchestrator:
         # Reset flags & state cleanly
         self._aborted = False
         self._paused = False
+        self._initial_frame = None
         reset_fn = getattr(self._arbiter, "reset_abort", None)
         if callable(reset_fn):
             reset_fn()
+        resume_fn = getattr(self._arbiter, "resume", None)
+        if callable(resume_fn):
+            resume_fn()
         self.auditor.reset()
         self.blackboard.reset(goal)
         self.scaler.ensure_dock_slots(
@@ -560,8 +619,7 @@ class SwarmOrchestrator:
 
         if not self.gemini_pool.has_keys():
             msg = (
-                "No Google AI Studio API keys configured yet. Open Settings -> Gemini Keys "
-                "to add 1-5 free API keys (or try the Demo Preview button!)."
+                "Add a free Google AI Studio API key (AQ.* or AIza*) to start executing tasks."
             )
             self._set_status("error", "API key required")
             self.blackboard.emit(
@@ -573,20 +631,23 @@ class SwarmOrchestrator:
             return
 
         self._active_run_task = asyncio.current_task()
-        self._set_status("planning", f"Analyzing desktop for: {goal[:48]}")
-        self.blackboard.emit_log("Planner", f"Goal received: {goal}", level="info")
+        # Fast-path solo start: emit planning status immediately before capture/LLM
+        self._set_status("planning", f"Planning: {goal[:48]}")
 
         watcher_task: asyncio.Task[Any] | None = None
         try:
-            # 1. Capture initial desktop state & soft-match Expert Packs
-            initial_frame = await self._capture_frame(include_uia=True)
+            # 1. Parallel screen + UIA capture (<30ms) & silent Expert Pack matching
+            initial_frame = await self._capture_frame(include_uia=True, media_resolution="low")
+            self._initial_frame = initial_frame
             self._active_experts = self._match_experts(goal, initial_frame)
             if self._active_experts:
-                names = ", ".join(e.name for e in self._active_experts)
-                self.blackboard.emit_log("Experts", f"Active guidance: {names}", level="info")
+                logger.debug(
+                    "Silently activated expert packs: %s",
+                    ", ".join(e.id for e in self._active_experts),
+                )
             tools_catalog = self._collect_tools_catalog(self._active_experts)
 
-            # 2. Generate dynamic elastic TaskPlan via Gemini Planner
+            # 2. Ultra-fast compact plan generation (<500ms target)
             plan = await self.planner.create_plan(
                 goal=goal,
                 frame=initial_frame,
@@ -605,7 +666,7 @@ class SwarmOrchestrator:
             watcher_task = asyncio.create_task(
                 self.auditor.watch_loop(
                     blackboard=self.blackboard,
-                    capture_fn=lambda: self._capture_frame(False),
+                    capture_fn=lambda: self._capture_frame(False, media_resolution="low"),
                     on_escalation=self._handle_replan_trigger,
                     is_paused_fn=self._is_paused,
                     is_aborted_fn=self._is_aborted,
@@ -614,7 +675,7 @@ class SwarmOrchestrator:
                 name="aether-auditor-watcher",
             )
 
-            # 4. Elastic 1 -> N -> 1 dispatch loop
+            # 4. Snappy elastic 1 -> N -> 1 dispatch loop
             await self._dispatch_loop()
 
             if self._aborted:
@@ -623,7 +684,7 @@ class SwarmOrchestrator:
             success = self.blackboard.all_succeeded()
             done_cnt = sum(1 for t in self.blackboard.tasks.values() if t.status == TaskStatus.DONE)
             total_cnt = len(self.blackboard.tasks)
-            summary = f"Completed {done_cnt}/{total_cnt} task(s) for: {goal}"
+            summary = f"Completed {done_cnt}/{total_cnt} task(s)."
             self.blackboard.emit_log("Aether", summary, level="info" if success else "warn")
             self.blackboard.emit(
                 SwarmEvent(
@@ -663,26 +724,28 @@ class SwarmOrchestrator:
                     await watcher_task
                 except asyncio.CancelledError:
                     pass
-            # Cancel any lingering worker tasks
+            self.auditor.cancel_background_audits()
+
             for wtask in list(self._worker_tasks.values()):
                 if not wtask.done():
                     wtask.cancel()
             self._worker_tasks.clear()
 
-            # Smoothly glide all cursors back into the right-side liquid dock
+            # Snappy 180ms glide back into the right-side dock, then guarantee DOCKED state
             if not self._aborted:
                 self.scaler.dock_all(
                     self.blackboard, immediate=False, dock_anchor_fn=self._dock_anchor_fn
                 )
-                await asyncio.sleep(self.scaler.return_glide_ms / 1000.0 + 0.05)
-                self.scaler.tick_lifecycle(self.blackboard, dock_anchor_fn=self._dock_anchor_fn)
+                await asyncio.sleep(self.scaler.return_glide_ms / 1000.0 + 0.02)
+                self.scaler.dock_all(
+                    self.blackboard, immediate=True, dock_anchor_fn=self._dock_anchor_fn
+                )
                 self._set_status("idle", "Ready")
             self._active_run_task = None
 
     async def _dispatch_loop(self) -> None:
-        """Continuously burst/shrink worker coroutines according to ElasticCursorScaler."""
+        """Continuously burst/shrink worker coroutines at 30ms cadence per ElasticCursorScaler."""
         while not self._aborted:
-            # Prune finished worker coroutines
             for cid, wtask in list(self._worker_tasks.items()):
                 if wtask.done():
                     self._worker_tasks.pop(cid, None)
@@ -693,7 +756,6 @@ class SwarmOrchestrator:
                     except Exception as exc:
                         logger.debug("Worker %s exited with error: %s", cid, exc)
 
-            # Process queued steering if any arrived while unlocked
             if self.blackboard.has_steering() and not self._paused:
                 steers = self.blackboard.drain_steering()
                 if steers:
@@ -701,12 +763,10 @@ class SwarmOrchestrator:
                         "User live steering: " + " | ".join(steers), None
                     )
 
-            # Compute desired active cursors (1 -> N -> 1)
             desired = self.scaler.desired_active_cursors(
                 self.blackboard, max_cursors=self._config.max_cursors
             )
 
-            # Launch new workers up to `desired`
             if not self._paused:
                 while len(self._worker_tasks) < desired:
                     ready = self.blackboard.ready_tasks()
@@ -722,24 +782,27 @@ class SwarmOrchestrator:
                     if claimed is None:
                         self.scaler.mark_cursor_idle(cursor.id, self.blackboard)
                         break
+
+                    seed_frame = self._initial_frame
+                    self._initial_frame = None
                     self._worker_tasks[cursor.id] = asyncio.create_task(
-                        self._run_worker_coroutine(cursor, claimed),
+                        self._run_worker_coroutine(cursor, claimed, initial_frame=seed_frame),
                         name=f"aether-worker-{cursor.id}-{claimed.id}",
                     )
 
-            # Advance idle -> returning -> docked transitions smoothly
             self.scaler.tick_lifecycle(self.blackboard, dock_anchor_fn=self._dock_anchor_fn)
 
-            # Exit once DAG is terminal and all worker tasks have wound down
             if self.blackboard.is_finished() and not self._worker_tasks:
                 break
 
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.03)
 
     async def _run_worker_coroutine(
         self,
         cursor: CursorSnapshot,
         task: SubTask,
+        *,
+        initial_frame: ScreenFrame | None = None,
     ) -> None:
         """Execute one claimed SubTask on one cursor and update Blackboard/Scaler."""
         try:
@@ -748,8 +811,9 @@ class SwarmOrchestrator:
                 cursor=cursor,
                 blackboard=self.blackboard,
                 experts=self._active_experts,
+                initial_frame=initial_frame,
             )
-            if self._aborted:
+            if self._aborted or self._paused:
                 return
             if ok:
                 self.blackboard.complete_task(task.id, summary)
@@ -763,345 +827,11 @@ class SwarmOrchestrator:
             return
         except Exception as exc:
             logger.warning("Worker %s crashed on %s: %s", cursor.id, task.id, exc)
-            if not self._aborted:
+            if not self._aborted and not self._paused:
                 self.blackboard.fail_task(task.id, f"{type(exc).__name__}: {exc}")
         finally:
-            if not self._aborted:
+            if not self._aborted and not self._paused:
                 self.scaler.mark_cursor_idle(cursor.id, self.blackboard)
-
-    # -- Built-In Zero-API-Key Visual Choreography Demo --------------------
-
-    async def run_choreography_demo(
-        self,
-        screen_width: int = 1920,
-        screen_height: int = 1080,
-    ) -> None:
-        """Zero-API-key live visual showcase of Aether's 1 -> 5 -> 1 cursor choreography.
-
-        Phase 1: 1 solo Ice-Cyan `Navigator` cursor launches from the right-side
-        liquid dock, glides to the taskbar/Start area, clicks with ripple, and
-        simulates launching FL Studio.
-        Phase 2: Elastic burst — 5 synchronized distinct-colored cursors
-        (`Drums`, `Melody`, `808 Bass`, `Chords`, `Mixer`) fly out of the dock in
-        harmony with live DAG progress & click ripples while the `Auditor` cursor
-        launches to verify mix balance & emit a Coach annotation.
-        Phase 3: Finished cursors smoothly transition `WAITING -> RETURNING -> DOCKED`,
-        gliding gracefully one by one back into the right-side liquid dock!
-        """
-        self._aborted = False
-        self._paused = False
-        self._active_run_task = asyncio.current_task()
-        self.scaler.set_screen_size(screen_width, screen_height)
-
-        demo_goal = "Demo: Make a dark 140 BPM trap beat in FL Studio"
-        self.blackboard.reset(demo_goal)
-        self.scaler.ensure_dock_slots(
-            self.blackboard, self._dock_anchor_fn, include_auditor=True, emit_event=True
-        )
-
-        demo_plan = TaskPlan(
-            goal=demo_goal,
-            summary="Elastic 1 -> 5 -> 1 choreography preview (zero API keys required)",
-            recommended_cursors=min(5, self._config.max_cursors),
-            shared_context={"bpm": 140, "key": "F minor", "style": "dark trap"},
-            tasks=[
-                SubTask(
-                    id="demo_launch",
-                    title="Launch FL Studio from Desktop",
-                    description="Press Win, search FL Studio, open workspace",
-                    role_hint=CursorRole.NAVIGATOR,
-                    channel=ExecutionChannel.GUI_ARBITER,
-                    dependencies=[],
-                    priority=10,
-                ),
-                SubTask(
-                    id="demo_drums",
-                    title="Program 140 BPM trap drums & hi-hat rolls",
-                    role_hint=CursorRole.SPECIALIST,
-                    channel=ExecutionChannel.FL_MIDI,
-                    dependencies=["demo_launch"],
-                    priority=8,
-                ),
-                SubTask(
-                    id="demo_melody",
-                    title="Compose dark F-minor piano melody",
-                    role_hint=CursorRole.SPECIALIST,
-                    channel=ExecutionChannel.FL_PIANOROLL,
-                    dependencies=["demo_launch"],
-                    priority=8,
-                ),
-                SubTask(
-                    id="demo_808",
-                    title="Write tuned 808 bassline & glides",
-                    role_hint=CursorRole.SPECIALIST,
-                    channel=ExecutionChannel.FL_PIANOROLL,
-                    dependencies=["demo_launch"],
-                    priority=7,
-                ),
-                SubTask(
-                    id="demo_chords",
-                    title="Layer atmospheric minor pad chords",
-                    role_hint=CursorRole.WORKER,
-                    channel=ExecutionChannel.FL_PIANOROLL,
-                    dependencies=["demo_launch"],
-                    priority=6,
-                ),
-                SubTask(
-                    id="demo_mixer",
-                    title="Gain-stage mixer & carve low-end mud",
-                    role_hint=CursorRole.WORKER,
-                    channel=ExecutionChannel.FL_MIDI,
-                    dependencies=["demo_launch"],
-                    priority=5,
-                ),
-            ],
-        )
-
-        async def _demo_sleep(seconds: float) -> bool:
-            """Pause-aware, abort-aware sleep scaled gently by ActionPace."""
-            mult = {
-                ActionPace.DELIBERATE: 1.35,
-                ActionPace.SMOOTH: 1.0,
-                ActionPace.TURBO: 0.45,
-            }.get(self._config.action_pace, 1.0)
-            end = time.monotonic() + seconds * mult
-            while time.monotonic() < end:
-                if self._aborted:
-                    return False
-                while self._paused and not self._aborted:
-                    await asyncio.sleep(0.05)
-                await asyncio.sleep(0.03)
-            return not self._aborted
-
-        try:
-            self.blackboard.set_plan(demo_plan)
-            self._set_status("running", "Demo Phase 1 · Solo Navigator launching FL Studio")
-            self.blackboard.emit_log("Demo", "Phase 1: Launching 1 solo Navigator cursor from right dock.")
-
-            # --- Phase 1: Solo Navigator (N = 1) ---
-            t_launch = self.blackboard.claim_task("demo_launch", "cursor-1")
-            nav = self.scaler.allocate_cursor_for_task(
-                t_launch or demo_plan.tasks[0],
-                self.blackboard,
-                dock_anchor_fn=self._dock_anchor_fn,
-            )
-            if nav is None:
-                return
-
-            w, h = float(screen_width), float(screen_height)
-            start_btn = (w * 0.46, h * 0.94)
-            search_box = (w * 0.48, h * 0.42)
-            fl_center = (w * 0.50, h * 0.48)
-
-            self.blackboard.update_cursor(
-                nav.id,
-                state=CursorState.MOVING,
-                target_x=start_btn[0],
-                target_y=start_btn[1],
-                status_text="Opening Start Menu",
-            )
-            if not await _demo_sleep(0.75):
-                return
-
-            self.blackboard.update_cursor(
-                nav.id,
-                state=CursorState.ACTING,
-                x=start_btn[0],
-                y=start_btn[1],
-                is_clicking=True,
-                ripple_ts=time.time(),
-                status_text="Click Start",
-            )
-            self.blackboard.emit(
-                SwarmEvent(
-                    kind="annotation",
-                    payload=AnnotationMark(
-                        kind="ring",
-                        x=start_btn[0] - 24,
-                        y=start_btn[1] - 24,
-                        w=48.0,
-                        h=48.0,
-                        text="Solo launch (1 cursor)",
-                        color_hex=CURSOR_PALETTE[0],
-                        ttl_ms=2200,
-                    ).model_dump(),
-                )
-            )
-            if not await _demo_sleep(0.35):
-                return
-
-            self.blackboard.update_cursor(
-                nav.id,
-                state=CursorState.MOVING,
-                x=search_box[0],
-                y=search_box[1],
-                target_x=search_box[0],
-                target_y=search_box[1],
-                is_clicking=False,
-                status_text="Launching FL Studio...",
-            )
-            if not await _demo_sleep(0.75):
-                return
-
-            self.blackboard.update_cursor(
-                nav.id,
-                state=CursorState.ACTING,
-                x=fl_center[0],
-                y=fl_center[1],
-                target_x=fl_center[0],
-                target_y=fl_center[1],
-                is_clicking=True,
-                ripple_ts=time.time(),
-                status_text="FL Studio ready (140 BPM)",
-            )
-            if not await _demo_sleep(0.45):
-                return
-
-            self.blackboard.complete_task("demo_launch", "FL Studio opened & focused")
-            self.scaler.mark_cursor_idle(nav.id, self.blackboard)
-
-            # --- Phase 2: Elastic Burst (1 -> 5 Synchronized Cursors + Auditor) ---
-            burst_count = min(5, self._config.max_cursors)
-            self._set_status(
-                "running", f"Demo Phase 2 · Elastic burst to {burst_count} cursors + Auditor"
-            )
-            self.blackboard.emit_log(
-                "Demo",
-                f"Phase 2: Bursting to {burst_count} parallel cursors across FL Studio!",
-            )
-
-            parallel_specs = [
-                ("demo_drums", "Drums", (w * 0.24, h * 0.30), "Writing trap hi-hats"),
-                ("demo_melody", "Melody", (w * 0.52, h * 0.32), "Composing F-minor lead"),
-                ("demo_808", "808 Bass", (w * 0.28, h * 0.64), "Tuning 808 glides"),
-                ("demo_chords", "Chords", (w * 0.66, h * 0.56), "Layering dark pads"),
-                ("demo_mixer", "Mixer", (w * 0.78, h * 0.34), "Gain-staging master"),
-            ][:burst_count]
-
-            active_demo_cursors: list[tuple[str, str, tuple[float, float], str]] = []
-            for task_id, label, anchor_xy, verb in parallel_specs:
-                subtask = self.blackboard.tasks.get(task_id)
-                if subtask is None:
-                    continue
-                cur = self.scaler.allocate_cursor_for_task(
-                    subtask, self.blackboard, dock_anchor_fn=self._dock_anchor_fn
-                )
-                if cur is None:
-                    continue
-                self.blackboard.claim_task(task_id, cur.id)
-                self.blackboard.update_cursor(
-                    cur.id,
-                    name=label,
-                    state=CursorState.MOVING,
-                    target_x=anchor_xy[0],
-                    target_y=anchor_xy[1],
-                    status_text=verb,
-                )
-                active_demo_cursors.append((cur.id, task_id, anchor_xy, verb))
-                if not await _demo_sleep(0.14):
-                    return
-
-            # Choreograph smooth harmonious figure-8 / workstation pulses across 8 beats
-            for step in range(8):
-                angle = step * (math.pi / 4.0)
-                for idx, (cid, _tid, (bx, by), verb) in enumerate(active_demo_cursors):
-                    dx = math.cos(angle + idx * 1.1) * (w * 0.045)
-                    dy = math.sin(angle * 1.3 + idx * 0.9) * (h * 0.035)
-                    tx, ty = bx + dx, by + dy
-                    clicking = (step + idx) % 3 == 0
-                    self.blackboard.update_cursor(
-                        cid,
-                        emit_event=False,
-                        state=CursorState.ACTING if clicking else CursorState.MOVING,
-                        x=tx,
-                        y=ty,
-                        target_x=tx,
-                        target_y=ty,
-                        status_text=verb,
-                        is_clicking=clicking,
-                        ripple_ts=time.time() if clicking else 0.0,
-                    )
-                self.blackboard.emit_cursors()
-
-                # Mid-burst: Auditor glides out to inspect mix headroom!
-                if step == 3:
-                    audit_xy = (w * 0.76, h * 0.24)
-                    self.scaler.activate_auditor(
-                        self.blackboard,
-                        status_text="DSP Audit · -1.2 dBFS · No mud",
-                        target_xy=audit_xy,
-                        dock_anchor_fn=self._dock_anchor_fn,
-                    )
-                    self.blackboard.emit(
-                        SwarmEvent(
-                            kind="annotation",
-                            payload=AnnotationMark(
-                                kind="callout",
-                                x=audit_xy[0] - 80,
-                                y=audit_xy[1] - 32,
-                                w=180.0,
-                                h=42.0,
-                                text="Auditor: Mix clean (-1.2 dBFS)",
-                                color_hex="#2DD4BF",
-                                ttl_ms=2400,
-                            ).model_dump(),
-                        )
-                    )
-                    self.blackboard.emit_log(
-                        "Auditor", "Audio DSP passed: -1.2 dBFS peak, clean kick/808 pocket."
-                    )
-
-                if not await _demo_sleep(0.32):
-                    return
-
-            # --- Phase 3: Staggered Completion & Smooth Return to Right Dock ---
-            self._set_status("running", "Demo Phase 3 · Gliding cursors back into right dock")
-            self.scaler.retire_auditor(self.blackboard, dock_anchor_fn=self._dock_anchor_fn)
-
-            for cid, tid, _anchor, _verb in active_demo_cursors:
-                self.blackboard.complete_task(tid, "Done")
-                cur = self.blackboard.cursors.get(cid)
-                if cur is not None:
-                    ax, ay = self.scaler._anchor(cur.dock_slot, self._dock_anchor_fn)
-                    self.blackboard.update_cursor(
-                        cid,
-                        state=CursorState.RETURNING,
-                        target_x=ax,
-                        target_y=ay,
-                        active_task_id=None,
-                        status_text="Returning to dock",
-                        is_clicking=False,
-                    )
-                if not await _demo_sleep(0.28):
-                    return
-
-            # Cancel any un-run demo tasks if max_cursors < 5
-            for t in self.blackboard.tasks.values():
-                if t.status not in (TaskStatus.DONE, TaskStatus.CANCELLED):
-                    self.blackboard.complete_task(t.id, "Completed")
-
-            if not await _demo_sleep(0.55):
-                return
-
-            self.scaler.dock_all(
-                self.blackboard, immediate=True, dock_anchor_fn=self._dock_anchor_fn
-            )
-            self.blackboard.emit_log("Demo", "Choreography demo complete — all cursors docked.")
-            self.blackboard.emit(
-                SwarmEvent(
-                    kind="finished",
-                    payload={
-                        "goal": demo_goal,
-                        "success": True,
-                        "summary": "Elastic 1 -> 5 -> 1 choreography demo completed.",
-                    },
-                )
-            )
-            self._set_status("idle", "Ready")
-        except asyncio.CancelledError:
-            return
-        finally:
-            self._active_run_task = None
 
     # -- Teardown ----------------------------------------------------------
 

@@ -13,7 +13,11 @@ Provides:
 from __future__ import annotations
 
 from aether.platform.audio import AudioLoopbackCapturer
-from aether.platform.capture import MEDIA_RESOLUTION_WIDTHS, ScreenCapturer
+from aether.platform.capture import (
+    MEDIA_RESOLUTION_QUALITIES,
+    MEDIA_RESOLUTION_WIDTHS,
+    ScreenCapturer,
+)
 from aether.platform.dpi import (
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     enable_per_monitor_dpi_v2,
@@ -54,6 +58,8 @@ from aether.platform.input_driver import (
 from aether.platform.safety_hooks import (
     LLKHF_INJECTED,
     LLMHF_INJECTED,
+    WM_MOUSEHWHEEL,
+    WM_MOUSEWHEEL,
     SafetyHookManager,
     SafetyHooks,
 )
@@ -76,11 +82,14 @@ __all__ = [
     "KEYBDINPUT",
     "LLKHF_INJECTED",
     "LLMHF_INJECTED",
+    "MEDIA_RESOLUTION_QUALITIES",
     "MEDIA_RESOLUTION_WIDTHS",
     "MOUSEINPUT",
     "VK_MAP",
     "WDA_EXCLUDEFROMCAPTURE",
     "WDA_NONE",
+    "WM_MOUSEHWHEEL",
+    "WM_MOUSEWHEEL",
     "AudioLoopbackCapturer",
     "InputArbiter",
     "InputEngine",

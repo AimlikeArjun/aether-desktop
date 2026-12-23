@@ -1,14 +1,13 @@
-"""Aether's signature right-side liquid transparent resting dock (`RightCursorDock`).
+"""Aether's signature right-side liquid glass capsule (`RightCursorDock`).
 
-A sleek, ultra-minimal vertical obsidian liquid-glass capsule (`54px` wide, `27px`
-radius) pinned to the right edge of the primary monitor (`14px` margin, vertically
-centered). Cursors gently rest/breathe inside their slots while `DOCKED`, dim into
-hollow "out working" rings when flying on `MultiCursorOverlay`, and shimmer softly
-upon landing back in the dock.
-
-Exposes `get_slot_global_pos(slot_index) -> tuple[int, int]` (and alias
-`get_slot_anchor(slot) -> tuple[float, float]`) so `MultiCursorOverlay` and
-`CursorPhysicsEngine` launch and land cursors at exact slot pixel centers.
+An ultra-sleek `48px` wide, `24px` radius frosted obsidian liquid-glass vertical
+capsule docked flush (`12px` margin) on the right edge of the primary monitor:
+- Resting mini-cursors gently breathe inside frosted circular slots when idle.
+- Active cursors leave crisp hollow indicator rings while out working.
+- Returning cursors trigger a brief `260ms` glass settle shimmer.
+- Clean bottom controls: Chat toggle, Settings, and Stop (ONLY when active).
+  Zero Demo buttons or clutter!
+- Right-click context menu: Open Aether, Settings, Quit Aether (`quit_requested`).
 """
 
 from __future__ import annotations
@@ -27,31 +26,32 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QAction,
     QColor,
+    QContextMenuEvent,
     QGuiApplication,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
-    QRadialGradient,
 )
-from PySide6.QtWidgets import QToolTip, QWidget
+from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 
 from aether.models import CURSOR_PALETTE, CursorRole, CursorSnapshot, CursorState
 from aether.ui.icons import render_svg_pixmap
 from aether.ui.physics import ACTIVE_OVERLAY_STATES
 from aether.ui.theme import LiquidGlassPanel, TOKENS
 
-_DOCK_WIDTH = 54
-_DOCK_RADIUS = 27.0
-_EDGE_MARGIN = 14
-_TOP_PADDING = 14
-_SLOT_SIZE = 32
+_DOCK_WIDTH = 48
+_DOCK_RADIUS = 24.0
+_EDGE_MARGIN = 12
+_TOP_PADDING = 12
+_SLOT_SIZE = 28
 _SLOT_GAP = 6
 _DIVIDER_HEIGHT = 12
-_CTRL_SIZE = 30
-_CTRL_GAP = 6
-_BOTTOM_PADDING = 12
+_CTRL_SIZE = 28
+_CTRL_GAP = 5
+_BOTTOM_PADDING = 10
 
 _AUDITOR_COLOR = "#818CF8"
 
@@ -64,20 +64,20 @@ class _SlotVisual:
     name: str = ""
     status_text: str = ""
     state: CursorState = CursorState.DOCKED
-    shimmer_t: float = -1.0  # 0..1 liquid settle shimmer on dock arrival
+    shimmer_t: float = -1.0  # 0..1 crisp settle shimmer on dock arrival
     breath_offset: float = 0.0
 
 
 class RightCursorDock(LiquidGlassPanel):
-    """Right-edge liquid translucent vertical cursor resting capsule."""
+    """Right-edge frosted obsidian liquid-glass vertical cursor capsule."""
 
     command_bar_requested = Signal()
     spotlight_requested = Signal()
-    demo_requested = Signal()
     settings_requested = Signal()
     pause_requested = Signal()
     resume_requested = Signal()
     stop_requested = Signal()
+    quit_requested = Signal()
     speed_changed = Signal(object, object)  # (ModelEffort, ActionPace)
 
     def __init__(
@@ -102,20 +102,20 @@ class RightCursorDock(LiquidGlassPanel):
         self.setMouseTracking(True)
 
         self._max_cursors = max(1, min(8, int(max_cursors)))
-        self._run_state: str = "idle"  # idle | planning | running | paused | stopping | error
+        self._run_state: str = "idle"
         self._status_detail: str = ""
         self._slots: list[_SlotVisual] = []
         self._slot_rects: dict[int, QRect] = {}
         self._ctrl_rects: dict[str, QRect] = {}
         self._hovered_id: str | None = None
 
-        # Subtle animation clock (ONLY runs during active swarm, shimmer, or kill pulse -> 0% idle CPU)
+        # Subtle animation clock (ONLY runs during active swarm, shimmer, or kill pulse)
         self._phase: float = 0.0
         self._kill_pulse_t: float = -1.0
         self._elapsed = QElapsedTimer()
         self._timer = QTimer(self)
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._timer.setInterval(33)  # ~30fps is silky for gentle dock breathing/shimmer
+        self._timer.setInterval(33)
         self._timer.timeout.connect(self._on_tick)
 
         self._rebuild_slots()
@@ -138,14 +138,6 @@ class RightCursorDock(LiquidGlassPanel):
         prev = self._run_state
         self._run_state = (state or "idle").lower()
         self._status_detail = detail or ""
-        if self._run_state in ("running", "planning"):
-            self.set_ambient_glow(TOKENS["accent.primary"], 0.65)
-        elif self._run_state == "paused":
-            self.set_ambient_glow(TOKENS["state.yield"], 0.55)
-        elif self._run_state == "error":
-            self.set_ambient_glow(TOKENS["state.danger"], 0.55)
-        else:
-            self.set_ambient_glow(None, 0.0)
 
         if (prev in ("running", "paused", "planning")) != (
             self._run_state in ("running", "paused", "planning")
@@ -182,7 +174,7 @@ class RightCursorDock(LiquidGlassPanel):
                 slot_vis.status_text = ""
                 slot_vis.state = CursorState.DOCKED
 
-            # Trigger subtle liquid shimmer right when a cursor returns to its slot
+            # Crisp glass settle shimmer when a cursor returns home
             if (
                 prev_state in ACTIVE_OVERLAY_STATES or prev_state == CursorState.RETURNING
             ) and slot_vis.state == CursorState.DOCKED:
@@ -192,9 +184,9 @@ class RightCursorDock(LiquidGlassPanel):
         self.update()
 
     def pulse_kill(self) -> None:
-        """Flash a 200ms crimson glass rim pulse on Esc+Esc emergency stop."""
+        """Flash a brief 180ms crimson glass rim pulse on Esc x2 stop."""
         self._kill_pulse_t = 0.0
-        self.set_accent_rim(TOKENS["state.danger"], 0.95)
+        self.set_accent_rim(TOKENS["state.danger"], 0.90)
         self._sync_timer_state()
         self.update()
 
@@ -206,7 +198,6 @@ class RightCursorDock(LiquidGlassPanel):
         if slot_index in self._slot_rects:
             local_center = self._slot_rects[slot_index].center()
         else:
-            # Clamp cleanly into valid slot range
             valid_keys = sorted(self._slot_rects.keys())
             if not valid_keys:
                 return (self.x() + self.width() // 2, self.y() + self.height() // 2)
@@ -217,12 +208,12 @@ class RightCursorDock(LiquidGlassPanel):
         return int(global_pt.x()), int(global_pt.y())
 
     def get_slot_anchor(self, slot: int) -> tuple[float, float]:
-        """Float-returning alias of `get_slot_global_pos` (ARCHITECTURE.md contract)."""
+        """Float-returning alias of `get_slot_global_pos`."""
         gx, gy = self.get_slot_global_pos(slot)
         return float(gx), float(gy)
 
     def position_on_right_edge(self) -> None:
-        """Pin dock 14px inward from primary screen's right work-area edge, centered."""
+        """Pin capsule 12px inward from primary monitor's right work-area edge, centered."""
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
@@ -231,7 +222,7 @@ class RightCursorDock(LiquidGlassPanel):
         y = avail.top() + (avail.height() - self.height()) // 2
         self.move(x, y)
 
-    # -- Internal layout & animation ----------------------------------------
+    # -- Internal Layout & Animation ----------------------------------------
 
     def _rebuild_slots(self) -> None:
         old_by_idx = {s.slot_index: s for s in self._slots}
@@ -244,13 +235,12 @@ class RightCursorDock(LiquidGlassPanel):
                     slot_index=idx,
                     role=CursorRole.NAVIGATOR if idx == 0 else CursorRole.WORKER,
                     color_hex=prev.color_hex if prev else color,
-                    name=prev.name if prev else (f"Cursor {idx + 1}" if idx > 0 else "Navigator"),
+                    name=prev.name if prev else (f"Worker {idx}" if idx > 0 else "Navigator"),
                     status_text=prev.status_text if prev else "",
                     state=prev.state if prev else CursorState.DOCKED,
                     breath_offset=idx * 0.72,
                 )
             )
-        # Dedicated Auditor slot (always at slot_index = max_cursors)
         aud_idx = self._max_cursors
         prev_aud = old_by_idx.get(aud_idx)
         new_slots.append(
@@ -276,18 +266,17 @@ class RightCursorDock(LiquidGlassPanel):
         y = _TOP_PADDING
         cx = _DOCK_WIDTH // 2
 
-        # Regular cursor slots
         for slot in self._slots:
             if slot.role == CursorRole.AUDITOR:
-                y += 4  # Subtle visual separation above Auditor slot
+                y += 3
             rect = QRect(cx - _SLOT_SIZE // 2, y, _SLOT_SIZE, _SLOT_SIZE)
             self._slot_rects[slot.slot_index] = rect
             y += _SLOT_SIZE + _SLOT_GAP
 
-        # Divider + compact controls
         y += _DIVIDER_HEIGHT
 
-        controls = ["command", "play_pause", "settings"]
+        # Clean minimal bottom controls: Chat toggle, Settings, and Stop ONLY when active
+        controls = ["chat", "settings"]
         if self._is_active_run():
             controls.append("stop")
 
@@ -303,7 +292,12 @@ class RightCursorDock(LiquidGlassPanel):
     def _sync_timer_state(self) -> None:
         has_shimmer = any(s.shimmer_t >= 0.0 for s in self._slots)
         has_active_cursor = any(s.state != CursorState.DOCKED for s in self._slots)
-        should_run = self._is_active_run() or has_shimmer or has_active_cursor or self._kill_pulse_t >= 0.0
+        should_run = (
+            self._is_active_run()
+            or has_shimmer
+            or has_active_cursor
+            or self._kill_pulse_t >= 0.0
+        )
         if should_run:
             if not self._timer.isActive():
                 self._elapsed.start()
@@ -314,16 +308,16 @@ class RightCursorDock(LiquidGlassPanel):
 
     def _on_tick(self) -> None:
         dt = max(0.001, min(self._elapsed.restart() * 1e-3, 0.08))
-        self._phase = (self._phase + dt * (2.0 * math.pi / 2.6)) % (2.0 * math.pi)
+        self._phase = (self._phase + dt * (2.0 * math.pi / 2.8)) % (2.0 * math.pi)
 
         for slot in self._slots:
             if slot.shimmer_t >= 0.0:
-                slot.shimmer_t += dt / 0.48
+                slot.shimmer_t += dt / 0.26
                 if slot.shimmer_t >= 1.0:
                     slot.shimmer_t = -1.0
 
         if self._kill_pulse_t >= 0.0:
-            self._kill_pulse_t += dt / 0.22
+            self._kill_pulse_t += dt / 0.18
             if self._kill_pulse_t >= 1.0:
                 self._kill_pulse_t = -1.0
                 self.set_accent_rim(None, 0.0)
@@ -342,7 +336,7 @@ class RightCursorDock(LiquidGlassPanel):
 
         dpr = self.devicePixelRatioF()
 
-        # 1. Draw cursor & Auditor resting slots
+        # 1. Resting cursor slots
         for slot in self._slots:
             rect = self._slot_rects.get(slot.slot_index)
             if rect is None:
@@ -354,10 +348,10 @@ class RightCursorDock(LiquidGlassPanel):
         if self._ctrl_rects:
             first_ctrl = next(iter(self._ctrl_rects.values()))
             div_y = first_ctrl.top() - _DIVIDER_HEIGHT / 2.0
-            painter.setPen(QPen(QColor(255, 255, 255, 20), 1.0))
-            painter.drawLine(QPointF(14.0, div_y), QPointF(self.width() - 14.0, div_y))
+            painter.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
+            painter.drawLine(QPointF(12.0, div_y), QPointF(self.width() - 12.0, div_y))
 
-        # 3. Draw minimal icon controls
+        # 3. Bottom controls
         for cid, rect in self._ctrl_rects.items():
             hovered = self._hovered_id == f"ctrl:{cid}"
             self._paint_control(painter, QRectF(rect), cid, hovered=hovered, dpr=dpr)
@@ -379,63 +373,48 @@ class RightCursorDock(LiquidGlassPanel):
         is_auditor = slot.role == CursorRole.AUDITOR
 
         if is_docked:
-            # Gentle sinusoidal breathing glow when active, calm sheen when idle
             breath = (
-                0.78 + 0.22 * math.sin(self._phase + slot.breath_offset)
+                0.82 + 0.18 * math.sin(self._phase + slot.breath_offset)
                 if self._is_active_run()
-                else 0.72
+                else 0.80
             )
 
-            # Subtle recessed glass slot well
-            well_alpha = 26 if hovered else 14
-            painter.setPen(QPen(QColor(255, 255, 255, 34 if hovered else 18), 1.0))
-            painter.setBrush(QColor(255, 255, 255, well_alpha))
+            # Frosted recessed glass slot well
+            painter.setPen(QPen(QColor(255, 255, 255, 36 if hovered else 18), 1.0))
+            painter.setBrush(QColor(255, 255, 255, 22 if hovered else 10))
             painter.drawEllipse(rect.adjusted(1.5, 1.5, -1.5, -1.5))
 
-            # Soft ambient halo behind docked mini-cursor
-            halo = QRadialGradient(center, rect.width() * 0.56)
-            glow_c = QColor(accent)
-            glow_c.setAlpha(int(round((68 if hovered else 46) * breath)))
-            glow_end = QColor(accent)
-            glow_end.setAlpha(0)
-            halo.setColorAt(0.0, glow_c)
-            halo.setColorAt(1.0, glow_end)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(halo)
-            painter.drawEllipse(rect)
-
             if is_auditor:
-                pm = render_svg_pixmap("shield", size=15, color=accent.name(), dpr=dpr, stroke_width=1.8)
+                pm = render_svg_pixmap("shield", size=13, color="#C8CDD6", dpr=dpr, stroke_width=1.65)
                 painter.save()
                 painter.setOpacity(breath)
-                painter.drawPixmap(int(center.x() - 7.5), int(center.y() - 7.5), pm)
+                painter.drawPixmap(int(center.x() - 6.5), int(center.y() - 6.5), pm)
                 painter.restore()
             else:
                 self._paint_mini_cursor(painter, center, accent, alpha=breath)
 
-            # Subtle liquid shimmer ring right after returning to dock
+            # Brief subtle glass settle shimmer on return
             if slot.shimmer_t >= 0.0:
                 t = slot.shimmer_t
-                ring_r = 10.0 + 9.0 * (1.0 - (1.0 - t) ** 3)
-                ring_c = QColor(accent)
-                ring_c.setAlpha(int(round(165 * (1.0 - t))))
-                painter.setPen(QPen(ring_c, 1.4))
+                ring_r = 9.0 + 6.0 * (1.0 - (1.0 - t) ** 3)
+                ring_c = QColor(255, 255, 255, int(round(140 * (1.0 - t))))
+                painter.setPen(QPen(ring_c, 1.2))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawEllipse(center, ring_r, ring_r)
         else:
-            # Hollow "out working" indicator ring + tiny breathing core dot
-            pulse = 0.55 + 0.45 * math.sin(self._phase * 1.6 + slot.breath_offset)
+            # Crisp hollow "out working" ring + tiny live indicator dot
+            pulse = 0.60 + 0.40 * math.sin(self._phase * 1.8 + slot.breath_offset)
             ring_c = QColor(accent)
-            ring_c.setAlpha(int(round(92 * pulse)))
-            painter.setPen(QPen(ring_c, 1.15, Qt.PenStyle.DashLine))
-            painter.setBrush(QColor(255, 255, 255, 7))
+            ring_c.setAlpha(int(round(135 * pulse)))
+            painter.setPen(QPen(ring_c, 1.2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(rect.adjusted(4.0, 4.0, -4.0, -4.0))
 
             dot_c = QColor(accent)
-            dot_c.setAlpha(int(round(190 * pulse)))
+            dot_c.setAlpha(int(round(215 * pulse)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(dot_c)
-            painter.drawEllipse(center, 2.8, 2.8)
+            painter.drawEllipse(center, 2.3, 2.3)
 
     def _paint_mini_cursor(
         self,
@@ -443,29 +422,36 @@ class RightCursorDock(LiquidGlassPanel):
         center: QPointF,
         accent: QColor,
         *,
-        alpha: float = 0.9,
+        alpha: float = 0.88,
     ) -> None:
-        """Draw a sleek custom vector mini-cursor resting inside its dock slot."""
+        """Draw a crisp minimal vector mini-cursor resting inside its frosted slot."""
         painter.save()
-        painter.setOpacity(max(0.2, min(1.0, alpha)))
-        painter.translate(center.x() - 5.2, center.y() - 6.2)
+        painter.setOpacity(max(0.25, min(1.0, alpha)))
+        painter.translate(center.x() - 4.5, center.y() - 5.5)
 
         path = QPainterPath()
         path.moveTo(0.8, 0.8)
-        path.lineTo(0.8, 12.2)
-        path.lineTo(3.9, 9.5)
-        path.lineTo(6.2, 13.4)
-        path.lineTo(8.0, 12.4)
-        path.lineTo(5.8, 8.6)
-        path.lineTo(10.0, 8.2)
+        path.lineTo(0.8, 10.6)
+        path.lineTo(3.5, 8.3)
+        path.lineTo(5.5, 11.7)
+        path.lineTo(7.1, 10.8)
+        path.lineTo(5.2, 7.5)
+        path.lineTo(8.8, 7.1)
         path.closeSubpath()
 
-        fill_grad = QLinearGradient(0.0, 0.0, 10.0, 13.0)
-        hi = QColor(accent).lighter(128)
-        fill_grad.setColorAt(0.0, hi)
+        fill_grad = QLinearGradient(0.0, 0.0, 9.0, 11.5)
+        fill_grad.setColorAt(0.0, QColor(accent).lighter(118))
         fill_grad.setColorAt(1.0, accent)
 
-        painter.setPen(QPen(QColor(255, 255, 255, 215), 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setPen(
+            QPen(
+                QColor(255, 255, 255, 215),
+                1.0,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
         painter.setBrush(fill_grad)
         painter.drawPath(path)
         painter.restore()
@@ -482,43 +468,35 @@ class RightCursorDock(LiquidGlassPanel):
         center = rect.center()
 
         if cid == "stop":
-            bg = QColor(248, 113, 113, 56 if hovered else 30)
-            rim = QColor(248, 113, 113, 155 if hovered else 88)
+            bg = QColor(239, 68, 68, 60 if hovered else 32)
+            rim = QColor(239, 68, 68, 165 if hovered else 92)
             painter.setPen(QPen(rim, 1.0))
             painter.setBrush(bg)
             painter.drawEllipse(rect.adjusted(2.0, 2.0, -2.0, -2.0))
 
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor("#F87171"))
-            painter.drawRoundedRect(QRectF(center.x() - 4.2, center.y() - 4.2, 8.4, 8.4), 2.2, 2.2)
+            painter.setBrush(QColor("#EF4444"))
+            painter.drawRoundedRect(
+                QRectF(center.x() - 3.8, center.y() - 3.8, 7.6, 7.6), 1.8, 1.8
+            )
             return
 
         if hovered:
             painter.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
-            painter.setBrush(QColor(255, 255, 255, 24))
+            painter.setBrush(QColor(255, 255, 255, 22))
             painter.drawEllipse(rect.adjusted(1.0, 1.0, -1.0, -1.0))
 
-        if cid == "command":
-            icon_name = "sparkles"
-            color = TOKENS["accent.primary"] if (hovered or self._is_active_run()) else "#D8DEEA"
-        elif cid == "play_pause":
-            if self._run_state in ("running", "planning"):
-                icon_name = "pause"
-                color = TOKENS["state.yield"] if hovered else "#E6ECF7"
-            elif self._run_state == "paused":
-                icon_name = "play"
-                color = TOKENS["state.success"]
-            else:
-                icon_name = "play"
-                color = "#D8DEEA" if hovered else "#9CA3B4"
+        if cid == "chat":
+            icon_name = "chat"
+            color = "#FFFFFF" if hovered else "#C8CDD6"
         else:  # settings
             icon_name = "sliders"
-            color = "#F4F6FA" if hovered else "#9CA3B4"
+            color = "#FFFFFF" if hovered else "#8B92A0"
 
-        pm = render_svg_pixmap(icon_name, size=15, color=color, dpr=dpr, stroke_width=1.75)
-        painter.drawPixmap(int(center.x() - 7.5), int(center.y() - 7.5), pm)
+        pm = render_svg_pixmap(icon_name, size=14, color=color, dpr=dpr, stroke_width=1.65)
+        painter.drawPixmap(int(center.x() - 7.0), int(center.y() - 7.0), pm)
 
-    # -- Pointer interaction (never steals focus) ---------------------------
+    # -- Pointer Interaction & Right-Click Context Menu ---------------------
 
     def _hit_test(self, pos: QPoint) -> str | None:
         for slot_idx, rect in self._slot_rects.items():
@@ -536,27 +514,27 @@ class RightCursorDock(LiquidGlassPanel):
             idx = int(hit.split(":", 1)[1])
             for s in self._slots:
                 if s.slot_index == idx:
-                    state_lbl = "Resting in dock" if s.state == CursorState.DOCKED else (s.status_text or s.state.value)
+                    state_lbl = (
+                        "Docked"
+                        if s.state == CursorState.DOCKED
+                        else (s.status_text or s.state.value)
+                    )
                     return f"{s.name} · {state_lbl}"
-        if hit == "ctrl:command":
-            return "Toggle Aether Command Bar (Ctrl+Space)"
-        if hit == "ctrl:play_pause":
-            if self._run_state in ("running", "planning"):
-                return "Pause Swarm"
-            if self._run_state == "paused":
-                return "Resume Swarm"
-            return "Run Live Multi-Cursor Demo"
+        if hit == "ctrl:chat":
+            return "Toggle Aether (Ctrl+Space)"
         if hit == "ctrl:settings":
-            return "Settings · Keys, Swarm & Expert Packs"
+            return "Settings"
         if hit == "ctrl:stop":
-            return "Emergency Stop (Esc ×2)"
+            return "Stop Aether (Esc ×2)"
         return ""
 
     def mouseMoveEvent(self, event) -> None:
         hit = self._hit_test(event.position().toPoint())
         if hit != self._hovered_id:
             self._hovered_id = hit
-            self.setCursor(Qt.CursorShape.PointingHandCursor if hit else Qt.CursorShape.ArrowCursor)
+            self.setCursor(
+                Qt.CursorShape.PointingHandCursor if hit else Qt.CursorShape.ArrowCursor
+            )
             tip = self._tooltip_for_hit(hit)
             if tip:
                 QToolTip.showText(event.globalPosition().toPoint(), tip, self)
@@ -576,19 +554,9 @@ class RightCursorDock(LiquidGlassPanel):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         hit = self._hit_test(event.position().toPoint())
-        if hit is None or hit.startswith("slot:"):
+        if hit is None or hit.startswith("slot:") or hit == "ctrl:chat":
             self.command_bar_requested.emit()
             self.spotlight_requested.emit()
-        elif hit == "ctrl:command":
-            self.command_bar_requested.emit()
-            self.spotlight_requested.emit()
-        elif hit == "ctrl:play_pause":
-            if self._run_state in ("running", "planning"):
-                self.pause_requested.emit()
-            elif self._run_state == "paused":
-                self.resume_requested.emit()
-            else:
-                self.demo_requested.emit()
         elif hit == "ctrl:settings":
             self.settings_requested.emit()
         elif hit == "ctrl:stop":
@@ -596,8 +564,31 @@ class RightCursorDock(LiquidGlassPanel):
             self.stop_requested.emit()
         event.accept()
 
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        menu = QMenu(self)
 
-# Architecture compatibility alias
+        act_open = QAction("Open Aether", menu)
+        act_open.triggered.connect(self._emit_open_chat)
+        menu.addAction(act_open)
+
+        act_settings = QAction("Settings", menu)
+        act_settings.triggered.connect(self.settings_requested.emit)
+        menu.addAction(act_settings)
+
+        menu.addSeparator()
+
+        act_quit = QAction("Quit Aether", menu)
+        act_quit.triggered.connect(self.quit_requested.emit)
+        menu.addAction(act_quit)
+
+        menu.exec(event.globalPos())
+
+    def _emit_open_chat(self) -> None:
+        self.command_bar_requested.emit()
+        self.spotlight_requested.emit()
+
+
+# Compatibility alias
 FloatingGlassDock = RightCursorDock
 
 __all__ = ["FloatingGlassDock", "RightCursorDock"]

@@ -24,7 +24,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
-from aether.config import get_config_dir
+from aether.config import get_builtin_experts_dir, get_config_dir
 from aether.models import ExpertPackInfo
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,16 @@ try:
 except ImportError:  # pragma: no cover - optional dependency
     _yaml = None
 
-_BUILTIN_EXPERTS_DIR = Path(__file__).resolve().parent
+_BUILTIN_EXPERTS_DIR = get_builtin_experts_dir()
+
+
+def _resolve_builtin_experts_dir() -> Path:
+    """Resolve bundled built-in experts directory at runtime (supports PyInstaller `_MEIPASS`)."""
+    resolved = get_builtin_experts_dir()
+    if resolved.is_dir():
+        return resolved
+    fallback = Path(__file__).resolve().parent
+    return fallback if fallback.is_dir() else resolved
 
 
 # ---------------------------------------------------------------------------
@@ -313,7 +322,7 @@ def install_fl_studio_scripts(fl_user_data_dir: str | Path | None = None) -> dic
     - ``device_AetherBridge.py`` -> ``<fl_user_data_dir>/Settings/Hardware/AetherBridge/``
     - ``aether_apply.pyscript``  -> ``<fl_user_data_dir>/Settings/Piano roll scripts/Aether/``
     """
-    src_dir = _BUILTIN_EXPERTS_DIR / "fl_studio" / "fl_scripts"
+    src_dir = _resolve_builtin_experts_dir() / "fl_studio" / "fl_scripts"
     midi_src = src_dir / "device_AetherBridge.py"
     pr_src = src_dir / "aether_apply.pyscript"
 
@@ -364,7 +373,7 @@ class ExpertRegistry:
         experts_dir: Path | None = None,
         disabled_ids: list[str] | None = None,
     ) -> None:
-        self._builtin_dir = Path(experts_dir or builtin_dir or _BUILTIN_EXPERTS_DIR)
+        self._builtin_dir = Path(experts_dir or builtin_dir or _resolve_builtin_experts_dir())
         self._custom_dir = Path(custom_dir) if custom_dir is not None else (get_config_dir() / "experts")
         self._disabled_ids: set[str] = {str(x).strip() for x in (disabled_ids or []) if str(x).strip()}
         self._packs: dict[str, ExpertPackInfo] = {}

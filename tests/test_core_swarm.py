@@ -179,18 +179,20 @@ def test_gemini_key_pool_multi_project_rotation_and_429_waterfall() -> None:
     with pytest.raises(NoApiKeysConfiguredError):
         empty_pool.acquire(["gemini-3.5-flash-lite"])
 
+    key_a = "AIza" + "KeyProjectA000000000001"
+    key_b = "AQ." + "KeyProjectB000000000002"
     cfg = AetherConfig(
         api_keys=[
-            ApiKeyEntry(label="Proj A", key="AIzaSyKeyProjectA00000000000001", project_hint="proj-a"),
-            ApiKeyEntry(label="Proj B", key="AIzaSyKeyProjectB00000000000002", project_hint="proj-b"),
+            ApiKeyEntry(label="Proj A", key=key_a, project_hint="proj-a"),
+            ApiKeyEntry(label="Proj B", key=key_b, project_hint="proj-b"),
         ],
-        worker_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+        worker_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash"],
     )
     pool = GeminiKeyPool(cfg)
     models = pool.models_for_role("worker")
-    assert models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    assert models == ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash"]
 
-    # Round-robin picks Proj A then Proj B on primary model
+    # Round-robin picks Proj A then Proj B on primary model (both AIza* and AQ.* accepted)
     k1, m1 = pool.acquire(models)
     k2, m2 = pool.acquire(models)
     assert m1 == "gemini-3.5-flash-lite" and m2 == "gemini-3.5-flash-lite"
@@ -207,18 +209,119 @@ def test_gemini_key_pool_multi_project_rotation_and_429_waterfall() -> None:
     k4, m4 = pool.acquire(models)
     assert m4 == "gemini-3.1-flash-lite"
 
-    # Exhaust secondary model on both keys -> AllKeysExhaustedError
-    pool.report_rate_limit(k1, "gemini-3.1-flash-lite", per_day=True)
-    pool.report_rate_limit(k2, "gemini-3.1-flash-lite", per_day=True)
+    # Exhaust remaining models on both keys -> AllKeysExhaustedError
+    for dead_m in ("gemini-3.1-flash-lite", "gemini-2.5-flash"):
+        pool.report_rate_limit(k1, dead_m, per_day=True)
+        pool.report_rate_limit(k2, dead_m, per_day=True)
     with pytest.raises(AllKeysExhaustedError):
         pool.acquire(models)
 
     # Quota summary NEVER contains raw API keys
     summary = pool.get_quota_summary()
     text = str(summary)
-    assert "AIzaSyKeyProjectA00000000000001" not in text
-    assert "AIzaSyKeyProjectB00000000000002" not in text
+    assert key_a not in text
+    assert key_b not in text
     asyncio.run(pool.close())
+
+
+def test_gemini_key_pool_aq_401_vertex_express_failover_404_skip_and_test_key(monkeypatch) -> None:
+    """Verify AQ.* acceptance, 401 -> vertex_express auto-failover + caching, permanent 404 skip, and dual-mode test_key()."""
+    import types
+
+    import aether.core.gemini_pool as gp_mod
+
+    aq_key = "AQ." + "VertexExpressDummyKey0001"
+    cfg = AetherConfig(
+        api_keys=[ApiKeyEntry(label="AI Studio AQ", key=aq_key)],
+        worker_models=["gemini-3.5-flash-lite", "gemini-2.5-flash"],
+    )
+    pool = GeminiKeyPool(cfg)
+
+    # Lightweight fake genai + types module (no network calls)
+    class _FakeGenConfig:
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    class _FakeClient:
+        def __init__(self, *, api_key: str, vertexai: bool = False):
+            self.api_key = api_key
+            self.mode = "vertex_express" if vertexai else "developer"
+
+    fake_types = types.SimpleNamespace(
+        GenerateContentConfig=_FakeGenConfig,
+        Part=types.SimpleNamespace(from_bytes=lambda **kw: kw, from_text=lambda **kw: kw),
+        Content=lambda **kw: kw,
+        ThinkingConfig=lambda **kw: kw,
+    )
+    fake_genai = types.SimpleNamespace(Client=_FakeClient)
+    monkeypatch.setattr(gp_mod, "_import_genai", lambda: (fake_genai, fake_types))
+
+    calls: list[tuple[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, text: str) -> None:
+            self.text = text
+            self.parsed = None
+            self.usage_metadata = types.SimpleNamespace(total_token_count=42)
+
+    async def _fake_invoke(client: _FakeClient, model: str, _contents, _cfg):
+        calls.append((client.mode, model))
+        if client.mode == "developer":
+            raise RuntimeError("401 UNAUTHENTICATED: ACCESS_TOKEN_TYPE_UNSUPPORTED for AQ key")
+        if model == "gemini-3.5-flash-lite":
+            raise RuntimeError("404 NOT_FOUND: models/gemini-3.5-flash-lite is not found")
+        return _FakeResp('{"thought":"Click OK","actions":[],"needs_replan":false}')
+
+    monkeypatch.setattr(pool, "_invoke_model", _fake_invoke)
+
+    async def _run() -> None:
+        # 1. generate_json: developer hits 401 -> retries vertex_express -> hits 404 on 3.5-flash-lite ->
+        #    permanently marks 3.5-flash-lite dead -> succeeds on gemini-2.5-flash & caches vertex_express!
+        from aether.models import ActionBatch
+
+        batch = await pool.generate_json(
+            role="worker",
+            prompt="Click OK",
+            schema=ActionBatch,
+        )
+        assert isinstance(batch, ActionBatch)
+        assert batch.thought == "Click OK"
+        assert pool.get_key_mode(aq_key) == "vertex_express"
+
+        # 2. Subsequent acquire() MUST permanently skip dead 404 model in <1ms and go straight to gemini-2.5-flash
+        t0 = time.perf_counter()
+        entry, chosen_model = pool.acquire(pool.models_for_role("worker"))
+        assert (time.perf_counter() - t0) < 0.01
+        assert entry.key == aq_key
+        assert chosen_model == "gemini-2.5-flash"
+
+        # 3. Subsequent generate_json uses cached vertex_express + live model directly (1 call, zero 401/404 retries)
+        calls.clear()
+        batch2 = await pool.generate_json(role="worker", prompt="Second turn", schema=ActionBatch)
+        assert batch2.thought == "Click OK"
+        assert calls == [("vertex_express", "gemini-2.5-flash")]
+
+        # 4. Dual-mode test_key() on a fresh AQ.* key fails over developer (401) -> vertex_express (404 -> OK)
+        fresh_aq = "AQ." + "FreshTestKey000000000002"
+        res = await pool.test_key(fresh_aq)
+        assert res["ok"] is True
+        assert res["mode"] == "vertex_express"
+        assert res["model"] == "gemini-2.5-flash"
+        assert pool.get_key_mode(fresh_aq) == "vertex_express"
+        assert fresh_aq not in str(res)
+
+        # 5. If BOTH developer & vertex_express return 401, test_key surfaces crisp 1-line fix tip
+        async def _both_401(_client, _model, _contents, _cfg):
+            raise RuntimeError("401 ACCESS_TOKEN_TYPE_UNSUPPORTED")
+
+        monkeypatch.setattr(pool, "_invoke_model", _both_401)
+        bad_res = await pool.test_key("AQ." + "BlockedBothModes00000003")
+        assert bad_res["ok"] is False
+        assert "Generative Language API" in bad_res["message"]
+
+        await pool.close()
+
+    asyncio.run(_run())
 
 
 def test_continuous_auditor_safety_gate_and_stall_detection() -> None:
@@ -226,6 +329,8 @@ def test_continuous_auditor_safety_gate_and_stall_detection() -> None:
         cfg = AetherConfig(require_approval_for_destructive=True)
         pool = GeminiKeyPool(cfg)
         scaler = ElasticCursorScaler()
+        assert scaler.min_idle_dock_ms == 350
+        assert scaler.return_glide_ms == 180
         auditor = ContinuousAuditor(pool, cfg, scaler, stall_threshold=3)
         task = SubTask(id="t1", title="Cleanup files")
         frame = ScreenFrame(width=1920, height=1080, frame_hash="hash_a")
@@ -273,43 +378,38 @@ def test_continuous_auditor_safety_gate_and_stall_detection() -> None:
     asyncio.run(_run())
 
 
-def test_orchestrator_choreography_demo_1_to_5_to_1() -> None:
+def test_orchestrator_no_demo_and_strict_clean_stop_and_pause() -> None:
+    """Verify run_choreography_demo is removed and pause()/emergency_stop() dock all cursors immediately."""
+    assert not hasattr(SwarmOrchestrator, "run_choreography_demo")
+
     async def _run() -> None:
         events: list[SwarmEvent] = []
-        peak_active_workers = 0
-
-        def _on_evt(evt: SwarmEvent) -> None:
-            nonlocal peak_active_workers
-            events.append(evt)
-            if evt.kind == "cursor_update":
-                cursors = evt.payload.get("cursors", [])
-                active_workers = [
-                    c for c in cursors
-                    if c.get("role") != "auditor" and c.get("state") != "docked"
-                ]
-                peak_active_workers = max(peak_active_workers, len(active_workers))
-
         orch = SwarmOrchestrator(
-            config=AetherConfig(max_cursors=5),
-            event_callback=_on_evt,
+            config=AetherConfig(max_cursors=4),
+            event_callback=events.append,
         )
         try:
-            await orch.run_choreography_demo(screen_width=1920, screen_height=1080)
+            # Launch a cursor into active state on the blackboard
+            plan = TaskPlan(
+                goal="Open browser",
+                tasks=[SubTask(id="t1", title="Open browser", role_hint=CursorRole.NAVIGATOR)],
+            )
+            orch.blackboard.set_plan(plan)
+            cur = orch.scaler.allocate_cursor_for_task(orch.blackboard.tasks["t1"], orch.blackboard)
+            assert cur is not None
+            assert orch.blackboard.cursors[cur.id].state != CursorState.DOCKED
+
+            # Pause MUST immediately dock all cursors to DOCKED so overlay hides
+            orch.pause("user_takeover")
+            assert all(c.state == CursorState.DOCKED for c in orch.blackboard.cursors.values())
+
+            # Re-launch and verify emergency_stop() also immediately docks all cursors
+            orch.resume()
+            cur2 = orch.scaler.allocate_cursor_for_task(orch.blackboard.tasks["t1"], orch.blackboard)
+            assert cur2 is not None
+            orch.emergency_stop()
+            assert all(c.state == CursorState.DOCKED for c in orch.blackboard.cursors.values())
         finally:
             await orch.shutdown()
-
-        kinds = {e.kind for e in events}
-        assert "cursor_update" in kinds
-        assert "plan_update" in kinds
-        assert "annotation" in kinds
-        assert "finished" in kinds
-
-        finished_events = [e for e in events if e.kind == "finished"]
-        assert finished_events[-1].payload.get("success") is True
-        assert peak_active_workers >= 4, f"Expected burst to >=4 active cursors, got {peak_active_workers}"
-
-        # All cursors must end back in DOCKED state
-        final_states = {c.state for c in orch.blackboard.cursors.values()}
-        assert final_states == {CursorState.DOCKED}
 
     asyncio.run(_run())

@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 chcp 65001 >nul 2>&1
 
-title Aether — Windows 11 1-Click Setup
+title Aether — Developer Environment Setup
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 cd /d "%ROOT%"
@@ -10,7 +10,7 @@ cd /d "%ROOT%"
 echo.
 echo  ============================================================
 echo    A E T H E R   —   Windows 11 Multi-Cursor Desktop AI
-echo    1-Click Setup
+echo    Developer Setup (For end users, download Aether.exe!)
 echo  ============================================================
 echo.
 
@@ -39,9 +39,10 @@ if not defined PY_CMD (
 if not defined PY_CMD (
     echo  [ERROR] Python 3.11 or newer was not found on your PATH.
     echo.
-    echo  Please install Python 3.11+ from:
-    echo    https://www.python.org/downloads/windows/
-    echo  (Be sure to check "Add python.exe to PATH" during installation.)
+    echo  Tip: You don't need Python to use Aether! Download Aether.exe from:
+    echo    https://github.com/AimlikeArjun/aether-desktop/releases/latest
+    echo.
+    echo  Or install Python 3.12+ from https://www.python.org/downloads/windows/
     echo.
     pause
     exit /b 1
@@ -86,7 +87,7 @@ if errorlevel 1 (
     echo.
     echo  [WARN] Full requirements install hit an optional Windows package error.
     echo         Installing core packages individually (mss fallback stays active)...
-    "%VENV_PY%" -m pip install PySide6>=6.7.0 pydantic>=2.7.0 google-genai>=1.0.0 aiohttp>=3.9.0 Pillow>=10.3.0 numpy>=1.26.0 PyYAML>=6.0.1 python-dotenv>=1.0.1 mss>=9.0.1
+    "%VENV_PY%" -m pip install PySide6>=6.7.0 pydantic>=2.7.0 google-genai>=1.10.0 aiohttp>=3.9.0 Pillow>=10.3.0 numpy>=1.26.0 PyYAML>=6.0.1 python-dotenv>=1.0.1 mss>=9.0.1
     if errorlevel 1 (
         echo  [ERROR] Core dependency installation failed. Check internet connection and retry.
         pause
@@ -97,19 +98,14 @@ if errorlevel 1 (
 )
 
 echo.
-echo  [INFO] Optional FL Studio MIDI/Audio extras (mido, python-rtmidi, scipy,
-echo         pyloudnorm, soundcard) can be installed anytime with:
-echo           .venv\Scripts\pip.exe install -e ".[fl]"
-echo.
 echo  ============================================================
 echo    Setup complete!
 echo  ============================================================
 echo.
 echo  Next steps:
-echo    1. Double-click  run.bat --demo   (zero-key live 1 -^> 5 -^> 1 cursor preview)
-echo    2. Double-click  run.bat          (launches the right-side liquid dock)
-echo    3. Press Ctrl+Space  -^>  Settings -^> Gemini Keys
-echo       Paste 1–5 free Google AI Studio keys (from separate GCP projects)
+echo    1. Double-click  run.bat          (launches Aether cleanly, no console)
+echo    2. Double-click  build_exe.bat    (builds standalone dist\Aether.exe)
+echo    3. Paste your free Google AI Studio key (AQ.* or AIza*) right in the chatbox.
 echo    4. Emergency stop anytime: double-tap Esc (Esc x2)
 echo.
 pause

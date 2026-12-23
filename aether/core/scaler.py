@@ -2,14 +2,13 @@
 
 Design invariants:
 - Never pre-spawn idle cursors onto the desktop. When only 1 sequential task is
-  ready (e.g. launching FL Studio from the Windows Desktop), only 1 cursor leaves
+  ready (e.g., launching an app from the Windows Desktop), only 1 cursor leaves
   the right-side dock.
-- When multiple independent tasks unlock simultaneously (e.g. Drums, Melody,
-  808 Bass, Sample Search across channels), burst cleanly up to
-  `min(parallelizable_count, max_cursors)`.
-- Finished cursors stay warm in `WAITING` for `min_idle_dock_ms` (default 2500ms)
-  to prevent dock-in/dock-out thrashing, then smoothly transition
-  `RETURNING -> DOCKED` back into their resting capsule slot on the right edge.
+- When multiple independent tasks unlock simultaneously across apps or channels,
+  burst cleanly up to `min(parallelizable_count, max_cursors)`.
+- Finished cursors stay briefly warm in `WAITING` for `min_idle_dock_ms` (default
+  350ms), then swiftly transition `RETURNING -> DOCKED` in `return_glide_ms`
+  (default 180ms) right back into their resting capsule slot on the right edge.
 """
 
 from __future__ import annotations
@@ -31,38 +30,48 @@ from aether.models import (
 
 DockAnchorFn = Callable[[int], tuple[float, float]]
 
-# Keyword-based contextual role labels (purely cosmetic, never alters task logic)
+# Refined muted Jewel cursor palette (high-craft obsidian contrast; keeps CURSOR_PALETTE import intact)
+JEWEL_CURSOR_PALETTE: tuple[str, ...] = (
+    "#5FA8D3",  # Slot 0 — Glacial Slate Cyan (Navigator / Primary)
+    "#9B87D4",  # Slot 1 — Muted Amethyst
+    "#4FB286",  # Slot 2 — Sage Jade
+    "#D4A359",  # Slot 3 — Burnished Amber
+    "#D47285",  # Slot 4 — Dusty Rose
+    "#7C8FD6",  # Slot 5 — Periwinkle Slate
+    "#4CA6A8",  # Slot 6 — Deep Teal
+    "#C47DA6",  # Slot 7 — Muted Orchid
+)
+
+# Clean, non-slop contextual role labels (purely cosmetic, never alters task logic)
 _ROLE_NAME_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("drum", "hi-hat", "hihat", "snare", "kick", "perc"), "Drums"),
-    (("808", "sub bass", "bassline", "bass"), "808 Bass"),
-    (("melody", "lead", "arp", "synth", "piano", "keys"), "Melody"),
-    (("chord", "progression", "pad", "harmony"), "Chords"),
-    (("mix", "eq", "compress", "master", "gain", "fader", "level"), "Mixer"),
-    (("sample", "pack", "splice", "loop", "sound"), "Samples"),
-    (("arrange", "playlist", "structure", "intro", "hook"), "Arranger"),
+    (("808", "sub bass", "bassline", "bass"), "808"),
+    (("melody", "lead", "arp", "synth", "piano", "keys", "chord", "pad"), "Melody"),
+    (("mix", "eq", "compress", "master", "gain", "fader", "level", "audio"), "Mixer"),
+    (("terminal", "powershell", "cmd", "bash", "shell", "command", "git", "pip"), "Terminal"),
+    (("code", "script", "python", "editor", "vs code", "vscode", "notepad", "document", "write"), "Editor"),
+    (("browser", "chrome", "edge", "firefox", "search", "web", "tab", "url", "research"), "Browser"),
+    (("file", "folder", "explorer", "export", "save", "organize", "directory"), "Files"),
     (("audit", "verify", "check", "listen", "review"), "Auditor"),
-    (("browser", "chrome", "edge", "search", "web", "tab", "research"), "Browser"),
-    (("code", "script", "python", "editor", "vs code", "terminal"), "Coder"),
-    (("file", "folder", "export", "save", "organize", "shell"), "Files"),
-    (("launch", "open", "start", "focus", "navigate", "desktop"), "Navigator"),
+    (("launch", "open", "start", "focus", "navigate", "desktop", "window"), "Navigator"),
 )
 
 _DEFAULT_SLOT_NAMES: tuple[str, ...] = (
     "Navigator",
-    "Specialist",
-    "Craft",
-    "Builder",
-    "Pulse",
-    "Scout",
-    "Relay",
-    "Spark",
+    "Worker",
+    "Browser",
+    "Editor",
+    "Files",
+    "Terminal",
+    "Mixer",
+    "Worker",
 )
 
-_AUDITOR_COLOR = "#2DD4BF"  # Luminous Teal
+_AUDITOR_COLOR = "#4CA6A8"  # Deep Teal
 
 
 def infer_cursor_name(task: SubTask | None, slot: int, existing_names: set[str] | None = None) -> str:
-    """Pick a concise, meaningful pill name for a cursor based on its assigned task."""
+    """Pick a concise, clean pill name for a cursor based on its assigned task."""
     if task is not None:
         if task.role_hint == CursorRole.AUDITOR:
             return "Auditor"
@@ -75,13 +84,13 @@ def infer_cursor_name(task: SubTask | None, slot: int, existing_names: set[str] 
                     return f"{label} {slot + 1}"
                 return label
         if task.channel == ExecutionChannel.FL_MIDI:
-            return "FL Bridge"
+            return "Mixer"
         if task.channel == ExecutionChannel.FL_PIANOROLL:
-            return "Piano Roll"
+            return "Melody"
         if task.channel == ExecutionChannel.BROWSER_CDP:
             return "Browser"
         if task.channel == ExecutionChannel.SHELL_FS:
-            return "Files"
+            return "Terminal"
 
     base = _DEFAULT_SLOT_NAMES[slot % len(_DEFAULT_SLOT_NAMES)]
     if existing_names and base in existing_names:
@@ -90,19 +99,19 @@ def infer_cursor_name(task: SubTask | None, slot: int, existing_names: set[str] 
 
 
 class ElasticCursorScaler:
-    """Manages elastic `1 -> N -> 1` cursor pool sizing and dock animations."""
+    """Manages snappy elastic `1 -> N -> 1` cursor pool sizing and dock lifecycle."""
 
     def __init__(
         self,
         *,
         max_cursors: int = 5,
-        min_idle_dock_ms: int = 2500,
-        return_glide_ms: int = 450,
+        min_idle_dock_ms: int = 350,
+        return_glide_ms: int = 180,
         default_screen_size: tuple[int, int] = (1920, 1080),
     ) -> None:
         self.max_cursors: int = max(1, min(8, int(max_cursors)))
-        self.min_idle_dock_ms: int = max(250, int(min_idle_dock_ms))
-        self.return_glide_ms: int = max(150, int(return_glide_ms))
+        self.min_idle_dock_ms: int = max(150, int(min_idle_dock_ms))
+        self.return_glide_ms: int = max(80, int(return_glide_ms))
         self._screen_w, self._screen_h = default_screen_size
 
         self._idle_since: dict[str, float] = {}
@@ -120,7 +129,7 @@ class ElasticCursorScaler:
         if max_cursors is not None:
             self.max_cursors = max(1, min(8, int(max_cursors)))
         if min_idle_dock_ms is not None:
-            self.min_idle_dock_ms = max(250, int(min_idle_dock_ms))
+            self.min_idle_dock_ms = max(150, int(min_idle_dock_ms))
 
     def set_screen_size(self, width: int, height: int) -> None:
         if width > 0 and height > 0:
@@ -167,7 +176,7 @@ class ElasticCursorScaler:
                     id=cid,
                     name=_DEFAULT_SLOT_NAMES[slot % len(_DEFAULT_SLOT_NAMES)],
                     role=CursorRole.NAVIGATOR if slot == 0 else CursorRole.WORKER,
-                    color_hex=CURSOR_PALETTE[slot % len(CURSOR_PALETTE)],
+                    color_hex=JEWEL_CURSOR_PALETTE[slot % len(JEWEL_CURSOR_PALETTE)],
                     state=CursorState.DOCKED,
                     x=ax,
                     y=ay,
@@ -431,20 +440,27 @@ class ElasticCursorScaler:
         immediate: bool = False,
         dock_anchor_fn: DockAnchorFn | None = None,
     ) -> None:
-        """Return every cursor smoothly (or immediately on kill switch) to its dock slot."""
+        """Return every cursor swiftly (or immediately on pause/kill switch) to its dock slot."""
         now = time.time()
         self._idle_since.clear()
+        if immediate:
+            self._returning_since.clear()
         changed = False
 
         for cid, cur in list(blackboard.cursors.items()):
-            if cur.state == CursorState.DOCKED:
+            if cur.state == CursorState.DOCKED and not immediate:
                 continue
             ax, ay = self._anchor(cur.dock_slot, dock_anchor_fn)
             if immediate:
-                self._returning_since.pop(cid, None)
+                default_name = (
+                    "Auditor"
+                    if cid == self._auditor_id
+                    else _DEFAULT_SLOT_NAMES[cur.dock_slot % len(_DEFAULT_SLOT_NAMES)]
+                )
                 blackboard.update_cursor(
                     cid,
                     emit_event=False,
+                    name=default_name,
                     state=CursorState.DOCKED,
                     x=ax,
                     y=ay,
@@ -468,7 +484,7 @@ class ElasticCursorScaler:
                 )
             changed = True
 
-        if changed:
+        if changed or immediate:
             blackboard.emit_cursors()
 
     # -- Dedicated Auditor Cursor Slot -------------------------------------
@@ -516,7 +532,7 @@ class ElasticCursorScaler:
         dock_anchor_fn: DockAnchorFn | None = None,
         immediate: bool = False,
     ) -> None:
-        """Smoothly glide the Auditor cursor back into its dock slot."""
+        """Swiftly glide the Auditor cursor back into its dock slot."""
         cur = blackboard.cursors.get(self._auditor_id)
         if cur is None or cur.state == CursorState.DOCKED:
             return
@@ -546,6 +562,8 @@ class ElasticCursorScaler:
 
 
 __all__ = [
+    "CURSOR_PALETTE",
+    "JEWEL_CURSOR_PALETTE",
     "DockAnchorFn",
     "ElasticCursorScaler",
     "infer_cursor_name",

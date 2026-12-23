@@ -55,26 +55,29 @@ SafetyApprovalFn = Callable[[SafetyPromptRequest], Awaitable[tuple[bool, str | N
 ReplanRequestFn = Callable[[str, ScreenFrame | None], Awaitable[None]]
 
 _WORKER_SYSTEM_PROMPT = """\
-You are an Autonomous Desktop Worker Cursor inside Aether on Windows 11.
-You operate on a live desktop using a 3-tier hybrid execution cascade:
-- TIER 1 (Preferred, 0-token): Call an available direct tool via `action="tool_call"` with `tool_name` and `tool_args_json`.
-- TIER 2 (Fast, exact): Use visible Windows UIA element coordinates `@(x,y)` and keyboard `hotkey`/`key_press`/`type_text`.
-- TIER 3 (Visual grounding): Output exact `0..999` normalized integer grid coordinates (`x`, `y`, `end_x`, `end_y`) from the screenshot.
+You are a fast Autonomous Desktop Worker Cursor inside Aether on Windows 11.
+Execute tasks using the fastest reliable tier:
+- TIER 1 (Preferred, 0-token): Call an available direct tool via `action="tool_call"` (`tool_name`, `tool_args_json`).
+- TIER 2 (Fastest GUI): Keyboard shortcuts (`hotkey`, `key_press`, `type_text`) and exact UIA coordinates `@(x,y)`.
+- TIER 3 (Visual grounding): Exact `0..999` normalized integer coordinates (`x`, `y`, `end_x`, `end_y`) from the screenshot.
 
-RULES:
-1. Batch 1 to 4 clean sequential micro-actions per turn when safe (e.g., click search box -> type text -> press Enter).
-2. Stop batching whenever the UI will open a new window/menu whose layout you need to see first.
-3. Mark `risk_level="destructive"` for irreversible actions (deleting files, sending messages, purchases, overwriting unsaved work, system shutdown).
-4. Emit `action="complete"` as the final action when the subtask objective is clearly achieved!
-5. Emit `needs_replan=true` with `replan_reason` ONLY if blocked by an unexpected state/dialog you cannot resolve.
-6. Optionally include an `annotation` (`box`/`ring`/`callout`) to highlight what you're acting on in Coach/Do mode.
-7. Output STRICT JSON matching the ActionBatch schema (`tool_args_json` must be a valid JSON object string).
+SKYDIVE BATCHING RULES:
+1. ALWAYS batch compound micro-actions (2 to 8 sequential actions) in ONE turn instead of 1 click per turn!
+   Examples:
+   - Launch any app: `[hotkey(["win"]), wait(220), type_text("chrome"), wait(120), key_press("enter")]`
+   - Focus field & submit: `[click(x, y), hotkey(["ctrl", "a"]), type_text("query"), key_press("enter")]`
+   - Browser URL: `[hotkey(["ctrl", "l"]), type_text("https://example.com"), key_press("enter")]`
+2. Stop a batch only when a brand-new window/page layout must be visually read before the next click.
+3. Mark `risk_level="destructive"` for irreversible actions (deleting files, sending messages, purchases, overwriting unsaved work, shutdown).
+4. Emit `action="complete"` as the final action as soon as the subtask objective is achieved.
+5. Emit `needs_replan=true` with `replan_reason` ONLY if genuinely blocked by an unexpected modal/error you cannot dismiss.
+6. Output STRICT JSON matching ActionBatch (`tool_args_json` must be a valid JSON object string).
 """
 
 _PACE_DELAY_S: dict[ActionPace, float] = {
-    ActionPace.DELIBERATE: 0.42,
-    ActionPace.SMOOTH: 0.14,
-    ActionPace.TURBO: 0.03,
+    ActionPace.DELIBERATE: 0.28,
+    ActionPace.SMOOTH: 0.06,
+    ActionPace.TURBO: 0.0,
 }
 
 
@@ -250,6 +253,20 @@ class AutonomousWorker:
 
     # -- Single Action Execution -------------------------------------------
 
+    async def _sleep_abortable(self, seconds: float) -> bool:
+        """Sleep in short slices so pause/emergency_stop aborts in <40ms."""
+        if seconds <= 0:
+            await asyncio.sleep(0)
+            return not self._is_aborted_fn()
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self._is_aborted_fn():
+                return False
+            if self._is_paused_fn():
+                return False
+            await asyncio.sleep(min(0.04, max(0.005, end - time.monotonic())))
+        return not self._is_aborted_fn()
+
     async def _execute_gui_action(
         self,
         cursor_id: str,
@@ -257,10 +274,9 @@ class AutonomousWorker:
         frame: ScreenFrame,
         blackboard: Blackboard,
     ) -> bool:
-        """Execute a hardware GUI action with smooth Blackboard cursor sync."""
+        """Execute a hardware GUI action with crisp, zero-lag Blackboard cursor sync."""
         pace = self._config.action_pace
 
-        # Update cursor snapshot target so 60fps overlay glides smoothly
         if action.x is not None and action.y is not None:
             px, py = frame.denormalize(action.x, action.y)
             blackboard.update_cursor(
@@ -271,10 +287,8 @@ class AutonomousWorker:
                 status_text=(action.target_label or action.reason or action.action)[:42],
                 is_clicking=False,
             )
-            # Brief glide time matching ActionPace so human eye tracks cursor before click
-            glide_wait = _PACE_DELAY_S.get(pace, 0.14)
-            await asyncio.sleep(glide_wait)
-            if self._is_aborted_fn():
+            glide_wait = _PACE_DELAY_S.get(pace, 0.06)
+            if not await self._sleep_abortable(glide_wait):
                 return False
 
             is_click_kind = action.action in ("click", "double_click", "right_click", "drag")
@@ -297,11 +311,10 @@ class AutonomousWorker:
             )
 
         if action.action == "wait":
-            ms = action.duration_ms if action.duration_ms is not None else 500
-            await asyncio.sleep(min(ms, 10000) / 1000.0)
-            return True
+            ms = action.duration_ms if action.duration_ms is not None else 250
+            return await self._sleep_abortable(min(ms, 5000) / 1000.0)
 
-        # Try UIA direct invoke on Tier 2 if label matches and channel is UIA_DIRECT
+        # Try UIA direct invoke on Tier 2 if label matches
         if action.action == "click" and self._uia_reader is not None and action.target_label:
             invoke_fn = getattr(self._uia_reader, "invoke_element", None)
             if callable(invoke_fn):
@@ -313,8 +326,6 @@ class AutonomousWorker:
                         except Exception:
                             break
 
-        # Dispatch through InputArbiter.execute_action (manages its own micro-slot lease)
-        # or fall back to acquiring a lease around InputEngine.execute_action.
         arb_exec = getattr(self._arbiter, "execute_action", None) if self._arbiter is not None else None
         if callable(arb_exec):
             if self._is_aborted_fn():
@@ -333,7 +344,6 @@ class AutonomousWorker:
                 if callable(eng_exec):
                     return bool(await asyncio.to_thread(eng_exec, action, frame, pace))
 
-            # Safe fallback when running headless/mock without hardware driver
             logger.debug("Dry-run GUI action %s for %s (no input engine attached).", action.action, cursor_id)
             return True
 
@@ -349,24 +359,24 @@ class AutonomousWorker:
         step_history: list[dict[str, Any]],
         auditor_feedback: str,
     ) -> tuple[str, str]:
-        """Build (system_instruction, user_prompt) using compact sliding-window memory."""
+        """Build compact (system_instruction, user_prompt) for ultra-fast worker turns."""
         sys_parts = [_WORKER_SYSTEM_PROMPT]
         for pack in experts:
             if not pack.enabled:
                 continue
             if task.expert_id and pack.id != task.expert_id and pack.id != "general_windows":
                 continue
-            block = [f"### Expert Guidance: {pack.name}"]
+            block = [f"### Expert: {pack.name}"]
             if pack.shortcuts:
                 block.append(
-                    "Shortcuts: " + ", ".join(f"{k}={v}" for k, v in list(pack.shortcuts.items())[:20])
+                    "Shortcuts: " + ", ".join(f"{k}={v}" for k, v in list(pack.shortcuts.items())[:18])
                 )
             if pack.knowledge_text:
-                block.append(pack.knowledge_text[:2200])
+                block.append(pack.knowledge_text[:1600])
             sys_parts.append("\n".join(block))
 
         if tools_catalog:
-            tool_lines = ["### Available Tier-1 Direct Tools (`action='tool_call'`):"]
+            tool_lines = ["### Direct Tools (`action='tool_call'`):"]
             for tname, tdesc in list(tools_catalog.items())[:24]:
                 tool_lines.append(f"- `{tname}`: {tdesc}")
             sys_parts.append("\n".join(tool_lines))
@@ -374,20 +384,20 @@ class AutonomousWorker:
         system_instruction = "\n\n".join(sys_parts)
 
         user_prompt = (
-            f"OVERALL GOAL: {blackboard.goal}\n"
-            f"CURRENT SUBTASK [{task.id}]: {task.title}\n"
+            f"GOAL: {blackboard.goal}\n"
+            f"SUBTASK [{task.id}]: {task.title}\n"
             f"OBJECTIVE: {task.description or task.title}\n"
-            f"PREFERRED CHANNEL: {task.channel.value}\n"
-            f"SHARED CONTEXT: {json.dumps(blackboard.shared_context, ensure_ascii=False)}\n"
-            f"ACTIVE WINDOW: {frame.active_window_title or '(Desktop)'} [{frame.active_process_name or 'unknown'}]\n"
-            f"VISIBLE UIA ELEMENTS (0-999 coords):\n{frame.format_uia_compact(limit=65)}\n"
-            f"RECENT STEP HISTORY (last 8):\n{json.dumps(step_history[-8:], ensure_ascii=False)}\n"
+            f"CHANNEL: {task.channel.value}\n"
+            f"CONTEXT: {json.dumps(blackboard.shared_context, ensure_ascii=False)}\n"
+            f"WINDOW: {frame.active_window_title or 'Desktop'} [{frame.active_process_name or 'unknown'}]\n"
+            f"UIA (0-999):\n{frame.format_uia_compact(limit=45)}\n"
+            f"HISTORY:\n{json.dumps(step_history[-6:], ensure_ascii=False)}\n"
         )
         if auditor_feedback:
-            user_prompt += f"AUDITOR FEEDBACK ON PREVIOUS STEP: {auditor_feedback}\n"
+            user_prompt += f"NOTE: {auditor_feedback}\n"
         user_prompt += (
-            "\nDecide the next 1-4 micro-actions (or `tool_call`, or `complete` if the subtask is finished). "
-            "Remember: coordinates are integers in 0..999."
+            "\nEmit a compound micro-action batch (2-8 actions when safe, or `tool_call`, "
+            "or `complete` when done). Coords are 0..999 integers."
         )
         return system_instruction, user_prompt
 
@@ -399,26 +409,33 @@ class AutonomousWorker:
         cursor: CursorSnapshot,
         blackboard: Blackboard,
         experts: list[ExpertPackInfo] | None = None,
+        *,
+        initial_frame: ScreenFrame | None = None,
     ) -> tuple[bool, str]:
-        """Execute a SubTask end-to-end with pre-safety, OODA grounding, and audit."""
+        """Execute a SubTask with batched actions, frame reuse, and non-blocking audit."""
         experts_list = experts or []
         tools_catalog = self._collect_tools_catalog(experts_list)
         step_history: list[dict[str, Any]] = []
         auditor_feedback = ""
         cursor_id = cursor.id
+        cached_frame: ScreenFrame | None = initial_frame
 
-        blackboard.emit_log(cursor.name, f"Started: {task.title}", level="info")
+        blackboard.emit_log(cursor.name, task.title, level="info")
 
         for step_idx in range(1, self._max_steps + 1):
             if not await self._wait_if_paused(cursor_id, blackboard):
                 return False, "Aborted by emergency stop."
 
-            # 1. OBSERVE: Capture live frame + compact UIA
+            # 1. OBSERVE: Reuse fresh frame from previous step / fast-path start when valid
             include_uia = task.channel in (
                 ExecutionChannel.GUI_ARBITER,
                 ExecutionChannel.UIA_DIRECT,
             )
-            before_frame = await self._capture_fn(include_uia)
+            if cached_frame is not None and (time.time() - cached_frame.timestamp) < 0.45:
+                before_frame = cached_frame
+                cached_frame = None
+            else:
+                before_frame = await self._capture_fn(include_uia)
 
             # 2. ORIENT & DECIDE: Query Gemini Worker waterfall
             system_instruction, user_prompt = self._build_worker_prompt(
@@ -431,15 +448,17 @@ class AutonomousWorker:
                 auditor_feedback=auditor_feedback,
             )
 
-            media_res = (
-                "high"
-                if self._config.model_effort == ModelEffort.DEEP
-                else ("low" if task.channel != ExecutionChannel.GUI_ARBITER else "medium")
-            )
+            if self._config.model_effort == ModelEffort.DEEP:
+                media_res = "high"
+            elif self._config.model_effort == ModelEffort.FAST or task.channel != ExecutionChannel.GUI_ARBITER:
+                media_res = "low"
+            else:
+                media_res = "medium"
+
             blackboard.update_cursor(
                 cursor_id,
-                state=CursorState.WAITING if step_idx > 1 else CursorState.MOVING,
-                status_text=f"Thinking · {task.title[:26]}",
+                state=CursorState.MOVING,
+                status_text=task.title[:34],
                 is_clicking=False,
             )
 
@@ -453,6 +472,9 @@ class AutonomousWorker:
                 effort=self._config.model_effort,
             )
 
+            if self._is_aborted_fn() or self._is_paused_fn():
+                return False, "Interrupted by stop or pause."
+
             if batch.annotation is not None:
                 blackboard.emit(
                     SwarmEvent(kind="annotation", payload=batch.annotation.model_dump())
@@ -460,17 +482,18 @@ class AutonomousWorker:
 
             if batch.needs_replan:
                 reason = batch.replan_reason or f"{cursor.name} requested replan on '{task.title}'"
-                blackboard.emit_log(cursor.name, f"Replan requested: {reason}", level="warn")
+                blackboard.emit_log(cursor.name, f"Replan: {reason}", level="warn")
                 if self._request_replan is not None:
                     await self._request_replan(reason, before_frame)
                 return False, reason
 
             if not batch.actions:
-                auditor_feedback = "No actions were emitted; emit concrete actions or `complete`."
+                auditor_feedback = "No actions emitted; emit concrete actions or `complete`."
                 continue
 
-            # 3. ACT: Execute batched micro-actions with Safety Gate
+            # 3. ACT: Execute compound micro-action batch with 0ms Layer 0 Safety Gate
             last_action: AtomicAction | None = None
+            ran_gui_action = False
             task_completed = False
             completion_summary = batch.thought or f"Completed {task.title}"
 
@@ -492,7 +515,7 @@ class AutonomousWorker:
                     completion_summary = action.reason or batch.thought or f"Completed {task.title}"
                     break
 
-                # Layer 0 Safety Gate before executing mutating action
+                # Layer 0 (0ms local) Safety Gate before executing mutating action
                 pre_verdict = await self._auditor.check_pre_action(
                     action=action,
                     task=task,
@@ -504,7 +527,7 @@ class AutonomousWorker:
                     blackboard.update_cursor(
                         cursor_id,
                         state=CursorState.WAITING,
-                        status_text="Awaiting your approval...",
+                        status_text="Awaiting approval...",
                         is_clicking=False,
                     )
                     req = SafetyPromptRequest(
@@ -523,14 +546,14 @@ class AutonomousWorker:
                     if not approved:
                         blackboard.emit_log(
                             cursor.name,
-                            f"User denied destructive action: {action.action}",
+                            f"Denied destructive action: {action.action}",
                             level="warn",
                         )
                         return False, f"Action denied by user: {req.summary}"
                     if edited_text is not None and action.action == "type_text":
                         action = action.model_copy(update={"text": edited_text})
 
-                # Tier 1: Programmatic Expert Tool Call
+                # Tier 1: 0-token Programmatic Expert Tool Call
                 if action.action == "tool_call" and action.tool_name:
                     blackboard.update_cursor(
                         cursor_id,
@@ -542,7 +565,6 @@ class AutonomousWorker:
                         action.tool_name, action.tool_args, experts_list
                     )
                     ok = bool(tool_res.get("ok", "error" not in tool_res))
-                    # Share useful tool outputs on Blackboard for sibling cursors!
                     if ok and isinstance(tool_res.get("shared_context"), dict):
                         blackboard.shared_context.update(tool_res["shared_context"])
                     step_history.append(
@@ -551,21 +573,22 @@ class AutonomousWorker:
                             "action": "tool_call",
                             "tool": action.tool_name,
                             "ok": ok,
-                            "summary": str(tool_res)[:180],
+                            "summary": str(tool_res)[:160],
                         }
                     )
                     blackboard.record_history(
                         cursor.name,
                         f"tool:{action.tool_name}",
-                        str(tool_res)[:180],
+                        str(tool_res)[:160],
                         ok=ok,
                     )
                     if not ok:
-                        auditor_feedback = f"Tool `{action.tool_name}` returned error: {tool_res.get('error')}"
+                        auditor_feedback = f"Tool `{action.tool_name}` failed: {tool_res.get('error')}"
                         break
                     continue
 
                 # Tier 2 / Tier 3: GUI Execution
+                ran_gui_action = True
                 exec_ok = await self._execute_gui_action(
                     cursor_id=cursor_id,
                     action=action,
@@ -587,15 +610,24 @@ class AutonomousWorker:
                     action.target_label or action.reason or action.text or "",
                     ok=exec_ok,
                 )
-                # Clear click flag right after action pulse
                 blackboard.update_cursor(cursor_id, is_clicking=False)
 
-                pace_gap = _PACE_DELAY_S.get(self._config.action_pace, 0.14)
+                pace_gap = _PACE_DELAY_S.get(self._config.action_pace, 0.06)
                 if pace_gap > 0 and not self._is_aborted_fn():
-                    await asyncio.sleep(pace_gap * 0.5)
+                    await self._sleep_abortable(pace_gap * 0.4)
 
-            # 4. VERIFY: Post-action audit via ContinuousAuditor
+            if self._is_aborted_fn() or self._is_paused_fn():
+                return False, "Interrupted by stop or pause."
+
+            # Fast completion for tool-only batches with no GUI change needed
+            if task_completed and not ran_gui_action:
+                return True, completion_summary
+
+            # 4. VERIFY (NON-BLOCKING): Layer 1 (0ms screen diff) inline;
+            #    Layer 2 (`gemini-decision-2`) fires asynchronously in background!
             after_frame = await self._capture_fn(include_uia)
+            cached_frame = after_frame  # Reuse on next OODA step to cut capture overhead in half!
+
             if last_action is not None:
                 verdict = await self._auditor.verify_post_action(
                     task=task,
@@ -605,6 +637,8 @@ class AutonomousWorker:
                     experts=experts_list,
                     blackboard=blackboard,
                     semantic_check=task_completed,
+                    blocking_llm=False,
+                    on_escalation=self._request_replan,
                 )
                 if verdict.requires_replan:
                     if self._request_replan is not None:
@@ -612,14 +646,6 @@ class AutonomousWorker:
                     return False, verdict.feedback
                 if not verdict.passed:
                     auditor_feedback = verdict.feedback
-                    if task_completed:
-                        # Auditor rejected premature completion — loop and refine!
-                        blackboard.emit_log(
-                            "Auditor",
-                            f"Refining '{task.title}': {verdict.feedback}",
-                            level="warn",
-                        )
-                        continue
                 else:
                     auditor_feedback = ""
 
