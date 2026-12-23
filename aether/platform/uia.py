@@ -202,7 +202,8 @@ class UIAInspector:
         self._lock = threading.Lock()
         self._last_password_rects: list[tuple[int, int, int, int]] = []
 
-        # Optional mock overrides for testing on Linux/CI
+        # Optional mock overrides for testing on Linux/Windows CI
+        self._use_mock: bool = False
         self._mock_title: str = "Desktop — Windows 11 (Mock)"
         self._mock_process: str = "explorer.exe"
         self._mock_elements: list[UIElementInfo] | None = None
@@ -337,8 +338,9 @@ class UIAInspector:
         elements: list[UIElementInfo] | None = None,
         password_rects: list[tuple[int, int, int, int]] | None = None,
     ) -> None:
-        """Configure deterministic mock responses for Linux/CI unit tests."""
+        """Configure deterministic mock responses for Linux/Windows CI unit tests."""
         with self._lock:
+            self._use_mock = True
             if title is not None:
                 self._mock_title = title
             if process_name is not None:
@@ -351,7 +353,7 @@ class UIAInspector:
 
     def get_active_window(self) -> tuple[str, str]:
         """Return ``(active_window_title, active_process_name)``."""
-        if not self._is_windows:
+        if not self._is_windows or self._use_mock:
             with self._lock:
                 return self._mock_title, self._mock_process
         _, title, process_name = _get_foreground_window_win32()
@@ -375,7 +377,7 @@ class UIAInspector:
         rect = monitor_rect if monitor_rect is not None else get_virtual_screen_rect()
         limit = max(1, int(max_elements))
 
-        if not self._is_windows:
+        if not self._is_windows or self._use_mock:
             with self._lock:
                 title = self._mock_title
                 proc = self._mock_process
@@ -493,7 +495,7 @@ class UIAInspector:
         if not target_aid and not target_name:
             return False
 
-        if not self._is_windows:
+        if not self._is_windows or self._use_mock:
             _, _, elems = self.extract_foreground()
             for el in elems:
                 if target_aid and el.automation_id == target_aid:

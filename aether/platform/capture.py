@@ -247,6 +247,15 @@ class ScreenCapturer:
 
     def _grab_pil_image(self) -> tuple[Any, tuple[int, int, int, int]]:
         """Capture the current frame as a PIL RGB Image + physical ``(l, t, w, h)``."""
+        # Honor explicitly injected mock image (deterministic cross-platform tests)
+        if self._custom_mock_image is not None:
+            if Image is not None and isinstance(self._custom_mock_image, Image.Image):
+                img = self._custom_mock_image.convert("RGB")
+                return img, (0, 0, img.width, img.height)
+            if _np is not None and isinstance(self._custom_mock_image, _np.ndarray) and Image is not None:
+                img = Image.fromarray(self._custom_mock_image, mode="RGB")
+                return img, (0, 0, img.width, img.height)
+
         if self._backend == "dxcam" and self._cam is not None:
             try:
                 arr = self._cam.grab()
@@ -275,15 +284,7 @@ class ScreenCapturer:
             if grabbed is not None:
                 return grabbed
 
-        # Synthetic / custom mock fallback (Pillow)
-        if self._custom_mock_image is not None:
-            if Image is not None and isinstance(self._custom_mock_image, Image.Image):
-                img = self._custom_mock_image.convert("RGB")
-                return img, (0, 0, img.width, img.height)
-            if _np is not None and isinstance(self._custom_mock_image, _np.ndarray) and Image is not None:
-                img = Image.fromarray(self._custom_mock_image, mode="RGB")
-                return img, (0, 0, img.width, img.height)
-
+        # Synthetic fallback (Pillow)
         img = self._build_synthetic_pil()
         return img, self._last_monitor_rect
 
