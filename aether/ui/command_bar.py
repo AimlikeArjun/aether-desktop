@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -42,7 +43,7 @@ from aether.models import (
 from aether.ui.icons import make_icon, render_svg_pixmap
 from aether.ui.theme import LiquidGlassPanel, TOKENS, make_font
 
-_BAR_WIDTH = 580
+_BAR_WIDTH = 650
 _BOTTOM_MARGIN = 34
 
 _STATUS_DOT_COLORS: dict[TaskStatus, str] = {
@@ -66,6 +67,7 @@ class _SegmentedPill(QFrame):
         self._options = options
         self._buttons: dict[object, QPushButton] = {}
         self._value = options[0][1]
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
         self.setStyleSheet(
             "QFrame {"
@@ -84,6 +86,7 @@ class _SegmentedPill(QFrame):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFont(make_font(11, QFont.Weight.Medium))
             btn.setFixedHeight(22)
+            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda _checked=False, v=val: self._select(v, emit=True))
             lay.addWidget(btn)
             self._buttons[val] = btn

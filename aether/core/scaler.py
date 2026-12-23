@@ -66,6 +66,8 @@ def infer_cursor_name(task: SubTask | None, slot: int, existing_names: set[str] 
     if task is not None:
         if task.role_hint == CursorRole.AUDITOR:
             return "Auditor"
+        if task.role_hint == CursorRole.NAVIGATOR:
+            return "Navigator"
         haystack = f"{task.title} {task.description}".lower()
         for keywords, label in _ROLE_NAME_RULES:
             if any(kw in haystack for kw in keywords):
@@ -80,8 +82,6 @@ def infer_cursor_name(task: SubTask | None, slot: int, existing_names: set[str] 
             return "Browser"
         if task.channel == ExecutionChannel.SHELL_FS:
             return "Files"
-        if task.role_hint == CursorRole.NAVIGATOR:
-            return "Navigator"
 
     base = _DEFAULT_SLOT_NAMES[slot % len(_DEFAULT_SLOT_NAMES)]
     if existing_names and base in existing_names:
