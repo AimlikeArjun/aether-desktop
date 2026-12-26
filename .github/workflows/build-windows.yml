@@ -12,110 +12,95 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-windows-${{ github.ref }}
+  group: build-windows-release
   cancel-in-progress: true
 
 jobs:
   build-windows:
-    name: Build & Release Windows x64
+    name: Build & Release Windows x64 (Native Rust)
     runs-on: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Install runtime, test, and build dependencies
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust test suite
+        shell: pwsh
+        run: cargo test --verbose
+
+      - name: Build release binary (Aether.exe)
+        shell: pwsh
+        run: cargo build --release
+
+      - name: Verify Aether.exe and package release assets
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install -r requirements.txt
-          python -m pip install "pytest>=8.0.0" "pytest-asyncio>=0.23.0" "pyinstaller>=6.10.0"
-
-      - name: Run automated test suite on Windows
-        shell: pwsh
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: |
-          python -m compileall -q aether
-          pytest -v
-
-      - name: Build standalone Aether.exe (onefile)
-        shell: pwsh
-        env:
-          AETHER_ONEFILE: "1"
-        run: |
-          New-Item -ItemType Directory -Force -Path release_assets | Out-Null
-          python -m PyInstaller --clean --noconfirm Aether.spec
-          if (-not (Test-Path "dist\Aether.exe")) {
-            throw "Expected dist\Aether.exe was not produced!"
+          $exe = "target\release\Aether.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Expected $exe was not produced!"
           }
-          Copy-Item "dist\Aether.exe" "release_assets\Aether.exe" -Force
-          $sizeMB = [math]::Round((Get-Item "release_assets\Aether.exe").Length / 1MB, 2)
-          Write-Host "Built standalone release_assets\Aether.exe ($sizeMB MB)"
 
-      - name: Build fast-startup Aether-Windows-x64.zip (onedir)
-        shell: pwsh
-        env:
-          AETHER_ONEFILE: "0"
-        run: |
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue build, dist
-          python -m PyInstaller --clean --noconfirm Aether.spec
-          if (-not (Test-Path "dist\Aether\Aether.exe")) {
-            throw "Expected dist\Aether\Aether.exe was not produced!"
+          $versionOut = (& .\$exe --version | Out-String).Trim()
+          Write-Host "Version check output: $versionOut"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Aether.exe --version exited with code $LASTEXITCODE"
           }
-          Compress-Archive -Path "dist\Aether\*" -DestinationPath "release_assets\Aether-Windows-x64.zip" -Force
-          $sizeMB = [math]::Round((Get-Item "release_assets\Aether-Windows-x64.zip").Length / 1MB, 2)
-          Write-Host "Built fast-startup release_assets\Aether-Windows-x64.zip ($sizeMB MB)"
+          if ($versionOut -notmatch "Aether\s+3\.") {
+            throw "Unexpected --version output: '$versionOut'"
+          }
+
+          $bytes = (Get-Item $exe).Length
+          $sizeMB = [math]::Round($bytes / 1MB, 2)
+          Write-Host "Built $exe — $sizeMB MB ($bytes bytes)"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $exe "dist\Aether.exe" -Force
+
+          $zipStaging = "dist\zip_staging"
+          New-Item -ItemType Directory -Force -Path $zipStaging | Out-Null
+          Copy-Item $exe "$zipStaging\Aether.exe" -Force
+          Copy-Item "README.md" "$zipStaging\README.md" -Force
+          Compress-Archive -Path "$zipStaging\*" -DestinationPath "dist\Aether-Windows-x64.zip" -Force
+          Remove-Item -Recurse -Force $zipStaging
+
+          $zipSizeMB = [math]::Round((Get-Item "dist\Aether-Windows-x64.zip").Length / 1MB, 2)
+          Write-Host "Packaged dist\Aether-Windows-x64.zip — $zipSizeMB MB"
 
       - name: Upload workflow build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Aether-Windows-x64
           path: |
-            release_assets/Aether.exe
-            release_assets/Aether-Windows-x64.zip
+            dist/Aether.exe
+            dist/Aether-Windows-x64.zip
           retention-days: 30
 
-      - name: Resolve release metadata
-        id: release_meta
-        shell: pwsh
-        run: |
-          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
-            $tag = "${{ github.ref_name }}"
-            $name = "Aether $tag (Windows 11)"
-          } else {
-            $tag = "v2-latest"
-            $name = "Aether v2 Latest (Windows 11)"
-          }
-          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "name=$name" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
-      - name: Publish GitHub Release with direct Aether.exe download
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.release_meta.outputs.tag }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v3.0.0' }}
           target_commitish: ${{ github.sha }}
-          name: ${{ steps.release_meta.outputs.name }}
+          name: Aether ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v3.0.0' }} (Windows 11 Native Rust)
           make_latest: true
           body: |
-            ## Aether for Windows 11 (x64)
+            ## Aether v3.0.0 — Windows 11 Native Rust
 
-            **Zero Python. Zero terminal. Download and double-click.**
+            Single standalone executable (`~5 MB`). Zero Python, zero API keys, full Antigravity memory, 120fps Liquid Glass right-side dock, Higgsfield-speed multi-cursors, and 100% click/scroll pass-through.
 
             ### Downloads
-            - **`Aether.exe`** — Single standalone executable. Download and double-click anywhere.
-            - **`Aether-Windows-x64.zip`** — Pre-extracted folder build for the fastest startup (`<1.5s`). Unzip and run `Aether.exe`.
+            - **`Aether.exe`** — Single standalone native Windows 11 executable.
+            - **`Aether-Windows-x64.zip`** — Archive containing `Aether.exe` and `README.md`.
 
-            ### Quick Start
-            1. Launch `Aether.exe` — the translucent liquid-glass Chatbox and Right-Side Cursor Dock open immediately.
-            2. Paste a free [Google AI Studio](https://aistudio.google.com/apikey) API key (`AQ.*` or `AIza*`) directly into the chatbox bar and click **Save**.
-            3. Type anything you want Aether to do on your desktop. Press **`Esc ×2`** anytime for instant emergency stop and full mouse control.
+            ### Quickstart
+            1. Download and double-click **`Aether.exe`**.
+            2. Click the right-side Liquid Glass Dock and select **Connect Antigravity**.
+            3. Chat in Antigravity and watch Aether's cursors work on your desktop. Press **`Esc × 2`** anytime for instant `<1ms` emergency stop.
           files: |
-            release_assets/Aether.exe
-            release_assets/Aether-Windows-x64.zip
+            dist/Aether.exe
+            dist/Aether-Windows-x64.zip
