@@ -970,7 +970,7 @@ mod win32_glass {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use tiny_skia::{Color, FillRule, Paint, Pixmap, Transform};
     use windows::core::PCWSTR;
@@ -1647,6 +1647,7 @@ mod win32_glass {
     pub struct GlassEngineHandle {
         shared: Arc<SharedVisibility>,
         physics: SharedPhysics,
+        on_quit: Arc<dyn Fn() + Send + Sync + 'static>,
         join_handle: Arc<Mutex<Option<JoinHandle<()>>>>,
     }
 
@@ -1684,18 +1685,23 @@ mod win32_glass {
                 }));
             }
 
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
             let thread_physics = Arc::clone(&physics);
             let thread_shared = Arc::clone(&shared);
+            let thread_on_quit = Arc::clone(&on_quit);
             let jh = thread::Builder::new()
                 .name("aether-win32-glass".to_string())
                 .spawn(move || {
-                    run_win32_glass_loop(thread_physics, on_quit, thread_shared);
+                    run_win32_glass_loop(thread_physics, thread_on_quit, thread_shared, ready_tx);
                 })
                 .ok();
+
+            let _ = ready_rx.recv_timeout(Duration::from_millis(1500));
 
             Self {
                 shared,
                 physics,
+                on_quit,
                 join_handle: Arc::new(Mutex::new(jh)),
             }
         }
@@ -1752,12 +1758,19 @@ mod win32_glass {
                 }
             }
         }
+
+        /// Invoke quit callback cleanly (used in tests and programmatic quit).
+        pub fn request_quit(&self) {
+            self.shutdown();
+            (self.on_quit)();
+        }
     }
 
     fn run_win32_glass_loop(
         physics: SharedPhysics,
         on_quit: Arc<dyn Fn() + Send + Sync + 'static>,
         shared: Arc<SharedVisibility>,
+        ready_tx: std::sync::mpsc::SyncSender<()>,
     ) {
         unsafe {
             shared.ui_thread_id.store(GetCurrentThreadId(), Ordering::SeqCst);
@@ -1904,6 +1917,7 @@ mod win32_glass {
             state.repaint_popover();
             let _ = ShowWindow(dock_hwnd, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(popover_hwnd, SW_HIDE);
+            let _ = ready_tx.send(());
 
             if !shared.shutdown_requested.load(Ordering::SeqCst) {
                 let mut msg = MSG::default();
@@ -2204,6 +2218,19 @@ mod tests {
 
     #[test]
     fn headless_glass_engine_handle_syncs_anchors_toggles_popover_and_respects_kill_switch() {
+        let wait_until = |mut pred: Box<dyn FnMut() -> bool>| -> bool {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(800);
+            loop {
+                if pred() {
+                    return true;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
         let physics = PhysicsEngine::shared(1920, 1080, PaceMode::Fast);
         let ks = KillSwitch::new();
         let quit_called = Arc::new(AtomicBool::new(false));
@@ -2221,9 +2248,15 @@ mod tests {
 
         // Toggle popover
         handle.toggle_popover();
-        assert!(handle.is_popover_visible());
+        assert!(wait_until(Box::new({
+            let h = handle.clone();
+            move || h.is_popover_visible()
+        })));
         handle.toggle_popover();
-        assert!(!handle.is_popover_visible());
+        assert!(wait_until(Box::new({
+            let h = handle.clone();
+            move || !h.is_popover_visible()
+        })));
 
         // Launch cursor -> wake() reveals overlay; Esc ×2 kill switch hides it immediately!
         physics.lock().unwrap().launch_cursor(
@@ -2236,10 +2269,16 @@ mod tests {
             Some("click"),
         );
         handle.wake();
-        assert!(handle.is_overlay_visible());
+        assert!(wait_until(Box::new({
+            let h = handle.clone();
+            move || h.is_overlay_visible()
+        })));
 
         ks.trip();
-        assert!(!handle.is_overlay_visible());
+        assert!(wait_until(Box::new({
+            let h = handle.clone();
+            move || !h.is_overlay_visible()
+        })));
 
         handle.request_quit();
         assert!(quit_called.load(Ordering::SeqCst));

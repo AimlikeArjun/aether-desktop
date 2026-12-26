@@ -809,11 +809,20 @@ mod tests {
             .expect("observe should succeed");
         assert!(res.screen_width > 0 && res.screen_height > 0);
         assert!(res.screenshot_jpeg_base64.is_some());
-        assert!(!res.open_windows.is_empty());
-        assert!(res.foreground_window.is_some());
-        assert!(!res.uia_elements.is_empty());
-        assert!(!res.uia_compact_table.is_empty());
-        // SessionMemory should now track the discovered apps (e.g. chrome, fl64 on mock)
-        assert!(!res.session_memory.opened_apps.is_empty());
+        #[cfg(not(windows))]
+        {
+            assert!(!res.open_windows.is_empty());
+            assert!(res.foreground_window.is_some());
+            assert!(!res.uia_elements.is_empty());
+            assert!(!res.uia_compact_table.is_empty());
+            // SessionMemory should now track the discovered apps (e.g. chrome, fl64 on mock)
+            assert!(!res.session_memory.opened_apps.is_empty());
+        }
+        #[cfg(windows)]
+        {
+            if !res.open_windows.is_empty() {
+                assert!(!res.session_memory.opened_apps.is_empty());
+            }
+        }
     }
 }

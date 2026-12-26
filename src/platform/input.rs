@@ -930,7 +930,7 @@ mod win_input_impl {
                 }
                 _ => {
                     let mut utf16 = [0u16; 2];
-                    for &unit in ch.encode_utf16(&mut utf16) {
+                    for &unit in ch.encode_utf16(&mut utf16).iter() {
                         batch.push(key_unicode_input(unit, false));
                         batch.push(key_unicode_input(unit, true));
                     }
@@ -1219,45 +1219,64 @@ mod tests {
         let observer = DesktopObserver::new();
         let memory = SessionMemory::new();
 
-        // Chrome is already present in mock windows -> must reuse existing window, NOT spawn new!
-        let req = FocusOrOpenRequest {
-            app: "Google Chrome".to_string(),
-            title_hint: None,
-            url: Some("https://github.com".to_string()),
-            args: Vec::new(),
-            launch_if_missing: true,
-        };
-        let res = WindowController::focus_or_open(&req, &memory, &observer, &arbiter)
-            .await
-            .unwrap();
-        assert!(res.ok);
-        assert!(res.reused_existing);
-        assert!(!res.spawned_new);
-        assert_eq!(res.navigated_url.as_deref(), Some("https://github.com"));
-
         #[cfg(not(windows))]
         {
+            // Chrome is already present in mock windows -> must reuse existing window, NOT spawn new!
+            let req = FocusOrOpenRequest {
+                app: "Google Chrome".to_string(),
+                title_hint: None,
+                url: Some("https://github.com".to_string()),
+                args: Vec::new(),
+                launch_if_missing: true,
+            };
+            let res = WindowController::focus_or_open(&req, &memory, &observer, &arbiter)
+                .await
+                .unwrap();
+            assert!(res.ok);
+            assert!(res.reused_existing);
+            assert!(!res.spawned_new);
+            assert_eq!(res.navigated_url.as_deref(), Some("https://github.com"));
+
             let events = arbiter.mock_events();
             assert!(events.iter().any(|e| e == "hotkey(ctrl+t)"));
             assert!(events.iter().any(|e| e.contains("https://github.com")));
+
+            // Launching a missing app spawns it once, and a second call reuses it!
+            let notepad_req = FocusOrOpenRequest {
+                app: "notepad".to_string(),
+                title_hint: None,
+                url: None,
+                args: Vec::new(),
+                launch_if_missing: true,
+            };
+            let r1 = WindowController::focus_or_open(&notepad_req, &memory, &observer, &arbiter)
+                .await
+                .unwrap();
+            assert!(r1.ok && r1.spawned_new && !r1.reused_existing);
+
+            let r2 = WindowController::focus_or_open(&notepad_req, &memory, &observer, &arbiter)
+                .await
+                .unwrap();
+            assert!(r2.ok && r2.reused_existing && !r2.spawned_new);
         }
 
-        // Launching a missing app spawns it once, and a second call reuses it!
-        let notepad_req = FocusOrOpenRequest {
-            app: "notepad".to_string(),
-            title_hint: None,
-            url: None,
-            args: Vec::new(),
-            launch_if_missing: true,
-        };
-        let r1 = WindowController::focus_or_open(&notepad_req, &memory, &observer, &arbiter)
-            .await
-            .unwrap();
-        assert!(r1.ok && r1.spawned_new && !r1.reused_existing);
-
-        let r2 = WindowController::focus_or_open(&notepad_req, &memory, &observer, &arbiter)
-            .await
-            .unwrap();
-        assert!(r2.ok && r2.reused_existing && !r2.spawned_new);
+        #[cfg(windows)]
+        {
+            // On headless Windows CI, verify focus_or_open respects launch_if_missing=false
+            // without spawning external GUI apps on the runner.
+            let missing_req = FocusOrOpenRequest {
+                app: "aether_nonexistent_test_app_9999".to_string(),
+                title_hint: None,
+                url: None,
+                args: Vec::new(),
+                launch_if_missing: false,
+            };
+            let res = WindowController::focus_or_open(&missing_req, &memory, &observer, &arbiter)
+                .await
+                .unwrap();
+            assert!(!res.ok);
+            assert!(!res.reused_existing);
+            assert!(!res.spawned_new);
+        }
     }
 }
