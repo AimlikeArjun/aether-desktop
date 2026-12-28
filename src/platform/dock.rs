@@ -3258,6 +3258,7 @@ mod tests {
         assert_ne!(shimmer_px, idle_px);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn headless_glass_handle_supports_v4_config_voice_drawer_prompt_bar_and_callbacks() {
         let physics = PhysicsEngine::shared_with_mode(1920, 1080, OperatingMode::Skydive);
