@@ -783,7 +783,7 @@ mod win_impl {
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
     };
-    use windows::Win32::System::Variant::VARIANT;
+    use windows::core::VARIANT;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
     };
@@ -1141,20 +1141,19 @@ mod win_impl {
                 .map_err(|e| format!("WIC CreateNewFrame failed: {e}"))?;
 
             let frame = frame_opt.ok_or_else(|| "WIC frame was null".to_string())?;
-            if let Some(props) = props_opt {
+            if let Some(ref props) = props_opt {
                 let q_f32 = (quality as f32 / 100.0).clamp(0.2, 0.95);
                 let name = BSTR::from("ImageQuality");
-                let mut prop_bag = [PROPBAG2 {
+                let prop_bag = [PROPBAG2 {
                     pstrName: windows::core::PWSTR(name.as_ptr() as *mut u16),
                     ..Default::default()
                 }];
                 let val = [VARIANT::from(q_f32)];
-                let _ = props.Write(&prop_bag, &val);
-                let _ = &mut prop_bag;
+                let _ = props.Write(1, prop_bag.as_ptr(), val.as_ptr());
             }
 
             frame
-                .Initialize(None)
+                .Initialize(props_opt.as_ref())
                 .map_err(|e| format!("WIC frame Initialize failed: {e}"))?;
             frame
                 .SetSize(out_w, out_h)

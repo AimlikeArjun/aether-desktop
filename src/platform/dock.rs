@@ -1641,7 +1641,8 @@ mod win32_glass {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_RETURN, VK_TAB,
+        ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+        VK_ESCAPE, VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -1650,7 +1651,7 @@ mod win32_glass {
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
         GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, ReleaseCapture, SetCapture, SetForegroundWindow,
+        PostQuitMessage, RegisterClassExW, SetForegroundWindow,
         SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
         SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
         GWLP_USERDATA, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
@@ -2600,6 +2601,19 @@ mod win32_glass {
 
         pub fn register_on_ui_command(&self, cb: UiCommandCallback) {
             *self.shared.ui_callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        }
+
+        /// Emit a UI command through the registered callback (useful for tests).
+        pub fn emit_ui_command(&self, cmd: UiCommand) {
+            let cb = self
+                .shared
+                .ui_callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(f) = cb {
+                f(cmd);
+            }
         }
 
         pub fn wake(&self) {
