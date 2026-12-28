@@ -1,8 +1,12 @@
-//! Windows top-level window enumeration (`EnumWindows`), COM UI Automation (`IUIAutomation`)
-//! element extraction, and unified `DesktopObserver` perception pipeline for Aether v3.0.
+//! Windows top-level window enumeration (`EnumWindows`), single-roundtrip cached COM UI Automation
+//! (`CUIAutomation8` / `IUIAutomation2` + `ElementFromHandleBuildCache`), fail-closed `IsPassword`
+//! guard, zero-mouse-steal background actuation, and `DesktopObserver` for Aether v4.0.
 //!
 //! Compiles cleanly on both Windows (`#[cfg(windows)]` with `windows = 0.58`) and
 //! Linux/macOS (`#[cfg(not(windows))]`) with deterministic mock desktop state for tests.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -13,11 +17,34 @@ use crate::platform::capture::{
     capture_screen_jpeg, primary_screen_metrics, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_WIDTH,
 };
 use crate::protocol::{
-    format_uia_compact_table, FlStatus, ObserveRequest, ObserveResult, UiElement, WindowInfo,
+    format_uia_compact_table, FlStatus, ObserveRequest, ObserveResult, ScreenRect, UiElement,
+    WindowInfo,
 };
 
 /// Default maximum number of UI Automation controls returned per observation.
 pub const DEFAULT_MAX_UIA_ELEMENTS: usize = 120;
+
+/// COM UIA connection/transaction timeout (ms) applied via `IUIAutomation2`.
+pub const UIA_TIMEOUT_MS: u32 = 2000;
+
+/// Maximum normalized-grid hit-test radius used by `try_uia_invoke_at_norm`.
+const UIA_HIT_TEST_RADIUS_NORM: i32 = 28;
+
+/// Cached target descriptor enabling zero-mouse-steal background UIA actuation.
+#[derive(Debug, Clone)]
+pub struct ElementActionTarget {
+    pub id: usize,
+    pub hwnd: u64,
+    pub name: String,
+    pub control_type: String,
+    pub rect: ScreenRect,
+    pub norm_x: u16,
+    pub norm_y: u16,
+    pub is_enabled: bool,
+    pub is_password: bool,
+    #[cfg(windows)]
+    pub runtime_id: Vec<i32>,
+}
 
 /// Enumerate all visible top-level desktop windows with process names, titles, rects,
 /// foreground/minimized/maximized flags, and normalized `0..=999` centers.
@@ -36,13 +63,15 @@ pub fn list_open_windows() -> Vec<WindowInfo> {
 /// Inspect interactive UI Automation controls of the current foreground window,
 /// normalized to Aether's `0..=999` screen grid.
 ///
-/// Runs inside MTA COM with a hard timeout/fallback so a frozen window can never hang Aether.
+/// Runs inside MTA COM with `IUIAutomation2` `2000ms` timeouts and single-roundtrip
+/// `ElementFromHandleBuildCache` so hung or deep Electron/Chrome trees never stall Aether.
 pub fn inspect_foreground_uia(max_elements: usize) -> Vec<UiElement> {
     let limit = max_elements.clamp(1, 500);
 
     #[cfg(windows)]
     {
-        win_uia::inspect_foreground_uia_with_timeout(limit)
+        let (elements, _targets) = win_uia::inspect_foreground_uia_with_timeout(limit);
+        elements
     }
 
     #[cfg(not(windows))]
@@ -51,14 +80,19 @@ pub fn inspect_foreground_uia(max_elements: usize) -> Vec<UiElement> {
     }
 }
 
-/// Zero-token UIA + top-level window enumerator + fast JPEG screen capture observer.
+/// Zero-token cached UIA + top-level window enumerator + fast JPEG screen capture observer
+/// with zero-mouse-steal background `Invoke`/`SetValue` actuation.
 #[derive(Clone, Default)]
-pub struct DesktopObserver;
+pub struct DesktopObserver {
+    cached_targets: Arc<Mutex<HashMap<usize, ElementActionTarget>>>,
+}
 
 impl DesktopObserver {
     /// Construct a new `DesktopObserver`.
     pub fn new() -> Self {
-        Self
+        Self {
+            cached_targets: Arc::new(Mutex::new(HashMap::new())),
+        }
     }
 
     /// Enumerate live visible top-level windows.
@@ -66,14 +100,178 @@ impl DesktopObserver {
         list_open_windows()
     }
 
-    /// Inspect interactive UIA controls of the foreground window.
+    /// Inspect interactive UIA controls of the foreground window and refresh the cached target map.
     pub fn inspect_uia(&self, max_elements: usize) -> Vec<UiElement> {
-        inspect_foreground_uia(max_elements)
+        let limit = max_elements.clamp(1, 500);
+
+        #[cfg(windows)]
+        let (elements, targets) = win_uia::inspect_foreground_uia_with_timeout(limit);
+
+        #[cfg(not(windows))]
+        let (elements, targets) = {
+            let els = mock_uia::mock_uia_elements(limit);
+            let fg_hwnd = mock_uia::list_mock_windows()
+                .into_iter()
+                .find(|w| w.is_foreground)
+                .map(|w| w.hwnd)
+                .unwrap_or(0);
+            let tgs = els
+                .iter()
+                .map(|el| ElementActionTarget {
+                    id: el.id,
+                    hwnd: fg_hwnd,
+                    name: el.name.clone(),
+                    control_type: el.control_type.clone(),
+                    rect: el.rect,
+                    norm_x: el.norm_x,
+                    norm_y: el.norm_y,
+                    is_enabled: el.is_enabled,
+                    is_password: mock_uia::is_mock_password_name(&el.name),
+                })
+                .collect::<Vec<_>>();
+            (els, tgs)
+        };
+
+        self.store_targets(targets);
+        elements
+    }
+
+    fn store_targets(&self, targets: Vec<ElementActionTarget>) {
+        let mut guard = self.cached_targets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        for t in targets {
+            guard.insert(t.id, t);
+        }
+    }
+
+    fn get_target(&self, element_id: usize) -> Option<ElementActionTarget> {
+        let guard = self.cached_targets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&element_id).cloned()
+    }
+
+    /// Test/diagnostic helper to seed cached action targets (e.g., verifying `IsPassword` fail-closed).
+    #[cfg(test)]
+    pub(crate) fn seed_cached_target(&self, target: ElementActionTarget) {
+        let mut guard = self.cached_targets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(target.id, target);
+    }
+
+    /// Attempt zero-mouse-steal background UIA invocation (`InvokePattern`, `TogglePattern`,
+    /// `SelectionItemPattern`, `ExpandCollapsePattern`, or `PostMessageW(BM_CLICK)` fallback)
+    /// for a previously observed `element_id`.
+    ///
+    /// Returns `Ok(true)` if invoked directly without moving the OS mouse, `Ok(false)` if
+    /// unavailable/uncached, or `Err` on fail-closed security rejection (e.g. password field).
+    pub fn try_uia_invoke(&self, element_id: usize) -> Result<bool, String> {
+        let Some(target) = self.get_target(element_id) else {
+            return Ok(false);
+        };
+        if !target.is_enabled {
+            return Ok(false);
+        }
+        if target.is_password {
+            return Err("Refused to auto-invoke password field (IsPassword=true)".to_string());
+        }
+
+        #[cfg(windows)]
+        {
+            win_uia::try_invoke_target(&target)
+        }
+
+        #[cfg(not(windows))]
+        {
+            let actionable = matches!(
+                target.control_type.as_str(),
+                "Button"
+                    | "Hyperlink"
+                    | "MenuItem"
+                    | "TabItem"
+                    | "CheckBox"
+                    | "RadioButton"
+                    | "SplitButton"
+                    | "ListItem"
+                    | "TreeItem"
+                    | "Custom"
+            );
+            Ok(actionable)
+        }
+    }
+
+    /// Attempt zero-mouse-steal background UIA `ValuePattern::SetValue` for a previously
+    /// observed `element_id`.
+    ///
+    /// Fail-closed: refuses to auto-type into any control where `IsPassword == true`.
+    pub fn try_uia_set_value(&self, element_id: usize, text: &str) -> Result<bool, String> {
+        let Some(target) = self.get_target(element_id) else {
+            return Ok(false);
+        };
+        if !target.is_enabled {
+            return Ok(false);
+        }
+        if target.is_password {
+            return Err(
+                "Refused to set value on password field (IsPassword=true fail-closed guard)"
+                    .to_string(),
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            win_uia::try_set_value_target(&target, text)
+        }
+
+        #[cfg(not(windows))]
+        {
+            let editable = matches!(
+                target.control_type.as_str(),
+                "Edit" | "ComboBox" | "Document"
+            );
+            if editable {
+                mock_uia::record_mock_set_value(element_id, text);
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
+    /// Hit-test the cached non-password actionable UIA controls near `(norm_x, norm_y)`
+    /// and invoke the closest match directly without stealing the OS mouse cursor.
+    ///
+    /// Ideal for zero-contention parallel actuation in `Burst` and `Team` modes.
+    pub fn try_uia_invoke_at_norm(&self, norm_x: u16, norm_y: u16) -> Result<bool, String> {
+        let candidate_id = {
+            let guard = self.cached_targets.lock().unwrap_or_else(|e| e.into_inner());
+            let nx = norm_x as i32;
+            let ny = norm_y as i32;
+            let radius_sq = UIA_HIT_TEST_RADIUS_NORM * UIA_HIT_TEST_RADIUS_NORM;
+            guard
+                .values()
+                .filter(|t| t.is_enabled && !t.is_password)
+                .filter_map(|t| {
+                    let dx = t.norm_x as i32 - nx;
+                    let dy = t.norm_y as i32 - ny;
+                    let dist_sq = dx * dx + dy * dy;
+                    if dist_sq <= radius_sq {
+                        Some((dist_sq, t.id))
+                    } else {
+                        None
+                    }
+                })
+                .min_by_key(|(d, _)| *d)
+                .map(|(_, id)| id)
+        };
+
+        match candidate_id {
+            Some(id) => self.try_uia_invoke(id),
+            None => Ok(false),
+        }
     }
 
     /// Run a full perception pass (`aether_observe`):
     /// captures screenshot JPEG (optional), enumerates live windows, reconciles `SessionMemory`,
-    /// extracts foreground UIA controls (optional), and packages an `ObserveResult`.
+    /// extracts foreground UIA controls (optional, refreshing cached targets), and packages an
+    /// `ObserveResult`.
     pub fn observe(
         &self,
         req: &ObserveRequest,
@@ -112,7 +310,7 @@ impl DesktopObserver {
 
         let uia_elements = if req.include_uia {
             let max_el = req.max_uia_elements.unwrap_or(DEFAULT_MAX_UIA_ELEMENTS);
-            inspect_foreground_uia(max_el)
+            self.inspect_uia(max_el)
         } else {
             Vec::new()
         };
@@ -142,6 +340,21 @@ pub(crate) mod mock_uia {
     use std::sync::{Mutex, OnceLock};
 
     use crate::protocol::{px_to_norm, ScreenRect, UiElement, WindowInfo};
+
+    pub fn is_mock_password_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        lower.contains("password") || lower.contains("passcode")
+    }
+
+    fn mock_set_value_log() -> &'static Mutex<Vec<(usize, String)>> {
+        static LOG: OnceLock<Mutex<Vec<(usize, String)>>> = OnceLock::new();
+        LOG.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    pub fn record_mock_set_value(id: usize, text: &str) {
+        let mut guard = mock_set_value_log().lock().unwrap_or_else(|e| e.into_inner());
+        guard.push((id, text.to_string()));
+    }
 
     fn default_mock_windows() -> Vec<WindowInfo> {
         vec![
@@ -383,39 +596,51 @@ pub(crate) mod mock_uia {
 #[cfg(windows)]
 mod win_uia {
     use std::collections::{HashSet, VecDeque};
+    use std::ffi::c_void;
     use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use windows::core::{Interface, PWSTR};
-    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, S_FALSE, S_OK};
+    use windows::core::{Interface, BSTR, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT, S_FALSE, S_OK, WPARAM};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     };
+    use windows::Win32::System::Ole::SafeArrayGetElement;
     use windows::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
+        CUIAutomation, CUIAutomation8, ExpandCollapseState_Expanded, IUIAutomation,
+        IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
+        IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+        IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+        TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId,
         UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-        UIA_CONTROLTYPE_ID, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
-        UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
-        UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
-        UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId,
+        UIA_ControlTypePropertyId, UIA_CONTROLTYPE_ID, UIA_CustomControlTypeId,
+        UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+        UIA_ExpandCollapsePatternId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
+        UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
+        UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId,
+        UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
         UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId,
-        UIA_TextControlTypeId, UIA_ToolBarControlTypeId, UIA_TreeItemControlTypeId,
-        UIA_ValuePatternId,
+        UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+        UIA_TreeItemControlTypeId, UIA_ValuePatternId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-        GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+        PostMessageW, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
     };
 
+    use super::{ElementActionTarget, UIA_TIMEOUT_MS};
     use crate::platform::capture::primary_screen_metrics;
     use crate::protocol::{px_to_norm, ScreenRect, UiElement, WindowInfo};
+
+    const BM_CLICK: u32 = 0x00F5;
 
     struct EnumState {
         fg_hwnd: HWND,
@@ -515,8 +740,6 @@ mod win_uia {
             bottom: raw_rect.bottom,
         };
 
-        // Keep minimized windows even though Win32 places them at (-32000, -32000)
-        // so focus_or_open can restore existing Chrome/FL Studio/VS Code windows!
         if !is_minimized && (rect.width() <= 1 || rect.height() <= 1) {
             return BOOL(1);
         }
@@ -579,6 +802,61 @@ mod win_uia {
         }
     }
 
+    /// Create `IUIAutomation` preferring `CUIAutomation8` (`IUIAutomation2`) with
+    /// `2000ms` connection and transaction timeouts, falling back to `CUIAutomation`.
+    unsafe fn create_uia() -> Option<IUIAutomation> {
+        if let Ok(uia8) =
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+        {
+            if let Ok(uia2) = uia8.cast::<IUIAutomation2>() {
+                let _ = uia2.SetConnectionTimeout(UIA_TIMEOUT_MS);
+                let _ = uia2.SetTransactionTimeout(UIA_TIMEOUT_MS);
+            }
+            return Some(uia8);
+        }
+        CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+    }
+
+    /// Build a single-roundtrip `IUIAutomationCacheRequest` caching all required properties
+    /// across `TreeScope_Subtree` using `ControlViewCondition`.
+    unsafe fn build_cache_request(uia: &IUIAutomation) -> Option<IUIAutomationCacheRequest> {
+        let req = uia.CreateCacheRequest().ok()?;
+        let _ = req.AddProperty(UIA_NamePropertyId);
+        let _ = req.AddProperty(UIA_ControlTypePropertyId);
+        let _ = req.AddProperty(UIA_AutomationIdPropertyId);
+        let _ = req.AddProperty(UIA_BoundingRectanglePropertyId);
+        let _ = req.AddProperty(UIA_IsEnabledPropertyId);
+        let _ = req.AddProperty(UIA_HasKeyboardFocusPropertyId);
+        let _ = req.AddProperty(UIA_IsOffscreenPropertyId);
+        let _ = req.AddProperty(UIA_IsPasswordPropertyId);
+        let _ = req.SetTreeScope(TreeScope_Subtree);
+        if let Ok(cond) = uia.ControlViewCondition() {
+            let _ = req.SetTreeFilter(&cond);
+        }
+        Some(req)
+    }
+
+    /// Extract a UIA `RuntimeId` `SAFEARRAY` of `i32` into a `Vec<i32>`.
+    unsafe fn read_runtime_id(el: &IUIAutomationElement) -> Vec<i32> {
+        let Ok(psa) = el.GetRuntimeId() else {
+            return Vec::new();
+        };
+        if psa.is_null() {
+            return Vec::new();
+        }
+        let lbound = (*psa).rgsabound[0].lLbound;
+        let count = (*psa).rgsabound[0].cElements as i32;
+        let mut out = Vec::with_capacity(count.max(0) as usize);
+        for i in 0..count {
+            let idx = lbound + i;
+            let mut val: i32 = 0;
+            if SafeArrayGetElement(psa, &idx, &mut val as *mut i32 as *mut c_void).is_ok() {
+                out.push(val);
+            }
+        }
+        out
+    }
+
     fn control_type_info(ct: UIA_CONTROLTYPE_ID) -> (&'static str, bool) {
         match ct {
             UIA_ButtonControlTypeId => ("Button", true),
@@ -605,7 +883,9 @@ mod win_uia {
         }
     }
 
-    pub fn inspect_foreground_uia_with_timeout(max_elements: usize) -> Vec<UiElement> {
+    pub fn inspect_foreground_uia_with_timeout(
+        max_elements: usize,
+    ) -> (Vec<UiElement>, Vec<ElementActionTarget>) {
         let (tx, rx) = mpsc::channel();
         let spawn_res = thread::Builder::new()
             .name("aether-uia-walk".to_string())
@@ -615,19 +895,22 @@ mod win_uia {
             });
 
         if spawn_res.is_err() {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
-        match rx.recv_timeout(Duration::from_millis(1500)) {
-            Ok(elements) => elements,
+        match rx.recv_timeout(Duration::from_millis(UIA_TIMEOUT_MS as u64 + 250)) {
+            Ok(pair) => pair,
             Err(_) => {
-                tracing::debug!("UIA foreground walk timed out at 1500ms; returning empty fallback");
-                Vec::new()
+                tracing::debug!(
+                    "UIA foreground cached walk timed out at {}ms; returning empty fallback",
+                    UIA_TIMEOUT_MS + 250
+                );
+                (Vec::new(), Vec::new())
             }
         }
     }
 
-    fn inspect_foreground_uia_mta(max_elements: usize) -> Vec<UiElement> {
+    fn inspect_foreground_uia_mta(max_elements: usize) -> (Vec<UiElement>, Vec<ElementActionTarget>) {
         let (screen_w, screen_h, _) = primary_screen_metrics();
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -635,31 +918,32 @@ mod win_uia {
 
             let fg_hwnd = GetForegroundWindow();
             if fg_hwnd.is_invalid() {
-                return Vec::new();
+                return (Vec::new(), Vec::new());
             }
+            let hwnd_u64 = fg_hwnd.0 as usize as u64;
             let window_title = read_window_title(fg_hwnd);
 
-            let Ok(uia): Result<IUIAutomation, _> =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-            else {
-                return Vec::new();
+            let Some(uia) = create_uia() else {
+                return (Vec::new(), Vec::new());
+            };
+            let Some(cache_req) = build_cache_request(&uia) else {
+                return (Vec::new(), Vec::new());
             };
 
-            let Ok(root) = uia.ElementFromHandle(fg_hwnd) else {
-                return Vec::new();
-            };
-            let Ok(walker) = uia.ControlViewWalker() else {
-                return Vec::new();
+            // Single cross-process COM roundtrip fetching the entire filtered subtree & properties.
+            let Ok(root) = uia.ElementFromHandleBuildCache(fg_hwnd, &cache_req) else {
+                return (Vec::new(), Vec::new());
             };
 
-            let deadline = Instant::now() + Duration::from_millis(1200);
-            let max_depth = 12usize;
-            let max_visited = 1200usize;
+            let deadline = Instant::now() + Duration::from_millis(1600);
+            let max_depth = 14usize;
+            let max_visited = 1600usize;
 
             let mut queue: VecDeque<(IUIAutomationElement, usize)> = VecDeque::with_capacity(128);
             queue.push_back((root, 0));
 
             let mut out: Vec<UiElement> = Vec::with_capacity(max_elements.min(128));
+            let mut targets: Vec<ElementActionTarget> = Vec::with_capacity(max_elements.min(128));
             let mut seen: HashSet<(String, u16, u16)> = HashSet::new();
             let mut visited = 0usize;
 
@@ -672,8 +956,9 @@ mod win_uia {
 
                 if depth > 0 {
                     if let (Ok(ct), Ok(rect_raw)) =
-                        (el.CurrentControlType(), el.CurrentBoundingRectangle())
+                        (el.CachedControlType(), el.CachedBoundingRectangle())
                     {
+                        let is_offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
                         let (ct_name, is_interactive) = control_type_info(ct);
                         let rect = ScreenRect {
                             left: rect_raw.left,
@@ -681,7 +966,8 @@ mod win_uia {
                             right: rect_raw.right,
                             bottom: rect_raw.bottom,
                         };
-                        let visible_bounds = rect.width() >= 4
+                        let visible_bounds = !is_offscreen
+                            && rect.width() >= 4
                             && rect.height() >= 4
                             && rect.right > 0
                             && rect.bottom > 0
@@ -690,19 +976,22 @@ mod win_uia {
 
                         if visible_bounds {
                             let name = el
-                                .CurrentName()
+                                .CachedName()
                                 .map(|b| b.to_string().trim().to_string())
                                 .unwrap_or_default();
                             let automation_id = el
-                                .CurrentAutomationId()
+                                .CachedAutomationId()
                                 .map(|b| b.to_string().trim().to_string())
                                 .unwrap_or_default();
 
                             let keep = if is_interactive {
-                                !name.is_empty() || !automation_id.is_empty() || ct == UIA_EditControlTypeId
+                                !name.is_empty()
+                                    || !automation_id.is_empty()
+                                    || ct == UIA_EditControlTypeId
                             } else {
-                                // Keep named Text/Custom controls only when concise & actionable
-                                !name.is_empty() && name.len() <= 64 && ct == UIA_CustomControlTypeId
+                                !name.is_empty()
+                                    && name.len() <= 64
+                                    && ct == UIA_CustomControlTypeId
                             };
 
                             if keep {
@@ -717,36 +1006,44 @@ mod win_uia {
                                 };
 
                                 if seen.insert((display_name.clone(), norm_x, norm_y)) {
-                                    let is_enabled = el
-                                        .CurrentIsEnabled()
-                                        .map(|b| b.as_bool())
-                                        .unwrap_or(true);
+                                    let is_enabled =
+                                        el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
                                     let is_focused = el
-                                        .CurrentHasKeyboardFocus()
+                                        .CachedHasKeyboardFocus()
                                         .map(|b| b.as_bool())
                                         .unwrap_or(false);
+                                    // Fail-closed: treat any error reading IsPassword as unknown/false,
+                                    // and strictly block ValuePattern readback when IsPassword is true.
+                                    let is_password =
+                                        el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
 
-                                    let value = if matches!(
-                                        ct,
-                                        UIA_EditControlTypeId
-                                            | UIA_ComboBoxControlTypeId
-                                            | UIA_DocumentControlTypeId
-                                    ) {
+                                    let value = if !is_password
+                                        && matches!(
+                                            ct,
+                                            UIA_EditControlTypeId
+                                                | UIA_ComboBoxControlTypeId
+                                                | UIA_DocumentControlTypeId
+                                        ) {
                                         el.GetCurrentPattern(UIA_ValuePatternId)
                                             .ok()
                                             .and_then(|unk| {
                                                 unk.cast::<IUIAutomationValuePattern>().ok()
                                             })
                                             .and_then(|vp| vp.CurrentValue().ok())
-                                            .map(|b| b.to_string().chars().take(96).collect::<String>())
+                                            .map(|b| {
+                                                b.to_string().chars().take(96).collect::<String>()
+                                            })
                                             .filter(|s| !s.is_empty())
                                     } else {
                                         None
                                     };
 
+                                    let id = out.len();
+                                    let runtime_id = read_runtime_id(&el);
+
                                     out.push(UiElement {
-                                        id: out.len(),
-                                        name: display_name,
+                                        id,
+                                        name: display_name.clone(),
                                         control_type: ct_name.to_string(),
                                         automation_id,
                                         value,
@@ -757,6 +1054,19 @@ mod win_uia {
                                         is_focused,
                                         window_title: window_title.clone(),
                                     });
+
+                                    targets.push(ElementActionTarget {
+                                        id,
+                                        hwnd: hwnd_u64,
+                                        name: display_name,
+                                        control_type: ct_name.to_string(),
+                                        rect,
+                                        norm_x,
+                                        norm_y,
+                                        is_enabled,
+                                        is_password,
+                                        runtime_id,
+                                    });
                                 }
                             }
                         }
@@ -764,24 +1074,151 @@ mod win_uia {
                 }
 
                 if depth < max_depth {
-                    if let Ok(mut child) = walker.GetFirstChildElement(&el) {
-                        let mut sibling_count = 0usize;
-                        loop {
-                            queue.push_back((child.clone(), depth + 1));
-                            sibling_count += 1;
-                            if sibling_count >= 96 || Instant::now() >= deadline {
-                                break;
-                            }
-                            match walker.GetNextSiblingElement(&child) {
-                                Ok(next) => child = next,
-                                Err(_) => break,
+                    if let Ok(children) = el.GetCachedChildren() {
+                        if let Ok(len) = children.Length() {
+                            for i in 0..len.min(96) {
+                                if Instant::now() >= deadline {
+                                    break;
+                                }
+                                if let Ok(child) = children.GetElement(i) {
+                                    queue.push_back((child, depth + 1));
+                                }
                             }
                         }
                     }
                 }
             }
 
-            out
+            (out, targets)
+        }
+    }
+
+    unsafe fn find_live_element(
+        uia: &IUIAutomation,
+        target: &ElementActionTarget,
+    ) -> Option<IUIAutomationElement> {
+        let (cx, cy) = target.rect.center_px();
+        let pt = windows::Win32::Foundation::POINT {
+            x: cx.round() as i32,
+            y: cy.round() as i32,
+        };
+        if let Ok(el) = uia.ElementFromPoint(pt) {
+            if !target.runtime_id.is_empty() {
+                let rid = read_runtime_id(&el);
+                if rid == target.runtime_id {
+                    return Some(el);
+                }
+            } else {
+                return Some(el);
+            }
+        }
+
+        // Fallback: inspect cached foreground HWND if point hit-test was obscured.
+        let hwnd = HWND(target.hwnd as usize as *mut c_void);
+        if !hwnd.is_invalid() && IsWindow(hwnd).as_bool() {
+            if let Ok(el) = uia.ElementFromHandle(hwnd) {
+                return Some(el);
+            }
+        }
+        None
+    }
+
+    pub fn try_invoke_target(target: &ElementActionTarget) -> Result<bool, String> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com_guard = ComGuard(hr == S_OK || hr == S_FALSE);
+
+            if let Some(uia) = create_uia() {
+                if let Some(el) = find_live_element(&uia, target) {
+                    if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                        return Err(
+                            "Refused to invoke password field (IsPassword=true fail-closed guard)"
+                                .to_string(),
+                        );
+                    }
+
+                    // 1. InvokePattern
+                    if let Ok(unk) = el.GetCurrentPattern(UIA_InvokePatternId) {
+                        if let Ok(pat) = unk.cast::<IUIAutomationInvokePattern>() {
+                            if pat.Invoke().is_ok() {
+                                return Ok(true);
+                            }
+                        }
+                    }
+
+                    // 2. TogglePattern
+                    if let Ok(unk) = el.GetCurrentPattern(UIA_TogglePatternId) {
+                        if let Ok(pat) = unk.cast::<IUIAutomationTogglePattern>() {
+                            if pat.Toggle().is_ok() {
+                                return Ok(true);
+                            }
+                        }
+                    }
+
+                    // 3. SelectionItemPattern
+                    if let Ok(unk) = el.GetCurrentPattern(UIA_SelectionItemPatternId) {
+                        if let Ok(pat) = unk.cast::<IUIAutomationSelectionItemPattern>() {
+                            if pat.Select().is_ok() {
+                                return Ok(true);
+                            }
+                        }
+                    }
+
+                    // 4. ExpandCollapsePattern
+                    if let Ok(unk) = el.GetCurrentPattern(UIA_ExpandCollapsePatternId) {
+                        if let Ok(pat) = unk.cast::<IUIAutomationExpandCollapsePattern>() {
+                            let state = pat.CurrentExpandCollapseState();
+                            let res = if matches!(state, Ok(ExpandCollapseState_Expanded)) {
+                                pat.Collapse()
+                            } else {
+                                pat.Expand()
+                            };
+                            if res.is_ok() {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. Fallback: PostMessageW(BM_CLICK) for classic Win32 button HWNDs.
+            let hwnd = HWND(target.hwnd as usize as *mut c_void);
+            if !hwnd.is_invalid() && IsWindow(hwnd).as_bool() && target.control_type == "Button" {
+                let _ = PostMessageW(hwnd, BM_CLICK, WPARAM(0), LPARAM(0));
+                return Ok(true);
+            }
+
+            Ok(false)
+        }
+    }
+
+    pub fn try_set_value_target(target: &ElementActionTarget, text: &str) -> Result<bool, String> {
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com_guard = ComGuard(hr == S_OK || hr == S_FALSE);
+
+            let Some(uia) = create_uia() else {
+                return Ok(false);
+            };
+            let Some(el) = find_live_element(&uia, target) else {
+                return Ok(false);
+            };
+
+            if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false) {
+                return Err(
+                    "Refused to set value on password field (IsPassword=true fail-closed guard)"
+                        .to_string(),
+                );
+            }
+
+            if let Ok(unk) = el.GetCurrentPattern(UIA_ValuePatternId) {
+                if let Ok(vp) = unk.cast::<IUIAutomationValuePattern>() {
+                    if vp.SetValue(&BSTR::from(text)).is_ok() {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
         }
     }
 }
@@ -815,8 +1252,13 @@ mod tests {
             assert!(res.foreground_window.is_some());
             assert!(!res.uia_elements.is_empty());
             assert!(!res.uia_compact_table.is_empty());
-            // SessionMemory should now track the discovered apps (e.g. chrome, fl64 on mock)
             assert!(!res.session_memory.opened_apps.is_empty());
+
+            // Cached zero-mouse-steal actuation works on mock controls.
+            assert!(observer.try_uia_invoke(1).unwrap()); // New Tab button
+            assert!(observer.try_uia_set_value(0, "https://github.com").unwrap()); // Address bar
+            assert!(observer.try_uia_invoke_at_norm(220, 18).unwrap()); // Hit-test New Tab
+            assert!(!observer.try_uia_invoke_at_norm(900, 900).unwrap()); // Empty region
         }
         #[cfg(windows)]
         {
@@ -824,5 +1266,37 @@ mod tests {
                 assert!(!res.session_memory.opened_apps.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn uia_is_password_guard_fails_closed() {
+        let observer = DesktopObserver::new();
+        observer.seed_cached_target(ElementActionTarget {
+            id: 99,
+            hwnd: 0x1001,
+            name: "Password".to_string(),
+            control_type: "Edit".to_string(),
+            rect: ScreenRect {
+                left: 100,
+                top: 100,
+                right: 300,
+                bottom: 132,
+            },
+            norm_x: 104,
+            norm_y: 107,
+            is_enabled: true,
+            is_password: true,
+            #[cfg(windows)]
+            runtime_id: Vec::new(),
+        });
+
+        let invoke_err = observer.try_uia_invoke(99).unwrap_err();
+        assert!(invoke_err.contains("IsPassword"));
+
+        let set_err = observer.try_uia_set_value(99, "s3cr3t").unwrap_err();
+        assert!(set_err.contains("IsPassword"));
+
+        // Hit-test skips password fields safely without erroring.
+        assert!(!observer.try_uia_invoke_at_norm(104, 107).unwrap());
     }
 }

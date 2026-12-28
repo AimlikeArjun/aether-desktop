@@ -9,8 +9,9 @@
 //! physical `SendInput` arbitration and parallel non-GUI `FlBeat`/`FlMidi`/`Wait` lanes) and
 //! [`ipc_client_call`] + [`ensure_daemon_running`] for `Aether.exe --mcp` auto-waking the GUI daemon.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -18,7 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+use crate::config::ConfigStore;
 use crate::fl_studio::FlStudioEngine;
+use crate::instant::{try_route_instant, InstantRoute};
 use crate::mcp::McpBackend;
 use crate::memory::SessionMemory;
 use crate::physics::SharedPhysics;
@@ -29,15 +32,23 @@ use crate::platform::{
 use crate::protocol::{
     norm_to_px, CursorLane, CursorRole, CursorState, DaemonStatus, FlBeatRequest, FlBeatResult,
     FocusOrOpenRequest, IpcCommand, IpcRequestEnvelope, IpcResponse, IpcResponseEnvelope,
-    LaneRunResult, ObserveRequest, PaceMode, SwarmAction, SwarmRunRequest, SwarmRunResult,
-    AETHER_VERSION, MAX_CURSORS,
+    LaneRunResult, ObserveRequest, OperatingMode, PaceMode, PromptRouteKind, PromptSubmitRequest,
+    PromptSubmitResult, SwarmAction, SwarmRunRequest, SwarmRunResult, UiElement, AETHER_VERSION,
+    MAX_CURSORS,
 };
+use crate::voice::VoiceEngine;
 
 /// Default loopback-only IPC & Streamable HTTP MCP address (`127.0.0.1:47821`).
 pub const LOCAL_IPC_ADDR: &str = "127.0.0.1:47821";
 
 /// Maximum concurrent cursor lanes accepted in a single swarm wave (`1..=8`).
 pub const MAX_SWARM_LANES: usize = 8;
+
+/// Maximum queued Prompt Bar / Live Voice prompts retained for Antigravity MCP pickup.
+const MAX_PENDING_PROMPTS: usize = 32;
+
+/// Maximum normalized-grid radius for `Burst`/`Team` zero-mouse-steal UIA `TypeText` hit-testing.
+const UIA_TYPE_HIT_TEST_RADIUS_NORM: i32 = 32;
 
 /// Maximum allowed HTTP header block size (64 KiB).
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -67,6 +78,10 @@ pub fn ipc_addr() -> String {
 pub struct AppState {
     pub started_at: Instant,
     pub ipc_addr: String,
+    pub config: ConfigStore,
+    pub voice: VoiceEngine,
+    pub pending_prompts: Arc<Mutex<VecDeque<PromptSubmitRequest>>>,
+    pub cached_uia: Arc<Mutex<Vec<UiElement>>>,
     pub physics: SharedPhysics,
     pub memory: SessionMemory,
     pub kill_switch: Arc<KillSwitch>,
@@ -80,11 +95,12 @@ pub struct AppState {
 impl AppState {
     /// Build a live [`DaemonStatus`] telemetry snapshot for `GET /health` and `aether_status`.
     pub fn daemon_status(&self) -> DaemonStatus {
-        let (active_cursors, has_active_motion, pace, cursors) = {
+        let (active_cursors, has_active_motion, mode, pace, cursors) = {
             let eng = self.physics.lock().unwrap_or_else(|e| e.into_inner());
             (
                 eng.active_cursor_count(),
                 eng.has_active_motion(),
+                eng.mode(),
                 eng.pace(),
                 eng.snapshot_cursors(),
             )
@@ -100,6 +116,7 @@ impl AppState {
             dock_visible: self.glass.is_dock_visible(),
             active_cursors,
             has_active_motion,
+            mode,
             pace,
             kill_switch_count: self.kill_switch.trigger_count(),
             kill_switch_tripped: self.kill_switch.is_tripped(),
@@ -111,13 +128,61 @@ impl AppState {
         }
     }
 
+    /// Queue a Prompt Bar / Live Voice request for Antigravity MCP pickup and return its ID.
+    pub fn enqueue_pending_prompt(&self, req: PromptSubmitRequest) -> String {
+        let mut queue = self
+            .pending_prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if queue.len() >= MAX_PENDING_PROMPTS {
+            queue.pop_front();
+        }
+        queue.push_back(req);
+        format!("prompt-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    /// Non-destructively snapshot queued Prompt Bar / Live Voice prompts.
+    pub fn peek_pending_prompts(&self) -> Vec<PromptSubmitRequest> {
+        self.pending_prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Drain all queued Prompt Bar / Live Voice prompts.
+    pub fn drain_pending_prompts(&self) -> Vec<PromptSubmitRequest> {
+        self.pending_prompts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
+    /// Replace the cached UIA element list from the latest `ObserveResult`.
+    pub fn update_cached_uia(&self, elements: Vec<UiElement>) {
+        let mut guard = self.cached_uia.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = elements;
+    }
+
+    /// Clone the most recently observed UIA elements for `<10ms` instant routing & `Burst`/`Team` hits.
+    pub fn snapshot_cached_uia(&self) -> Vec<UiElement> {
+        self.cached_uia
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     /// Execute an immediate `<1ms` emergency stop: trip kill switch, release held input modifiers,
-    /// snap all cursors back to the right-side dock, and hide the fullscreen overlay.
+    /// clear thinking shimmer & voice RMS, snap all cursors back to the right-side dock, and hide overlay.
     pub fn emergency_stop(&self, reason: &str) {
         self.kill_switch.trip();
         self.arbiter.release_all_modifiers_sync();
         {
             let mut eng = self.physics.lock().unwrap_or_else(|e| e.into_inner());
+            eng.set_listening_rms(0.0);
+            eng.set_thinking_shimmer(false);
             eng.recall_all_to_dock();
         }
         self.glass.hide_overlay_now();
@@ -126,8 +191,9 @@ impl AppState {
             .record_action(format!("stop ({reason})"), true);
     }
 
-    /// Signal the daemon shutdown channel and stop the native Win32 glass/dock loop.
+    /// Signal the daemon shutdown channel and stop voice, hooks, and the native Win32 glass/dock loop.
     pub fn request_shutdown(&self) {
+        self.voice.shutdown();
         let _ = self.shutdown_tx.send(true);
         self.kill_switch.shutdown();
         self.glass.shutdown();
@@ -138,6 +204,10 @@ impl AppState {
 impl McpBackend for AppState {
     async fn execute_ipc(&self, cmd: IpcCommand) -> Result<IpcResponse, String> {
         Ok(dispatch_ipc_command(self, cmd).await)
+    }
+
+    async fn peek_pending_prompts(&self) -> Vec<PromptSubmitRequest> {
+        self.peek_pending_prompts()
     }
 }
 
@@ -160,18 +230,20 @@ impl SwarmExecutor {
         let started = Instant::now();
         state.kill_switch.reset_for_run();
 
-        let lanes: Vec<CursorLane> = if !req.lanes.is_empty() {
-            req.lanes.iter().take(MAX_SWARM_LANES).cloned().collect()
-        } else {
-            req.resolved_lanes()
-        };
+        let effective_mode = req.mode;
+        let lanes: Vec<CursorLane> = req.resolved_lanes_for_mode();
 
-        // Sync screen metrics, pace, and any staged Coach annotations into PhysicsEngine.
+        // Sync screen metrics, operating mode, pace override, and staged Coach annotations.
         let (screen_w, screen_h, _dpi) = state.arbiter.screen_metrics();
         {
             let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
             eng.set_screen_size(screen_w, screen_h);
-            eng.set_pace(req.pace);
+            eng.set_thinking_shimmer(false);
+            if req.pace == PaceMode::Smooth {
+                eng.set_pace(PaceMode::Smooth);
+            } else {
+                eng.set_mode(effective_mode);
+            }
             for mark in &req.annotations {
                 eng.add_annotation(mark.clone());
             }
@@ -196,6 +268,8 @@ impl SwarmExecutor {
 
         let lanes_used = lanes.len();
         let pace = req.pace;
+        let cached_uia = state.snapshot_cached_uia();
+        let allow_uia_fast_path = matches!(effective_mode, OperatingMode::Burst | OperatingMode::Team);
         let mut handles = Vec::with_capacity(lanes_used);
 
         for (lane_idx, lane) in lanes.into_iter().enumerate() {
@@ -206,12 +280,16 @@ impl SwarmExecutor {
             let observer = state.observer.clone();
             let glass = state.glass.clone();
             let fl = state.fl.clone();
+            let lane_uia = cached_uia.clone();
 
             handles.push(tokio::spawn(async move {
                 execute_single_lane(
                     lane_idx,
                     lane,
+                    effective_mode,
                     pace,
+                    allow_uia_fast_path,
+                    lane_uia,
                     screen_w,
                     screen_h,
                     physics,
@@ -297,106 +375,16 @@ impl SwarmExecutor {
         result
     }
 
-    /// Run a snappy visual-only 1.5s 5-cursor Higgsfield physics burst out of the right-side
-    /// dock and straight back in so users can verify 120fps Liquid Glass & click-through instantly.
+    /// Graceful legacy no-op for `test_burst` IPC callers (v4.0 removed the dock `Test Burst` button).
     pub async fn run_test_burst(state: &AppState) -> SwarmRunResult {
-        let started = Instant::now();
-        state.kill_switch.reset_for_run();
-        let (screen_w, screen_h, _) = state.arbiter.screen_metrics();
-        let names = ["Navigator", "Worker 2", "Drums", "Mixer", "Auditor"];
-        let roles = [
-            CursorRole::Navigator,
-            CursorRole::Worker,
-            CursorRole::Specialist,
-            CursorRole::Specialist,
-            CursorRole::Auditor,
-        ];
-        let targets = [
-            (280.0_f32, 260.0_f32),
-            (620.0_f32, 240.0_f32),
-            (460.0_f32, 500.0_f32),
-            (260.0_f32, 700.0_f32),
-            (680.0_f32, 680.0_f32),
-        ];
-
-        {
-            let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
-            eng.set_screen_size(screen_w, screen_h);
-            eng.set_pace(PaceMode::Insane);
-            for (slot, &(nx, ny)) in targets.iter().enumerate() {
-                let (px, py) = norm_to_px(nx, ny, screen_w, screen_h);
-                eng.launch_cursor(
-                    slot,
-                    px,
-                    py,
-                    roles[slot],
-                    Some(names[slot]),
-                    None,
-                    Some("Higgsfield Test"),
-                );
-            }
-        }
-        state.glass.wake();
-
-        let killed = sleep_with_kill_check(260, &state.kill_switch).await;
-        if !killed {
-            // Emit synchronized visual shockwaves + second glide hop
-            {
-                let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
-                for (slot, &(nx, ny)) in targets.iter().enumerate() {
-                    let (px, py) = norm_to_px(nx, ny, screen_w, screen_h);
-                    eng.trigger_click(slot, Some((px, py)), Some("Pulse"));
-                }
-            }
-            state.glass.wake();
-
-            let killed2 = sleep_with_kill_check(260, &state.kill_switch).await;
-            if !killed2 {
-                {
-                    let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
-                    for (slot, &(nx, ny)) in targets.iter().enumerate() {
-                        let (px, py) = norm_to_px(
-                            (nx + 120.0).min(880.0),
-                            (ny - 60.0).max(120.0),
-                            screen_w,
-                            screen_h,
-                        );
-                        eng.move_cursor_to(slot, px, py, Some("Glide"));
-                    }
-                }
-                state.glass.wake();
-                let _ = sleep_with_kill_check(340, &state.kill_switch).await;
-            }
-        }
-
-        {
-            let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
-            eng.recall_all_to_dock();
-        }
-        state.glass.wake();
-
-        let was_killed = state.kill_switch.is_tripped();
         SwarmRunResult {
-            ok: !was_killed,
-            pace: PaceMode::Insane,
-            lanes_used: targets.len(),
-            total_actions_executed: targets.len() * 2,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            killed_by_user: was_killed,
-            lane_results: targets
-                .iter()
-                .enumerate()
-                .map(|(slot, _)| LaneRunResult {
-                    slot,
-                    name: names[slot].to_string(),
-                    role: roles[slot],
-                    actions_completed: 2,
-                    actions_total: 2,
-                    ok: !was_killed,
-                    logs: vec!["Visual burst complete".to_string()],
-                    error: None,
-                })
-                .collect(),
+            ok: true,
+            pace: state.physics.lock().unwrap_or_else(|e| e.into_inner()).pace(),
+            lanes_used: 0,
+            total_actions_executed: 0,
+            elapsed_ms: 0,
+            killed_by_user: false,
+            lane_results: Vec::new(),
             fl_beat_results: Vec::new(),
             error: None,
         }
@@ -407,7 +395,10 @@ impl SwarmExecutor {
 async fn execute_single_lane(
     lane_idx: usize,
     lane: CursorLane,
+    effective_mode: OperatingMode,
     pace: PaceMode,
+    allow_uia_fast_path: bool,
+    cached_uia: Vec<UiElement>,
     screen_w: u32,
     screen_h: u32,
     physics: SharedPhysics,
@@ -419,7 +410,11 @@ async fn execute_single_lane(
     fl: FlStudioEngine,
 ) -> (LaneRunResult, Vec<FlBeatResult>, bool) {
     let reported_slot = lane.slot.unwrap_or(lane_idx);
-    let visual_slot = reported_slot % MAX_CURSORS;
+    let visual_slot = if effective_mode == OperatingMode::Skydive {
+        0
+    } else {
+        reported_slot % MAX_CURSORS
+    };
     let role = lane.role;
     let name = lane
         .name
@@ -493,6 +488,22 @@ async fn execute_single_lane(
                     break;
                 }
                 trigger_visual_click(&physics, &glass, visual_slot, Some((px, py)), &caption);
+                if allow_uia_fast_path && !*raw_px {
+                    let nx = x.clamp(0.0, 999.0).round() as u16;
+                    let ny = y.clamp(0.0, 999.0).round() as u16;
+                    if let Ok(true) = observer.try_uia_invoke_at_norm(nx, ny) {
+                        actions_completed += 1;
+                        logs.push(format!("uia_invoke ({nx},{ny})"));
+                        let delay_ms = pace.inter_action_delay_ms();
+                        if delay_ms > 0 && actions_completed < actions_total {
+                            if sleep_with_kill_check(delay_ms, &kill_switch).await {
+                                killed = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 arbiter
                     .click_px(px, py, MouseButton::Left, pace.click_hold_ms())
                     .await
@@ -633,6 +644,27 @@ async fn execute_single_lane(
                         break;
                     }
                     trigger_visual_click(&physics, &glass, visual_slot, Some((px, py)), &caption);
+                    if allow_uia_fast_path && !*raw_px && !*press_enter && !*clear_first {
+                        let nx = tx.clamp(0.0, 999.0).round() as u16;
+                        let ny = ty.clamp(0.0, 999.0).round() as u16;
+                        if let Some(el_id) = find_cached_editable_element(&cached_uia, nx, ny) {
+                            if let Ok(true) = observer.try_uia_set_value(el_id, text) {
+                                actions_completed += 1;
+                                logs.push(format!(
+                                    "uia_set_value id={el_id} ({} chars)",
+                                    text.chars().count()
+                                ));
+                                let delay_ms = pace.inter_action_delay_ms();
+                                if delay_ms > 0 && actions_completed < actions_total {
+                                    if sleep_with_kill_check(delay_ms, &kill_switch).await {
+                                        killed = true;
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     if let Err(e) = arbiter
                         .click_px(px, py, MouseButton::Left, pace.click_hold_ms())
                         .await
@@ -854,6 +886,33 @@ async fn execute_single_lane(
     (lane_res, fl_beats, killed)
 }
 
+fn find_cached_editable_element(elements: &[UiElement], norm_x: u16, norm_y: u16) -> Option<usize> {
+    let nx = norm_x as i32;
+    let ny = norm_y as i32;
+    let radius_sq = UIA_TYPE_HIT_TEST_RADIUS_NORM * UIA_TYPE_HIT_TEST_RADIUS_NORM;
+    elements
+        .iter()
+        .filter(|el| {
+            el.is_enabled
+                && matches!(
+                    el.control_type.as_str(),
+                    "Edit" | "ComboBox" | "Document"
+                )
+        })
+        .filter_map(|el| {
+            let dx = el.norm_x as i32 - nx;
+            let dy = el.norm_y as i32 - ny;
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq <= radius_sq {
+                Some((dist_sq, el.id))
+            } else {
+                None
+            }
+        })
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, id)| id)
+}
+
 #[inline]
 fn resolve_coords(x: f32, y: f32, raw_px: bool, screen_w: u32, screen_h: u32) -> (f32, f32) {
     if raw_px {
@@ -879,7 +938,7 @@ async fn animate_cursor_to(
     pace: PaceMode,
 ) -> bool {
     let settle_ms = if !*launched {
-        {
+        let wait_ms = {
             let mut eng = physics.lock().unwrap_or_else(|e| e.into_inner());
             eng.launch_cursor(
                 visual_slot,
@@ -890,10 +949,11 @@ async fn animate_cursor_to(
                 color_hex,
                 Some(caption),
             );
-        }
+            eng.recommended_launch_wait_ms(visual_slot)
+        };
         *launched = true;
         glass.wake();
-        (pace.launch_duration_s() * 1000.0).round() as u64
+        wait_ms
     } else {
         {
             let mut eng = physics.lock().unwrap_or_else(|e| e.into_inner());
@@ -972,7 +1032,12 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
             let fl_status = state.fl.get_status();
             state.memory.sync_fl_status(&fl_status);
             match state.observer.observe(&req, &state.memory, Some(fl_status)) {
-                Ok(obs) => IpcResponse::Observe(Box::new(obs)),
+                Ok(obs) => {
+                    if req.include_uia {
+                        state.update_cached_uia(obs.uia_elements.clone());
+                    }
+                    IpcResponse::Observe(Box::new(obs))
+                }
                 Err(err) => IpcResponse::Error {
                     code: "OBSERVE_FAILED".to_string(),
                     message: err,
@@ -1061,6 +1126,76 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
             }
         }
 
+        IpcCommand::SetMode { mode } => {
+            if let Err(err) = state.config.set_mode(mode) {
+                tracing::warn!("Failed persisting mode {mode:?}: {err}");
+            }
+            {
+                let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
+                eng.set_mode(mode);
+            }
+            state.glass.set_mode_visual(mode);
+            state.glass.wake();
+            IpcResponse::ModeChanged { mode }
+        }
+
+        IpcCommand::SubmitPrompt(req) => {
+            IpcResponse::PromptSubmitted(handle_submit_prompt(state, req).await)
+        }
+
+        IpcCommand::TogglePromptBar => {
+            let _ = state.config.toggle_prompt_bar_visible();
+            state.glass.toggle_prompt_bar();
+            IpcResponse::Ack {
+                message: "Toggled movable Liquid Glass Prompt Bar".to_string(),
+            }
+        }
+
+        IpcCommand::ToggleDrawer => {
+            state.glass.toggle_drawer();
+            IpcResponse::Ack {
+                message: "Toggled Quick Tasks Drawer".to_string(),
+            }
+        }
+
+        IpcCommand::AddCustomTask(task) => match state.config.add_custom_task(task) {
+            Ok(tasks) => {
+                state.glass.wake();
+                IpcResponse::QuickTasks { tasks }
+            }
+            Err(err) => IpcResponse::Error {
+                code: "INVALID_CUSTOM_TASK".to_string(),
+                message: err,
+            },
+        },
+
+        IpcCommand::RemoveCustomTask { id } => match state.config.remove_custom_task(&id) {
+            Ok(_) => {
+                state.glass.wake();
+                IpcResponse::QuickTasks {
+                    tasks: state.config.all_quick_tasks(),
+                }
+            }
+            Err(err) => IpcResponse::Error {
+                code: "REMOVE_TASK_FAILED".to_string(),
+                message: err,
+            },
+        },
+
+        IpcCommand::ListQuickTasks => IpcResponse::QuickTasks {
+            tasks: state.config.all_quick_tasks(),
+        },
+
+        IpcCommand::ToggleVoice => {
+            let voice_state = state.voice.toggle_listening();
+            state.glass.set_voice_state(voice_state.clone());
+            state.glass.wake();
+            IpcResponse::Voice {
+                state: voice_state,
+                voice_enabled: state.config.voice_enabled(),
+            }
+        }
+
         IpcCommand::EmergencyStop => {
             state.emergency_stop("ipc");
             IpcResponse::Ack {
@@ -1075,6 +1210,290 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
                 message: "Aether daemon shutting down".to_string(),
             }
         }
+    }
+}
+
+/// `<10ms` instant prompt & voice command router:
+/// 1. Explicit `quick_task_id` (`resolve_url` -> immediate `FocusOrOpen`, or `resolve_prompt` -> queue).
+/// 2. `instant::try_route_instant` (`EmergencyStop`, `FocusOrOpen`, direct UIA invoke + Skydive swoop, or actions).
+/// 3. Otherwise sets `thinking_shimmer = true` and queues for Antigravity MCP pickup.
+async fn handle_submit_prompt(state: &AppState, req: PromptSubmitRequest) -> PromptSubmitResult {
+    let started = Instant::now();
+    let active_mode = req.mode.unwrap_or_else(|| state.config.mode());
+    let trimmed = req.text.trim().to_string();
+
+    // 1. Explicit Quick Drawer task resolution
+    if let Some(ref task_id) = req.quick_task_id {
+        if let Some(task) = state
+            .config
+            .all_quick_tasks()
+            .into_iter()
+            .find(|t| t.id.eq_ignore_ascii_case(task_id))
+        {
+            if let Some(resolved_url) = task.resolve_url(&trimmed) {
+                let app = task
+                    .app_name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "chrome".to_string());
+                let f_req = FocusOrOpenRequest {
+                    app,
+                    title_hint: None,
+                    url: Some(resolved_url.clone()),
+                    args: Vec::new(),
+                    launch_if_missing: true,
+                };
+                return match WindowController::focus_or_open(
+                    &f_req,
+                    &state.memory,
+                    &state.observer,
+                    &state.arbiter,
+                )
+                .await
+                {
+                    Ok(res) if res.ok => PromptSubmitResult {
+                        ok: true,
+                        route: PromptRouteKind::InstantLocal,
+                        mode: active_mode,
+                        handled_instantly: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: format!("{} -> {resolved_url}", task.title),
+                        queued_prompt_id: None,
+                        error: None,
+                    },
+                    Ok(res) => PromptSubmitResult {
+                        ok: false,
+                        route: PromptRouteKind::InstantLocal,
+                        mode: active_mode,
+                        handled_instantly: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: format!("Failed opening {}", task.title),
+                        queued_prompt_id: None,
+                        error: res.error,
+                    },
+                    Err(err) => PromptSubmitResult {
+                        ok: false,
+                        route: PromptRouteKind::InstantLocal,
+                        mode: active_mode,
+                        handled_instantly: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: format!("Failed opening {}", task.title),
+                        queued_prompt_id: None,
+                        error: Some(err),
+                    },
+                };
+            }
+            if let Some(expanded) = task.resolve_prompt(&trimmed) {
+                let queued = PromptSubmitRequest {
+                    text: expanded.clone(),
+                    mode: Some(active_mode),
+                    quick_task_id: None,
+                    from_voice: req.from_voice,
+                };
+                let qid = state.enqueue_pending_prompt(queued);
+                {
+                    let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
+                    eng.set_thinking_shimmer(true);
+                }
+                state.glass.wake();
+                return PromptSubmitResult {
+                    ok: true,
+                    route: PromptRouteKind::QueuedForBrain,
+                    mode: active_mode,
+                    handled_instantly: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    summary: format!("Queued '{}' for Antigravity", expanded),
+                    queued_prompt_id: Some(qid),
+                    error: None,
+                };
+            }
+        }
+    }
+
+    // 2. Zero-token `<10ms` Instant Command Router
+    let cached_uia = state.snapshot_cached_uia();
+    let custom_tasks = state.config.custom_tasks();
+    if let Some(route) = try_route_instant(&trimmed, &cached_uia, &state.memory, &custom_tasks) {
+        match route {
+            InstantRoute::EmergencyStop { reason } => {
+                state.emergency_stop(&reason);
+                return PromptSubmitResult {
+                    ok: true,
+                    route: PromptRouteKind::EmergencyStop,
+                    mode: active_mode,
+                    handled_instantly: true,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    summary: format!("Emergency stop ({reason})"),
+                    queued_prompt_id: None,
+                    error: None,
+                };
+            }
+
+            InstantRoute::FocusOrOpen(f_req) => {
+                let desc = match f_req.url.as_deref() {
+                    Some(u) => format!("Open {} -> {u}", f_req.app),
+                    None => format!("Focus or open {}", f_req.app),
+                };
+                return match WindowController::focus_or_open(
+                    &f_req,
+                    &state.memory,
+                    &state.observer,
+                    &state.arbiter,
+                )
+                .await
+                {
+                    Ok(res) if res.ok => PromptSubmitResult {
+                        ok: true,
+                        route: PromptRouteKind::InstantLocal,
+                        mode: active_mode,
+                        handled_instantly: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: desc,
+                        queued_prompt_id: None,
+                        error: None,
+                    },
+                    Ok(res) => PromptSubmitResult {
+                        ok: false,
+                        route: PromptRouteKind::InstantLocal,
+                        mode: active_mode,
+                        handled_instantly: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: desc,
+                        queued_prompt_id: None,
+                        error: res.error,
+                    },
+                    Err(err) => PromptSubmitResult {
+                        ok: false,
+                        route: PromptRouteKind::InstantLocal,
+                        mode: active_mode,
+                        handled_instantly: true,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: desc,
+                        queued_prompt_id: None,
+                        error: Some(err),
+                    },
+                };
+            }
+
+            InstantRoute::Actions {
+                actions,
+                summary,
+                uia_element_id,
+            } => {
+                // Fast-path: zero-mouse-steal UIA invoke + concurrent 75ms Skydive swoop & ripple!
+                if let Some(el_id) = uia_element_id {
+                    if let Ok(true) = state.observer.try_uia_invoke(el_id) {
+                        if let Some(el) = cached_uia.iter().find(|e| e.id == el_id) {
+                            let (screen_w, screen_h, _) = state.arbiter.screen_metrics();
+                            let (px, py) =
+                                norm_to_px(el.norm_x as f32, el.norm_y as f32, screen_w, screen_h);
+                            {
+                                let mut eng =
+                                    state.physics.lock().unwrap_or_else(|e| e.into_inner());
+                                eng.set_mode(OperatingMode::Skydive);
+                                eng.launch_cursor(
+                                    0,
+                                    px,
+                                    py,
+                                    CursorRole::Navigator,
+                                    Some("Skydive"),
+                                    None,
+                                    Some(&summary),
+                                );
+                                eng.trigger_click(0, Some((px, py)), Some(&summary));
+                                eng.return_cursor_to_dock(0);
+                            }
+                            state.glass.wake();
+                        }
+                        state.memory.record_action(summary.clone(), true);
+                        return PromptSubmitResult {
+                            ok: true,
+                            route: PromptRouteKind::InstantLocal,
+                            mode: active_mode,
+                            handled_instantly: true,
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                            summary,
+                            queued_prompt_id: None,
+                            error: None,
+                        };
+                    }
+                }
+
+                // Fallback: execute action sequence on Skydive slot 0
+                let swarm_req = SwarmRunRequest {
+                    mode: OperatingMode::Skydive,
+                    lanes: Vec::new(),
+                    actions,
+                    pace: PaceMode::Insane,
+                    return_to_dock: true,
+                    annotations: Vec::new(),
+                    goal_summary: Some(summary.clone()),
+                };
+                let res = SwarmExecutor::execute(state, swarm_req).await;
+                return PromptSubmitResult {
+                    ok: res.ok,
+                    route: PromptRouteKind::InstantLocal,
+                    mode: active_mode,
+                    handled_instantly: true,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    summary,
+                    queued_prompt_id: None,
+                    error: res.error,
+                };
+            }
+
+            InstantRoute::QuickTaskPrompt {
+                expanded_prompt, ..
+            } => {
+                let queued = PromptSubmitRequest {
+                    text: expanded_prompt.clone(),
+                    mode: Some(active_mode),
+                    quick_task_id: None,
+                    from_voice: req.from_voice,
+                };
+                let qid = state.enqueue_pending_prompt(queued);
+                {
+                    let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
+                    eng.set_thinking_shimmer(true);
+                }
+                state.glass.wake();
+                return PromptSubmitResult {
+                    ok: true,
+                    route: PromptRouteKind::QueuedForBrain,
+                    mode: active_mode,
+                    handled_instantly: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    summary: format!("Queued '{}' for Antigravity", expanded_prompt),
+                    queued_prompt_id: Some(qid),
+                    error: None,
+                };
+            }
+        }
+    }
+
+    // 3. Complex/agentic prompt -> enable 1.1s diagonal thinking shimmer & queue for Antigravity MCP
+    let queued = PromptSubmitRequest {
+        text: trimmed.clone(),
+        mode: Some(active_mode),
+        quick_task_id: req.quick_task_id,
+        from_voice: req.from_voice,
+    };
+    let qid = state.enqueue_pending_prompt(queued);
+    {
+        let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
+        eng.set_thinking_shimmer(true);
+    }
+    state.glass.wake();
+
+    PromptSubmitResult {
+        ok: true,
+        route: PromptRouteKind::QueuedForBrain,
+        mode: active_mode,
+        handled_instantly: false,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        summary: format!("Queued prompt for Antigravity ({trimmed})"),
+        queued_prompt_id: Some(qid),
+        error: None,
     }
 }
 
@@ -1143,6 +1562,12 @@ async fn handle_http_connection(mut stream: TcpStream, state: Arc<AppState>) -> 
         ("GET", "/health") | ("GET", "/") => {
             let status = state.daemon_status();
             let body = serde_json::to_vec(&status).unwrap_or_else(|_| b"{}".to_vec());
+            write_http_response(&mut stream, 200, "OK", "application/json", &body).await
+        }
+
+        ("GET", "/pending_prompts") => {
+            let prompts = state.peek_pending_prompts();
+            let body = serde_json::to_vec(&prompts).unwrap_or_else(|_| b"[]".to_vec());
             write_http_response(&mut stream, 200, "OK", "application/json", &body).await
         }
 
@@ -1473,6 +1898,15 @@ pub async fn ipc_client_call(cmd: IpcCommand) -> Result<IpcResponse, String> {
         .map_err(|e| format!("Failed parsing IpcResponse from {addr}: {e}"))
 }
 
+/// Query `GET /pending_prompts` on the local Aether daemon (`127.0.0.1:47821`).
+pub async fn ipc_client_pending_prompts() -> Result<Vec<PromptSubmitRequest>, String> {
+    let addr = ipc_addr();
+    let body = http_client_exchange(&addr, "GET", "/pending_prompts", &[], Duration::from_secs(2))
+        .await?;
+    serde_json::from_slice::<Vec<PromptSubmitRequest>>(&body)
+        .map_err(|e| format!("Failed parsing /pending_prompts JSON from {addr}: {e}"))
+}
+
 /// Ask an already-running Aether GUI daemon to toggle its right-side Liquid Glass status popover.
 pub async fn ipc_client_toggle_popover() -> Result<(), String> {
     let addr = ipc_addr();
@@ -1609,12 +2043,18 @@ mod tests {
     use crate::physics::PhysicsEngine;
 
     fn build_test_state(bind_addr: String) -> (Arc<AppState>, watch::Receiver<bool>) {
+        let config = ConfigStore::new_in_memory(crate::config::AetherConfig::default());
         let kill_switch = KillSwitch::new();
         let arbiter = PhysicalInputArbiter::new(Arc::clone(&kill_switch));
         let observer = DesktopObserver::new();
         let memory = SessionMemory::new();
         let fl = FlStudioEngine::new();
-        let physics = PhysicsEngine::shared(1920, 1080, PaceMode::Insane);
+        let physics = PhysicsEngine::shared_with_mode(1920, 1080, config.mode());
+        let voice = VoiceEngine::new(
+            config.clone(),
+            Arc::clone(&physics),
+            Arc::new(|_req| {}),
+        );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let quit_tx = shutdown_tx.clone();
         let glass = GlassEngineHandle::spawn(
@@ -1628,6 +2068,10 @@ mod tests {
         let state = Arc::new(AppState {
             started_at: Instant::now(),
             ipc_addr: bind_addr,
+            config,
+            voice,
+            pending_prompts: Arc::new(Mutex::new(VecDeque::new())),
+            cached_uia: Arc::new(Mutex::new(Vec::new())),
             physics,
             memory,
             kill_switch,
@@ -1653,6 +2097,7 @@ mod tests {
         let (state, _rx) = build_test_state("127.0.0.1:0".to_string());
 
         let req = SwarmRunRequest {
+            mode: crate::protocol::OperatingMode::Burst,
             lanes: vec![
                 CursorLane {
                     slot: Some(0),
@@ -1794,6 +2239,142 @@ mod tests {
 
         state.request_shutdown();
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn v4_ipc_commands_mode_quick_tasks_and_instant_prompt_routing() {
+        let (state, _rx) = build_test_state("127.0.0.1:0".to_string());
+
+        // 1. SetMode persists in ConfigStore and updates PhysicsEngine
+        match dispatch_ipc_command(
+            &state,
+            IpcCommand::SetMode {
+                mode: OperatingMode::Team,
+            },
+        )
+        .await
+        {
+            IpcResponse::ModeChanged { mode } => assert_eq!(mode, OperatingMode::Team),
+            other => panic!("Expected ModeChanged, got {other:?}"),
+        }
+        assert_eq!(state.config.mode(), OperatingMode::Team);
+        assert_eq!(
+            state.physics.lock().unwrap().mode(),
+            OperatingMode::Team
+        );
+
+        // 2. QuickTasks: List, Add, Remove
+        match dispatch_ipc_command(&state, IpcCommand::ListQuickTasks).await {
+            IpcResponse::QuickTasks { tasks } => assert_eq!(tasks.len(), 3),
+            other => panic!("Expected QuickTasks, got {other:?}"),
+        }
+        match dispatch_ipc_command(
+            &state,
+            IpcCommand::AddCustomTask(crate::protocol::QuickTask {
+                id: "docs-rs".to_string(),
+                title: "Docs.rs".to_string(),
+                subtitle: "Search Rust docs".to_string(),
+                icon: "custom".to_string(),
+                url: Some("https://docs.rs/releases/search?query={query}".to_string()),
+                prompt_template: None,
+                app_name: Some("chrome".to_string()),
+                builtin: false,
+            }),
+        )
+        .await
+        {
+            IpcResponse::QuickTasks { tasks } => assert_eq!(tasks.len(), 4),
+            other => panic!("Expected QuickTasks with 4 items, got {other:?}"),
+        }
+        match dispatch_ipc_command(
+            &state,
+            IpcCommand::RemoveCustomTask {
+                id: "docs-rs".to_string(),
+            },
+        )
+        .await
+        {
+            IpcResponse::QuickTasks { tasks } => assert_eq!(tasks.len(), 3),
+            other => panic!("Expected QuickTasks with 3 items, got {other:?}"),
+        }
+
+        // 3. SubmitPrompt with quick_task_id="youtube" executes instantly locally (0 tokens)
+        match dispatch_ipc_command(
+            &state,
+            IpcCommand::SubmitPrompt(PromptSubmitRequest {
+                text: "lofi beats".to_string(),
+                mode: Some(OperatingMode::Skydive),
+                quick_task_id: Some("youtube".to_string()),
+                from_voice: false,
+            }),
+        )
+        .await
+        {
+            IpcResponse::PromptSubmitted(res) => {
+                assert!(res.ok);
+                assert!(res.handled_instantly);
+                assert_eq!(res.route, PromptRouteKind::InstantLocal);
+            }
+            other => panic!("Expected PromptSubmitted instant YouTube, got {other:?}"),
+        }
+
+        // 4. Complex prompt sets thinking_shimmer and queues in pending_prompts
+        match dispatch_ipc_command(
+            &state,
+            IpcCommand::SubmitPrompt(PromptSubmitRequest {
+                text: "compare the pricing tables across the three open tabs".to_string(),
+                mode: Some(OperatingMode::Team),
+                quick_task_id: None,
+                from_voice: true,
+            }),
+        )
+        .await
+        {
+            IpcResponse::PromptSubmitted(res) => {
+                assert!(res.ok);
+                assert!(!res.handled_instantly);
+                assert_eq!(res.route, PromptRouteKind::QueuedForBrain);
+                assert!(res.queued_prompt_id.is_some());
+            }
+            other => panic!("Expected QueuedForBrain, got {other:?}"),
+        }
+        assert!(state.physics.lock().unwrap().thinking_shimmer());
+        assert_eq!(state.peek_pending_prompts().len(), 1);
+
+        // 5. Multilingual stop command clears thinking_shimmer & docks immediately
+        match dispatch_ipc_command(
+            &state,
+            IpcCommand::SubmitPrompt(PromptSubmitRequest {
+                text: "ruk jao".to_string(),
+                mode: None,
+                quick_task_id: None,
+                from_voice: true,
+            }),
+        )
+        .await
+        {
+            IpcResponse::PromptSubmitted(res) => {
+                assert!(res.ok);
+                assert!(res.handled_instantly);
+                assert_eq!(res.route, PromptRouteKind::EmergencyStop);
+            }
+            other => panic!("Expected EmergencyStop, got {other:?}"),
+        }
+        assert!(!state.physics.lock().unwrap().thinking_shimmer());
+
+        // 6. ToggleVoice flips VoiceEngine state cleanly
+        match dispatch_ipc_command(&state, IpcCommand::ToggleVoice).await {
+            IpcResponse::Voice {
+                state: v_state,
+                voice_enabled,
+            } => {
+                assert!(voice_enabled);
+                assert!(v_state.is_listening());
+            }
+            other => panic!("Expected Voice listening, got {other:?}"),
+        }
+
+        state.request_shutdown();
     }
 }
 

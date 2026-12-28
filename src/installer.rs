@@ -1,4 +1,4 @@
-//! 1-Click Antigravity Connector & Embedded Skill Installer for Aether v3.0.
+//! 1-Click Antigravity Connector & Embedded Skill Installer for Aether v4.0.
 //!
 //! Embeds `skill/aether-desktop/SKILL.md` directly into the `Aether.exe` binary and safely
 //! registers Aether's zero-key Stdio MCP server (`Aether.exe --mcp`) into Antigravity's
@@ -17,7 +17,7 @@ pub const EMBEDDED_SKILL_MD: &str = include_str!("../skill/aether-desktop/SKILL.
 /// Canonical MCP server key registered inside `mcp_config.json`.
 pub const AETHER_MCP_SERVER_KEY: &str = "aether";
 
-/// Summary returned after connecting Aether v3.0 to Antigravity.
+/// Summary returned after connecting Aether v4.0 to Antigravity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectReport {
     pub exe_path: PathBuf,
@@ -118,7 +118,7 @@ pub fn connect_antigravity_in_home(
 
     let preserved_servers = preserved_primary.max(preserved_secondary);
     let summary = format!(
-        "Connected Aether v3.0 MCP (`{} --mcp`) in {} config file(s) (preserved {} existing server(s)) and installed skill to {}",
+        "Connected Aether v4.0 MCP (`{} --mcp`) in {} config file(s) (preserved {} existing server(s)) and installed skill to {}",
         exe_str,
         updated_config_paths.len(),
         preserved_servers,
@@ -339,6 +339,9 @@ mod tests {
         assert_eq!(installed_skill, EMBEDDED_SKILL_MD);
         assert!(installed_skill.contains("name: aether-desktop"));
         assert!(installed_skill.contains("aether_swarm_run"));
+        assert!(installed_skill.contains("skydive"));
+        assert!(installed_skill.contains("burst"));
+        assert!(installed_skill.contains("team"));
     }
 
     #[test]

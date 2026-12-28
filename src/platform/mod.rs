@@ -1,4 +1,4 @@
-//! Native Windows 11 platform layer (`capture`, `uia`, `input`, `hooks`, `text`, `overlay`, `dock`)
+//! Native Windows 11 platform layer (`capture`, `uia`, `input`, `hooks`, `text`, `overlay`, `dock`, `prompt_bar`)
 //! with deterministic cross-platform fallbacks so `cargo test` passes on both Linux and Windows CI.
 
 pub mod capture;
@@ -6,6 +6,7 @@ pub mod dock;
 pub mod hooks;
 pub mod input;
 pub mod overlay;
+pub mod prompt_bar;
 pub mod text;
 pub mod uia;
 
@@ -31,9 +32,17 @@ pub use hooks::{
     KillSwitch, SafetyHooks, AETHER_EXTRA_INFO, DOUBLE_ESC_WINDOW_MS, PHYSICAL_MOUSE_YIELD_PX,
 };
 
-// 120fps Liquid Glass renderer, overlay, right-side dock, and bitmap/vector text (`v3-win-glass`)
-pub use dock::{render_dock_frame, DockHandle, GlassEngineHandle, RightCursorDock};
+// 120fps Adaptive Liquid Glass renderer, overlay, right-side dock, drawer, prompt bar & text
+pub use dock::{
+    render_dock_frame, render_drawer_frame, render_popover_frame, DockHandle, GlassEngineHandle,
+    RightCursorDock, UiCommand, UiCommandCallback,
+};
 pub use overlay::{
-    render_overlay_frame, rgba_to_bgra_in_place, GlassRenderer, MultiCursorOverlay,
+    render_overlay_frame, rgba_to_bgra_in_place, sample_background_tint, GlassRenderer,
+    MultiCursorOverlay,
+};
+pub use prompt_bar::{
+    clamp_prompt_bar_pos, default_prompt_bar_pos, render_prompt_bar_frame, PromptBarAction,
+    PromptBarState, PROMPT_BAR_HEIGHT, PROMPT_BAR_WIDTH,
 };
 pub use text::{draw_text, measure_text};

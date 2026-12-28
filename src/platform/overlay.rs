@@ -145,6 +145,114 @@ fn rgba_alpha(rgb: [u8; 4], alpha: f32) -> Color {
     Color::from_rgba8(rgb[0], rgb[1], rgb[2], (alpha.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
+/// Sample a raw RGBA pixel buffer to compute a lightweight adaptive Liquid Glass tint `[r, g, b, a]`.
+///
+/// Smoothly shifts frosting opacity and subtle hue bias so panels stay legible and luminous
+/// over both dark wallpapers and bright daytime windows.
+pub fn sample_background_tint(rgba_px: &[u8]) -> [u8; 4] {
+    if rgba_px.len() < 4 {
+        return [14, 16, 28, 214];
+    }
+
+    let pixel_count = rgba_px.len() / 4;
+    let stride = (pixel_count / 256).max(1);
+    let mut sum_r = 0.0_f32;
+    let mut sum_g = 0.0_f32;
+    let mut sum_b = 0.0_f32;
+    let mut count = 0.0_f32;
+
+    let mut i = 0usize;
+    while i < pixel_count {
+        let off = i * 4;
+        sum_r += rgba_px[off] as f32;
+        sum_g += rgba_px[off + 1] as f32;
+        sum_b += rgba_px[off + 2] as f32;
+        count += 1.0;
+        i += stride;
+    }
+
+    let avg_r = sum_r / count;
+    let avg_g = sum_g / count;
+    let avg_b = sum_b / count;
+    // Perceptual relative luminance in 0.0..=1.0
+    let luma = (0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b) / 255.0;
+
+    // Anchor on deep obsidian glass (#0E101C), blending a gentle 14% environmental hue bounce.
+    // Over bright backgrounds, slightly increase frosting alpha so white typography stays razor crisp.
+    let base_r = 12.0 + 18.0 * luma;
+    let base_g = 14.0 + 18.0 * luma;
+    let base_b = 26.0 + 20.0 * luma;
+
+    let r = (base_r * 0.86 + avg_r * 0.14).round().clamp(8.0, 64.0) as u8;
+    let g = (base_g * 0.86 + avg_g * 0.14).round().clamp(10.0, 68.0) as u8;
+    let b = (base_b * 0.86 + avg_b * 0.14).round().clamp(18.0, 84.0) as u8;
+    let a = (204.0 + 30.0 * luma).round().clamp(198.0, 236.0) as u8;
+
+    [r, g, b, a]
+}
+
+/// Draw a sleek diagonal specular glass shimmer band sweeping across a rounded rectangle.
+pub(crate) fn draw_diagonal_shimmer_band(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    phase: f32,
+    alpha_mul: f32,
+) {
+    let a = alpha_mul.clamp(0.0, 1.0);
+    if w <= 4.0 || h <= 4.0 || a <= 0.01 {
+        return;
+    }
+    let p = phase.clamp(0.0, 1.0);
+    // Smoothly sweep band center from just left of the pill to just right of it
+    let band_w = (w * 0.34).clamp(18.0, 110.0);
+    let slant = h * 0.65;
+    let cx = (x - band_w) + p * (w + band_w * 2.0);
+    let peak_alpha = ((p * std::f32::consts::PI).sin().max(0.0)) * 0.42 * a;
+    if peak_alpha <= 0.005 {
+        return;
+    }
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - band_w * 0.5 + slant, y);
+    pb.line_to(cx + band_w * 0.5 + slant, y);
+    pb.line_to(cx + band_w * 0.5 - slant, y + h);
+    pb.line_to(cx - band_w * 0.5 - slant, y + h);
+    pb.close();
+
+    if let Some(band) = pb.finish() {
+        let mut paint = Paint::default();
+        if let Some(grad) = LinearGradient::new(
+            Point::from_xy(cx - band_w * 0.5, y),
+            Point::from_xy(cx + band_w * 0.5, y),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(192, 132, 252, 0)),
+                GradientStop::new(0.45, Color::from_rgba8(224, 242, 254, (peak_alpha * 255.0) as u8)),
+                GradientStop::new(0.60, Color::from_rgba8(56, 189, 248, (peak_alpha * 0.85 * 255.0) as u8)),
+                GradientStop::new(1.0, Color::from_rgba8(56, 189, 248, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            paint.shader = grad;
+        } else {
+            paint.set_color(Color::from_rgba8(220, 240, 255, (peak_alpha * 255.0) as u8));
+        }
+        paint.anti_alias = true;
+        // Softly clip inside pill vertical bounds via destination intersection using a mask
+        if let Some(clip_path) = rounded_rect_path(x, y, w, h, (h * 0.5).min(16.0)) {
+            if let Some(mut mask) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) {
+                mask.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
+                pixmap.fill_path(&band, &paint, FillRule::Winding, Transform::identity(), Some(&mask));
+                return;
+            }
+        }
+        pixmap.fill_path(&band, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
 /// Draw a sleek dark obsidian frosted liquid-glass pill with `1px` specular rim + top caustic sheen.
 fn draw_obsidian_glass_pill(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, alpha_mul: f32) {
     let radius = (h * 0.5).min(12.0);
@@ -331,7 +439,37 @@ fn render_cursor_and_pill(pixmap: &mut Pixmap, cursor: &CursorVisual) {
     let xform = Transform::from_rotate(cursor.tilt_deg)
         .post_translate(cursor.x, cursor.y);
 
-    // 1. Soft multi-stage drop shadow (crisp readability over bright & dark windows)
+    // 1. Live Voice listening_rms concentric translucent rings around active cursor tip
+    if cursor.listening_rms > 0.01 {
+        let rms = cursor.listening_rms.clamp(0.0, 1.0);
+        let outer_r = 18.0 + rms * 26.0;
+        let inner_r = 11.0 + rms * 16.0;
+        stroke_circle(
+            pixmap,
+            cursor.x,
+            cursor.y,
+            outer_r,
+            2.2,
+            Color::from_rgba8(56, 189, 248, ((0.20 + 0.36 * rms) * a * 255.0) as u8),
+        );
+        stroke_circle(
+            pixmap,
+            cursor.x,
+            cursor.y,
+            inner_r,
+            1.6,
+            Color::from_rgba8(52, 211, 153, ((0.28 + 0.42 * rms) * a * 255.0) as u8),
+        );
+        fill_circle(
+            pixmap,
+            cursor.x,
+            cursor.y,
+            inner_r * 0.72,
+            Color::from_rgba8(56, 189, 248, ((0.08 + 0.14 * rms) * a * 255.0) as u8),
+        );
+    }
+
+    // 2. Soft multi-stage drop shadow (crisp readability over bright & dark windows)
     let shadow_xform = Transform::from_rotate(cursor.tilt_deg)
         .post_translate(cursor.x + 1.4, cursor.y + 2.4);
     let mut shadow_paint = Paint::default();
@@ -449,6 +587,17 @@ fn render_cursor_and_pill(pixmap: &mut Pixmap, cursor: &CursorVisual) {
     }
 
     draw_obsidian_glass_pill(pixmap, px, py, pill_w, pill_h, a);
+    if cursor.thinking_shimmer {
+        draw_diagonal_shimmer_band(
+            pixmap,
+            px,
+            py,
+            pill_w,
+            pill_h,
+            cursor.thinking_shimmer_phase,
+            a,
+        );
+    }
 
     // Glowing colored status dot inside pill
     let dot_cx = px + pad_x + 3.5;
@@ -1426,5 +1575,56 @@ mod tests {
         assert_eq!(dh, DOCK_HEIGHT);
         assert_eq!(dock_rgba.len(), (dw * dh * 4) as usize);
         assert!(count_nonzero_alpha(dock_rgba) > 1000);
+    }
+
+    #[test]
+    fn sample_background_tint_adapts_between_dark_and_bright_surfaces() {
+        let dark_bg = vec![10u8, 12, 24, 255].repeat(64);
+        let bright_bg = vec![240u8, 244, 250, 255].repeat(64);
+
+        let dark_tint = sample_background_tint(&dark_bg);
+        let bright_tint = sample_background_tint(&bright_bg);
+
+        assert!(
+            bright_tint[3] > dark_tint[3],
+            "Bright backgrounds should increase frosting alpha for readability ({bright_tint:?} vs {dark_tint:?})"
+        );
+        assert!(bright_tint[0] > dark_tint[0]);
+        assert!(bright_tint[2] > dark_tint[2]);
+
+        // Empty slice falls back safely without panicking
+        let fallback = sample_background_tint(&[]);
+        assert_eq!(fallback.len(), 4);
+    }
+
+    #[test]
+    fn overlay_renders_listening_rms_rings_and_thinking_shimmer() {
+        let mut engine = PhysicsEngine::new_with_mode(640, 480, crate::protocol::OperatingMode::Skydive);
+        engine.launch_cursor(0, 320.0, 240.0, CursorRole::Navigator, Some("Aether"), None, Some("listening"));
+        let base_frame = engine.tick(0.05);
+
+        let mut base_pm = Pixmap::new(640, 480).unwrap();
+        render_overlay_frame(&mut base_pm, &base_frame);
+
+        let mut cue_frame = base_frame.clone();
+        cue_frame.listening_rms = 0.75;
+        cue_frame.thinking_shimmer = true;
+        cue_frame.thinking_shimmer_phase = 0.5;
+        if let Some(c) = cue_frame.cursors.get_mut(0) {
+            c.listening_rms = 0.75;
+            c.thinking_shimmer = true;
+            c.thinking_shimmer_phase = 0.5;
+        }
+
+        let mut cue_pm = Pixmap::new(640, 480).unwrap();
+        render_overlay_frame(&mut cue_pm, &cue_frame);
+
+        let base_lit = count_nonzero_alpha(base_pm.data());
+        let cue_lit = count_nonzero_alpha(cue_pm.data());
+        assert!(
+            cue_lit > base_lit + 200,
+            "Expected listening_rms voice rings to add visible halo pixels ({cue_lit} vs {base_lit})"
+        );
+        assert_ne!(base_pm.data(), cue_pm.data());
     }
 }

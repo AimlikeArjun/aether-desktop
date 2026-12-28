@@ -1397,8 +1397,8 @@ fn lookup_glyph(ch: char) -> Glyph {
             "........",
             "........",
         ]),
-        // Middle dot '·' (U+00B7) & bullet '•' (U+2022)
-        '·' | '•' => glyph!(3, [
+        // Middle dot '·' (U+00B7), bullet '•' (U+2022), and circle '●' (U+25CF)
+        '·' | '•' | '●' => glyph!(3, [
             "........",
             "........",
             "........",

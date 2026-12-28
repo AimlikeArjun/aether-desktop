@@ -51,7 +51,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Aether.exe --version exited with code $LASTEXITCODE"
           }
-          if ($versionOut -notmatch "Aether\s+3\.") {
+          if ($versionOut -notmatch "Aether\s+4\.") {
             throw "Unexpected --version output: '$versionOut'"
           }
 
@@ -84,14 +84,14 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v3.0.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v4.0.0' }}
           target_commitish: ${{ github.sha }}
-          name: Aether ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v3.0.0' }} (Windows 11 Native Rust)
+          name: Aether ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v4.0.0' }} (Windows 11 Native Rust)
           make_latest: true
           body: |
-            ## Aether v3.0.0 — Windows 11 Native Rust
+            ## Aether v4.0.0 — Windows 11 Native Rust
 
-            Single standalone executable (`~5 MB`). Zero Python, zero API keys, full Antigravity memory, 120fps Liquid Glass right-side dock, Higgsfield-speed multi-cursors, and 100% click/scroll pass-through.
+            Single standalone executable. Adaptive Liquid Glass, Skydive/Burst/Team modes, Quick Drawer, movable Prompt Bar, Live Voice (`waveInOpen` + WinRT `SpeechRecognizer`), and Freefall speed upgrades (persistent DXGI, WIC JPEG, cached `IUIAutomation2`).
 
             ### Downloads
             - **`Aether.exe`** — Single standalone native Windows 11 executable.
@@ -100,7 +100,7 @@ jobs:
             ### Quickstart
             1. Download and double-click **`Aether.exe`**.
             2. Click the right-side Liquid Glass Dock and select **Connect Antigravity**.
-            3. Chat in Antigravity and watch Aether's cursors work on your desktop. Press **`Esc × 2`** anytime for instant `<1ms` emergency stop.
+            3. Chat in Antigravity or use the movable Prompt Bar / Left Quick Drawer and watch Aether's cursors work on your desktop. Press **`Esc × 2`** anytime for instant `<1ms` emergency stop.
           files: |
             dist/Aether.exe
             dist/Aether-Windows-x64.zip

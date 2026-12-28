@@ -1,0 +1,603 @@
+//! Persistent atomic configuration store for Aether v4.0 (`%APPDATA%\Aether\config.json`
+//! on Windows, `~/.config/aether/config.json` on Linux/macOS).
+//!
+//! Stores the user's selected [`OperatingMode`] (default [`OperatingMode::Skydive`]),
+//! movable Prompt Bar screen coordinates, custom Quick Drawer tasks, and zero-cost
+//! Live Voice Push-to-Talk settings.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::protocol::{builtin_quick_tasks, OperatingMode, QuickTask};
+
+/// Maximum number of user-created custom Quick Drawer tasks persisted in `config.json`.
+pub const MAX_CUSTOM_TASKS: usize = 64;
+
+/// Default Push-to-Talk shortcut matching Freefall (`Ctrl+Space`).
+pub const DEFAULT_PTT_HOTKEY: &str = "Ctrl+Space";
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_ptt_hotkey() -> String {
+    DEFAULT_PTT_HOTKEY.to_string()
+}
+
+/// Resolve the canonical OS configuration file path for Aether v4.0:
+/// - Explicit `AETHER_CONFIG_PATH` override if set and non-empty
+/// - Windows: `%APPDATA%\Aether\config.json`
+/// - Unix/macOS: `~/.config/aether/config.json`
+pub fn default_config_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("AETHER_CONFIG_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed).join("Aether").join("config.json");
+            }
+        }
+        if let Some(dir) = dirs::config_dir() {
+            return dir.join("Aether").join("config.json");
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(dir) = dirs::config_dir() {
+            return dir.join("aether").join("config.json");
+        }
+        if let Some(home) = dirs::home_dir() {
+            return home.join(".config").join("aether").join("config.json");
+        }
+    }
+
+    std::env::temp_dir().join("aether").join("config.json")
+}
+
+fn slugify_task_id(raw: &str) -> String {
+    let mut slug = String::with_capacity(raw.len());
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        format!("task-{}", &Uuid::new_v4().simple().to_string()[..8])
+    } else {
+        trimmed.chars().take(40).collect()
+    }
+}
+
+fn is_builtin_task_id(id: &str) -> bool {
+    matches!(
+        id.trim().to_ascii_lowercase().as_str(),
+        "youtube" | "chrome" | "github"
+    )
+}
+
+/// Serializable user configuration schema stored in `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AetherConfig {
+    /// Active cursor operating mode (`Skydive` 1-cursor ultra-fast by default).
+    #[serde(default)]
+    pub mode: OperatingMode,
+    /// Last dragged `(x, y)` physical screen position of the movable Liquid Glass Prompt Bar.
+    #[serde(default)]
+    pub prompt_bar_pos: Option<(i32, i32)>,
+    /// User-defined Quick Drawer tasks appended after built-in YouTube / Chrome / GitHub cards.
+    #[serde(default)]
+    pub custom_tasks: Vec<QuickTask>,
+    /// Whether Push-to-Talk / Live Voice capture is enabled.
+    #[serde(default = "default_true")]
+    pub voice_enabled: bool,
+    /// Global Push-to-Talk shortcut chord (default `"Ctrl+Space"`).
+    #[serde(default = "default_ptt_hotkey")]
+    pub ptt_hotkey: String,
+    /// Whether the movable Liquid Glass Prompt Bar is currently visible on screen.
+    #[serde(default = "default_true")]
+    pub prompt_bar_visible: bool,
+}
+
+impl Default for AetherConfig {
+    fn default() -> Self {
+        Self {
+            mode: OperatingMode::Skydive,
+            prompt_bar_pos: None,
+            custom_tasks: Vec::new(),
+            voice_enabled: true,
+            ptt_hotkey: DEFAULT_PTT_HOTKEY.to_string(),
+            prompt_bar_visible: true,
+        }
+    }
+}
+
+impl AetherConfig {
+    /// Load configuration from [`default_config_path()`], falling back cleanly to [`Self::default()`].
+    pub fn load_or_default() -> Self {
+        Self::load_from_path_or_default(&default_config_path())
+    }
+
+    /// Load configuration from an explicit file path, returning [`Self::default()`] if missing or corrupt.
+    pub fn load_from_path_or_default(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                cfg
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Invalid Aether config at {} ({err}); falling back to defaults",
+                    path.display()
+                );
+                Self::default()
+            }
+        }
+    }
+
+    /// Atomically persist this configuration to [`default_config_path()`].
+    pub fn save(&self) -> Result<(), String> {
+        self.save_to_path(&default_config_path())
+    }
+
+    /// Atomically persist this configuration to `path` via write-temp + sync + rename.
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("Config path has no parent directory: {}", path.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed creating config directory {}: {e}",
+                parent.display()
+            )
+        })?;
+
+        let serialized = serde_json::to_vec_pretty(self)
+            .map_err(|e| format!("Failed serializing AetherConfig: {e}"))?;
+
+        let tmp_name = format!(
+            ".config.json.tmp.{}.{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        );
+        let tmp_path = parent.join(tmp_name);
+
+        {
+            let mut file = fs::File::create(&tmp_path).map_err(|e| {
+                format!(
+                    "Failed creating temporary config file {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+            file.write_all(&serialized).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!(
+                    "Failed writing temporary config file {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+            let _ = file.sync_all();
+        }
+
+        if let Err(rename_err) = fs::rename(&tmp_path, path) {
+            // On Windows, `fs::rename` can fail if destination exists and is locked/read-only; retry after remove.
+            let _ = fs::remove_file(path);
+            if let Err(retry_err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Failed atomically replacing config {} ({rename_err}; retry: {retry_err})",
+                    path.display()
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Return the 3 built-in Quick Drawer tasks (`YouTube`, `Chrome`, `GitHub`) followed by all custom tasks.
+    pub fn all_quick_tasks(&self) -> Vec<QuickTask> {
+        let mut out = builtin_quick_tasks();
+        out.reserve(self.custom_tasks.len());
+        for task in &self.custom_tasks {
+            let mut custom = task.clone();
+            custom.builtin = false;
+            out.push(custom);
+        }
+        out
+    }
+
+    fn sanitize(&mut self) {
+        if self.ptt_hotkey.trim().is_empty() {
+            self.ptt_hotkey = DEFAULT_PTT_HOTKEY.to_string();
+        }
+        self.custom_tasks.retain(|t| !t.title.trim().is_empty());
+        for task in &mut self.custom_tasks {
+            task.builtin = false;
+            if task.id.trim().is_empty() || is_builtin_task_id(&task.id) {
+                task.id = format!("{}-custom", slugify_task_id(&task.title));
+            }
+            if task.icon.trim().is_empty() {
+                task.icon = "custom".to_string();
+            }
+        }
+        if self.custom_tasks.len() > MAX_CUSTOM_TASKS {
+            self.custom_tasks.truncate(MAX_CUSTOM_TASKS);
+        }
+    }
+}
+
+/// Thread-safe persistent configuration store shared across Tokio IPC, Win32 Liquid Glass UI,
+/// and Live Voice threads.
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    path: Option<PathBuf>,
+    inner: Arc<RwLock<AetherConfig>>,
+}
+
+impl Default for ConfigStore {
+    fn default() -> Self {
+        Self::load_or_default()
+    }
+}
+
+impl ConfigStore {
+    /// Load configuration from [`default_config_path()`] (or initialize clean v4.0 defaults).
+    pub fn load_or_default() -> Self {
+        Self::load_from_path(default_config_path())
+    }
+
+    /// Load configuration from an explicit disk path (ideal for daemon startup and isolated tests).
+    pub fn load_from_path(path: impl Into<PathBuf>) -> Self {
+        let p = path.into();
+        let cfg = AetherConfig::load_from_path_or_default(&p);
+        Self {
+            path: Some(p),
+            inner: Arc::new(RwLock::new(cfg)),
+        }
+    }
+
+    /// Create an ephemeral in-memory `ConfigStore` that does not write to disk on updates.
+    pub fn new_in_memory(mut config: AetherConfig) -> Self {
+        config.sanitize();
+        Self {
+            path: None,
+            inner: Arc::new(RwLock::new(config)),
+        }
+    }
+
+    fn read_guard(&self) -> RwLockReadGuard<'_, AetherConfig> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write_guard(&self) -> RwLockWriteGuard<'_, AetherConfig> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Backing file path if disk-persisted.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Clone a full snapshot of the current [`AetherConfig`].
+    pub fn snapshot(&self) -> AetherConfig {
+        self.read_guard().clone()
+    }
+
+    /// Atomically flush the current in-memory configuration to disk (no-op for `new_in_memory`).
+    pub fn save(&self) -> Result<(), String> {
+        let Some(ref path) = self.path else {
+            return Ok(());
+        };
+        let snap = self.snapshot();
+        snap.save_to_path(path)
+    }
+
+    /// Active [`OperatingMode`] (`Skydive` by default).
+    pub fn mode(&self) -> OperatingMode {
+        self.read_guard().mode
+    }
+
+    /// Update and atomically persist the active [`OperatingMode`].
+    pub fn set_mode(&self, mode: OperatingMode) -> Result<AetherConfig, String> {
+        let snap = {
+            let mut cfg = self.write_guard();
+            cfg.mode = mode;
+            cfg.clone()
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(snap)
+    }
+
+    /// Current persisted movable Prompt Bar screen coordinates, if previously dragged by the user.
+    pub fn prompt_bar_pos(&self) -> Option<(i32, i32)> {
+        self.read_guard().prompt_bar_pos
+    }
+
+    /// Update and atomically persist the movable Prompt Bar `(x, y)` screen coordinates.
+    pub fn set_prompt_bar_pos(&self, pos: Option<(i32, i32)>) -> Result<AetherConfig, String> {
+        let snap = {
+            let mut cfg = self.write_guard();
+            cfg.prompt_bar_pos = pos;
+            cfg.clone()
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(snap)
+    }
+
+    /// Whether the movable Liquid Glass Prompt Bar is marked visible.
+    pub fn prompt_bar_visible(&self) -> bool {
+        self.read_guard().prompt_bar_visible
+    }
+
+    /// Toggle and persist movable Prompt Bar visibility, returning the new visibility state.
+    pub fn toggle_prompt_bar_visible(&self) -> Result<bool, String> {
+        let (visible, snap) = {
+            let mut cfg = self.write_guard();
+            cfg.prompt_bar_visible = !cfg.prompt_bar_visible;
+            (cfg.prompt_bar_visible, cfg.clone())
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(visible)
+    }
+
+    /// Whether Live Voice Push-to-Talk is enabled.
+    pub fn voice_enabled(&self) -> bool {
+        self.read_guard().voice_enabled
+    }
+
+    /// Explicitly set and persist `voice_enabled`.
+    pub fn set_voice_enabled(&self, enabled: bool) -> Result<AetherConfig, String> {
+        let snap = {
+            let mut cfg = self.write_guard();
+            cfg.voice_enabled = enabled;
+            cfg.clone()
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(snap)
+    }
+
+    /// Toggle and persist `voice_enabled`, returning the new boolean state.
+    pub fn toggle_voice(&self) -> Result<bool, String> {
+        let (enabled, snap) = {
+            let mut cfg = self.write_guard();
+            cfg.voice_enabled = !cfg.voice_enabled;
+            (cfg.voice_enabled, cfg.clone())
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(enabled)
+    }
+
+    /// Current Push-to-Talk shortcut chord (default `"Ctrl+Space"`).
+    pub fn ptt_hotkey(&self) -> String {
+        self.read_guard().ptt_hotkey.clone()
+    }
+
+    /// Update and persist the Push-to-Talk shortcut chord.
+    pub fn set_ptt_hotkey(&self, hotkey: impl Into<String>) -> Result<AetherConfig, String> {
+        let cleaned = hotkey.into().trim().to_string();
+        if cleaned.is_empty() {
+            return Err("Push-to-talk hotkey cannot be empty".to_string());
+        }
+        let snap = {
+            let mut cfg = self.write_guard();
+            cfg.ptt_hotkey = cleaned;
+            cfg.clone()
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(snap)
+    }
+
+    /// Return all Quick Drawer tasks: built-in (`YouTube`, `Chrome`, `GitHub`) + persisted custom tasks.
+    pub fn all_quick_tasks(&self) -> Vec<QuickTask> {
+        self.read_guard().all_quick_tasks()
+    }
+
+    /// Return only user-created custom Quick Drawer tasks.
+    pub fn custom_tasks(&self) -> Vec<QuickTask> {
+        self.read_guard().custom_tasks.clone()
+    }
+
+    /// Add or update a user-created custom [`QuickTask`], persist atomically, and return `all_quick_tasks()`.
+    pub fn add_custom_task(&self, mut task: QuickTask) -> Result<Vec<QuickTask>, String> {
+        let title = task.title.trim().to_string();
+        if title.is_empty() {
+            return Err("QuickTask title cannot be empty".to_string());
+        }
+        task.title = title;
+        task.builtin = false;
+        if task.icon.trim().is_empty() {
+            task.icon = "custom".to_string();
+        }
+        let raw_id = task.id.trim().to_string();
+        task.id = if raw_id.is_empty() {
+            slugify_task_id(&task.title)
+        } else {
+            raw_id
+        };
+        if is_builtin_task_id(&task.id) {
+            task.id = format!("{}-custom", task.id.to_ascii_lowercase());
+        }
+
+        let (all, snap) = {
+            let mut cfg = self.write_guard();
+            if let Some(existing) = cfg
+                .custom_tasks
+                .iter_mut()
+                .find(|t| t.id.eq_ignore_ascii_case(&task.id))
+            {
+                *existing = task;
+            } else {
+                if cfg.custom_tasks.len() >= MAX_CUSTOM_TASKS {
+                    return Err(format!(
+                        "Maximum custom QuickTasks ({MAX_CUSTOM_TASKS}) reached"
+                    ));
+                }
+                cfg.custom_tasks.push(task);
+            }
+            (cfg.all_quick_tasks(), cfg.clone())
+        };
+
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(all)
+    }
+
+    /// Remove a custom [`QuickTask`] by `id` (built-in tasks are protected and never removed).
+    ///
+    /// Returns `Ok(true)` if a custom task was removed and persisted, `Ok(false)` if not found or built-in.
+    pub fn remove_custom_task(&self, id: &str) -> Result<bool, String> {
+        let target = id.trim();
+        if target.is_empty() || is_builtin_task_id(target) {
+            return Ok(false);
+        }
+
+        let (removed, snap) = {
+            let mut cfg = self.write_guard();
+            let before = cfg.custom_tasks.len();
+            cfg.custom_tasks
+                .retain(|t| !t.id.eq_ignore_ascii_case(target));
+            let did_remove = cfg.custom_tasks.len() < before;
+            (did_remove, cfg.clone())
+        };
+
+        if removed {
+            if let Some(ref path) = self.path {
+                snap.save_to_path(path)?;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_temp_config_path(label: &str) -> PathBuf {
+        std::env::temp_dir()
+            .join(format!("aether_v4_cfg_test_{label}_{}", Uuid::new_v4().simple()))
+            .join("Aether")
+            .join("config.json")
+    }
+
+    #[test]
+    fn default_config_uses_skydive_ctrl_space_and_three_builtins() {
+        let store = ConfigStore::new_in_memory(AetherConfig::default());
+        assert_eq!(store.mode(), OperatingMode::Skydive);
+        assert_eq!(store.prompt_bar_pos(), None);
+        assert!(store.voice_enabled());
+        assert_eq!(store.ptt_hotkey(), "Ctrl+Space");
+
+        let tasks = store.all_quick_tasks();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].id, "youtube");
+        assert_eq!(tasks[1].id, "chrome");
+        assert_eq!(tasks[2].id, "github");
+    }
+
+    #[test]
+    fn atomic_save_and_reload_persists_mode_prompt_pos_voice_and_custom_tasks() {
+        let path = unique_temp_config_path("roundtrip");
+        let store = ConfigStore::load_from_path(&path);
+        assert_eq!(store.mode(), OperatingMode::Skydive);
+
+        store.set_mode(OperatingMode::Team).expect("set_mode");
+        store
+            .set_prompt_bar_pos(Some((640, 940)))
+            .expect("set_prompt_bar_pos");
+        let voice_after = store.toggle_voice().expect("toggle_voice");
+        assert!(!voice_after);
+        store
+            .set_ptt_hotkey("Alt+Space")
+            .expect("set_ptt_hotkey");
+
+        let all = store
+            .add_custom_task(QuickTask {
+                id: String::new(), // auto-slugified
+                title: "Docs RS".to_string(),
+                subtitle: "Search Rust crate docs".to_string(),
+                icon: "custom".to_string(),
+                url: Some("https://docs.rs/releases/search?query={query}".to_string()),
+                prompt_template: None,
+                app_name: Some("chrome".to_string()),
+                builtin: true, // must be forced to false!
+            })
+            .expect("add_custom_task");
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[3].id, "docs-rs");
+        assert!(!all[3].builtin);
+
+        // Reload fresh ConfigStore from disk and verify every persisted field
+        let reloaded = ConfigStore::load_from_path(&path);
+        assert_eq!(reloaded.mode(), OperatingMode::Team);
+        assert_eq!(reloaded.prompt_bar_pos(), Some((640, 940)));
+        assert!(!reloaded.voice_enabled());
+        assert_eq!(reloaded.ptt_hotkey(), "Alt+Space");
+        assert_eq!(reloaded.all_quick_tasks().len(), 4);
+
+        // Built-in tasks cannot be deleted
+        assert!(!reloaded.remove_custom_task("youtube").unwrap());
+        assert_eq!(reloaded.all_quick_tasks().len(), 4);
+
+        // Custom task deletes cleanly and persists
+        assert!(reloaded.remove_custom_task("docs-rs").unwrap());
+        assert_eq!(reloaded.all_quick_tasks().len(), 3);
+
+        let reloaded_again = ConfigStore::load_from_path(&path);
+        assert_eq!(reloaded_again.all_quick_tasks().len(), 3);
+
+        // Clean up temp test directory
+        if let Some(root) = path.parent().and_then(Path::parent) {
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn corrupt_config_file_gracefully_falls_back_to_skydive_defaults() {
+        let path = unique_temp_config_path("corrupt");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{ not valid json !!!").unwrap();
+
+        let store = ConfigStore::load_from_path(&path);
+        assert_eq!(store.mode(), OperatingMode::Skydive);
+        assert_eq!(store.all_quick_tasks().len(), 3);
+
+        if let Some(root) = path.parent().and_then(Path::parent) {
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+}

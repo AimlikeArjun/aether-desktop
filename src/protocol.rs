@@ -1,22 +1,27 @@
-//! Shared wire protocol, data models, and coordinate math for Aether v3.0.
+//! Shared wire protocol, data models, and coordinate math for Aether v4.0.
 //!
 //! This module is the single source of truth shared across all Aether subsystems:
-//! - `physics`    (120fps Higgsfield multi-cursor choreography engine)
+//! - `physics`    (120fps Skydive / Burst / Team multi-cursor choreography engine)
+//! - `config`     (atomic v4.0 user preferences, movable Prompt Bar position & Quick Tasks)
+//! - `instant`    (`<10ms`, 0-token local Instant Command Router)
 //! - `memory`     (cross-turn `SessionMemory` & app/window deduplication)
-//! - `win_input`  (Win32 `SendInput` arbiter, DXGI/GDI capture, UIA, `Esc×2` kill switch)
-//! - `win_glass`  (120fps `tiny-skia` + `UpdateLayeredWindow` overlay & Acrylic dock)
+//! - `win_input`  (Win32 `SendInput` arbiter, WGC/DXGI/GDI capture, cached UIA, `Esc×2` kill switch)
+//! - `win_glass`  (120fps `tiny-skia` + `UpdateLayeredWindow` overlay, Acrylic dock & Prompt Bar)
 //! - `fl_studio`  (0-token music-theory MIDI/Piano Roll beat engine & `AetherBridge` RPC)
-//! - `mcp` / `daemon` (Antigravity MCP JSON-RPC 2.0 server & local IPC bridge)
+//! - `mcp` / `ipc` (Antigravity MCP JSON-RPC 2.0 server & local IPC bridge)
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Semantic version of the Aether v3.0 native Rust engine.
-pub const AETHER_VERSION: &str = "3.0.0";
+/// Semantic version of the Aether v4.0 native Rust engine.
+pub const AETHER_VERSION: &str = "4.0.0";
 
-/// Maximum concurrent Liquid Glass cursors supported in a single swarm wave.
+/// Number of visual cursor slots rendered in the right-side Liquid Glass dock (`0..6`).
 pub const MAX_CURSORS: usize = 6;
+
+/// Maximum parallel rapid-fire lanes supported in `OperatingMode::Burst` (`2..=8`).
+pub const MAX_BURST_LANES: usize = 8;
 
 /// Maximum normalized coordinate on Aether's `0..=999` screen grid.
 pub const NORM_GRID_MAX: f32 = 999.0;
@@ -26,7 +31,7 @@ pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:49731";
 
 /// Obsidian-harmonious cursor accent palette (slots `0..8`).
 pub const CURSOR_PALETTE: [&str; 8] = [
-    "#38BDF8", // Slot 0 — Ice Cyan (Navigator / Primary)
+    "#38BDF8", // Slot 0 — Ice Cyan (Navigator / Skydive Primary)
     "#A78BFA", // Slot 1 — Electric Violet
     "#34D399", // Slot 2 — Mint Emerald
     "#FBBF24", // Slot 3 — Warm Amber
@@ -136,8 +141,113 @@ pub fn parse_hex_rgba(hex: &str, default_alpha: u8) -> [u8; 4] {
 }
 
 // ---------------------------------------------------------------------------
-// Core Cursor Enums & Pacing
+// Operating Modes, Core Cursor Enums & Pacing
 // ---------------------------------------------------------------------------
+
+/// Primary Aether v4.0 operating mode governing cursor concurrency, flight arc geometry,
+/// and actuation overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatingMode {
+    /// **Default**: strictly 1 ultra-fast cursor on screen (`75ms` upward-arc launch,
+    /// overlapping actuation, `omega = 74.0`, `95ms` dock return — inspired by Freefall & ChatGPT Skydive).
+    #[default]
+    #[serde(alias = "single", alias = "freefall", alias = "solo")]
+    Skydive,
+    /// Rapid-fire parallel execution (`2..=8` simultaneous cursors launching in staggered `65ms` waves).
+    #[serde(alias = "parallel", alias = "swarm", alias = "multi")]
+    Burst,
+    /// Coordinated specialist squad (`2..=6` role-differentiated cursors with `110ms` flights,
+    /// each owning an independent sub-task or target window).
+    #[serde(alias = "squad", alias = "crew", alias = "coordinated")]
+    Team,
+}
+
+impl OperatingMode {
+    /// Human-readable UI label for mode pills and dock headers.
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            OperatingMode::Skydive => "Skydive",
+            OperatingMode::Burst => "Burst",
+            OperatingMode::Team => "Team",
+        }
+    }
+
+    /// Cycle cleanly through `Skydive -> Burst -> Team -> Skydive`.
+    #[inline]
+    pub const fn next(self) -> Self {
+        match self {
+            OperatingMode::Skydive => OperatingMode::Burst,
+            OperatingMode::Burst => OperatingMode::Team,
+            OperatingMode::Team => OperatingMode::Skydive,
+        }
+    }
+
+    /// Minimum nominal cursor count for this mode (`1` for `Skydive`, `2` for `Burst`/`Team`).
+    #[inline]
+    pub const fn min_cursors(self) -> usize {
+        match self {
+            OperatingMode::Skydive => 1,
+            OperatingMode::Burst | OperatingMode::Team => 2,
+        }
+    }
+
+    /// Maximum concurrent cursor lanes permitted in this mode (`1`, `8`, or `6`).
+    #[inline]
+    pub const fn max_cursors(self) -> usize {
+        match self {
+            OperatingMode::Skydive => 1,
+            OperatingMode::Burst => MAX_BURST_LANES,
+            OperatingMode::Team => MAX_CURSORS,
+        }
+    }
+
+    /// Launch flight duration (seconds) out of the right-side dock or prompt bar.
+    #[inline]
+    pub const fn launch_duration_s(self) -> f32 {
+        match self {
+            OperatingMode::Skydive => 0.075,
+            OperatingMode::Burst => 0.065,
+            OperatingMode::Team => 0.110,
+        }
+    }
+
+    /// Critically damped spring natural angular frequency (`omega`, `rad/s`).
+    #[inline]
+    pub const fn spring_omega(self) -> f32 {
+        match self {
+            OperatingMode::Skydive => 74.0,
+            OperatingMode::Burst => 72.0,
+            OperatingMode::Team => 62.0,
+        }
+    }
+
+    /// Return-to-dock arc duration (seconds).
+    #[inline]
+    pub const fn return_duration_s(self) -> f32 {
+        match self {
+            OperatingMode::Skydive => 0.095,
+            OperatingMode::Burst => 0.105,
+            OperatingMode::Team => 0.120,
+        }
+    }
+
+    /// Per-slot launch stagger delay (seconds) used in `Burst` waves (`10ms` ripple per slot).
+    #[inline]
+    pub const fn slot_stagger_s(self) -> f32 {
+        match self {
+            OperatingMode::Burst => 0.010,
+            OperatingMode::Skydive | OperatingMode::Team => 0.0,
+        }
+    }
+
+    /// True when OS/UIA input dispatch overlaps the tail of the visual launch arc (`>= 58%` progress).
+    #[inline]
+    pub const fn overlaps_actuation(self) -> bool {
+        matches!(self, OperatingMode::Skydive | OperatingMode::Burst)
+    }
+}
 
 /// Functional specialization of a visual Aether cursor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -172,6 +282,10 @@ pub enum CursorState {
     Launching,
     Moving,
     Acting,
+    /// Freefall-inspired live voice push-to-talk state (renders concentric mic-RMS rings).
+    Listening,
+    /// Pre-action planning cue (renders `1.1s` diagonal glass thinking shimmer).
+    Thinking,
     Waiting,
     Auditing,
     Returning,
@@ -309,6 +423,18 @@ pub struct CursorVisual {
     pub click_pulse_progress: Option<f32>,
     /// Gentle dock idle breathing multiplier in `0.74..=1.0`.
     pub breath_intensity: f32,
+    /// Normalized live microphone RMS level in `0.0..=1.0` for pulsing voice rings.
+    #[serde(default)]
+    pub listening_rms: f32,
+    /// True while Antigravity is planning, enabling the `1.1s` diagonal glass thinking shimmer.
+    #[serde(default)]
+    pub thinking_shimmer: bool,
+    /// Normalized `0.0..=1.0` phase of the `1.1s` diagonal thinking shimmer sweep.
+    #[serde(default)]
+    pub thinking_shimmer_phase: f32,
+    /// True once a `Skydive`/`Burst` flight reaches overlapping actuation window (`>= 58%` launch).
+    #[serde(default)]
+    pub actuation_ready: bool,
     #[serde(default)]
     pub label: String,
     #[serde(default)]
@@ -599,7 +725,10 @@ pub struct CursorLane {
 /// Request payload for `aether_swarm_run`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SwarmRunRequest {
-    /// Concurrent cursor lanes (`1..=6`).
+    /// Active v4.0 operating mode (`Skydive` 1-cursor default, `Burst` 2..=8, `Team` 2..=6).
+    #[serde(default)]
+    pub mode: OperatingMode,
+    /// Concurrent cursor lanes (`1..=8`).
     #[serde(default)]
     pub lanes: Vec<CursorLane>,
     /// Shorthand single-lane actions list (used automatically if `lanes` is empty).
@@ -631,6 +760,75 @@ impl SwarmRunRequest {
             }]
         } else {
             Vec::new()
+        }
+    }
+
+    /// Return normalized lanes enforcing `self.mode` concurrency invariants:
+    /// - `Skydive`: strictly 1 ultra-fast `Navigator` cursor on slot `0` (coalescing multi-lane actions).
+    /// - `Burst`: up to `MAX_BURST_LANES` (`8`) simultaneous rapid-fire lanes.
+    /// - `Team`: up to `MAX_CURSORS` (`6`) specialist lanes with distinct roles.
+    pub fn resolved_lanes_for_mode(&self) -> Vec<CursorLane> {
+        match self.mode {
+            OperatingMode::Skydive => {
+                let mut merged_actions = Vec::new();
+                let mut custom_name: Option<String> = None;
+                let mut custom_color: Option<String> = None;
+                if !self.lanes.is_empty() {
+                    for (idx, lane) in self.lanes.iter().enumerate() {
+                        if idx == 0 {
+                            custom_name = lane.name.clone();
+                            custom_color = lane.color_hex.clone();
+                        }
+                        merged_actions.extend(lane.actions.iter().cloned());
+                    }
+                } else {
+                    merged_actions.extend(self.actions.iter().cloned());
+                }
+                if merged_actions.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![CursorLane {
+                        slot: Some(0),
+                        name: custom_name.or_else(|| Some("Skydive".to_string())),
+                        role: CursorRole::Navigator,
+                        color_hex: custom_color,
+                        actions: merged_actions,
+                    }]
+                }
+            }
+            OperatingMode::Burst => {
+                if !self.lanes.is_empty() {
+                    self.lanes.iter().take(MAX_BURST_LANES).cloned().collect()
+                } else {
+                    self.resolved_lanes()
+                }
+            }
+            OperatingMode::Team => {
+                if !self.lanes.is_empty() {
+                    let team_roles = [
+                        CursorRole::Navigator,
+                        CursorRole::Specialist,
+                        CursorRole::Worker,
+                        CursorRole::Auditor,
+                        CursorRole::Specialist,
+                        CursorRole::Worker,
+                    ];
+                    self.lanes
+                        .iter()
+                        .take(MAX_CURSORS)
+                        .enumerate()
+                        .map(|(i, lane)| {
+                            let mut out = lane.clone();
+                            if i > 0 && out.role == CursorRole::Navigator && out.name.is_none() {
+                                out.role = team_roles[i % team_roles.len()];
+                            }
+                            out
+                        })
+                        .collect()
+                } else {
+                    self.resolved_lanes()
+                }
+            }
         }
     }
 }
@@ -1041,6 +1239,226 @@ pub struct SessionMemorySnapshot {
 }
 
 // ---------------------------------------------------------------------------
+// v4.0 Quick Drawer Tasks, Prompt Bar & Live Voice Contracts
+// ---------------------------------------------------------------------------
+
+/// Encode a free-form query string for substitution into `{query}` URL templates.
+///
+/// Uses clean form-style `+` for ASCII spaces and `%XX` uppercase hex for non-unreserved bytes.
+pub fn encode_url_query_component(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    for &b in trimmed.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(other >> 4) as usize] as char);
+                out.push(HEX[(other & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn default_custom_icon() -> String {
+    "custom".to_string()
+}
+
+/// Quick Drawer task card (built-in YouTube / Chrome / GitHub shortcuts or user-created custom tasks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickTask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    /// Icon key: `"youtube"`, `"chrome"`, `"github"`, or `"custom"`.
+    #[serde(default = "default_custom_icon")]
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+impl QuickTask {
+    /// Return the 3 built-in Quick Drawer tasks matching Aether v4.0's reference UI (`image_4.png`).
+    pub fn builtin_tasks() -> Vec<Self> {
+        builtin_quick_tasks()
+    }
+
+    /// Resolve `self.url`, substituting `{query}` with URL-encoded `query` (or stripping the search
+    /// path back to the origin root when `query` is empty).
+    pub fn resolve_url(&self, query: &str) -> Option<String> {
+        let template = self.url.as_deref()?.trim();
+        if template.is_empty() {
+            return None;
+        }
+        let q = query.trim();
+        if template.contains("{query}") {
+            if q.is_empty() {
+                // Cleanly fall back to site origin (e.g. "https://www.youtube.com") when opened with no query
+                if let Some(scheme_sep) = template.find("://") {
+                    let after_scheme = &template[scheme_sep + 3..];
+                    let host_end = after_scheme
+                        .find(['/', '?'])
+                        .unwrap_or(after_scheme.len());
+                    return Some(template[..scheme_sep + 3 + host_end].to_string());
+                }
+                Some(template.replace("{query}", ""))
+            } else {
+                Some(template.replace("{query}", &encode_url_query_component(q)))
+            }
+        } else {
+            Some(template.to_string())
+        }
+    }
+
+    /// Resolve `self.prompt_template`, substituting `{query}` when present.
+    pub fn resolve_prompt(&self, query: &str) -> Option<String> {
+        let tpl = self.prompt_template.as_deref()?.trim();
+        if tpl.is_empty() {
+            return None;
+        }
+        let q = query.trim();
+        if tpl.contains("{query}") {
+            Some(tpl.replace("{query}", q).trim().to_string())
+        } else if q.is_empty() {
+            Some(tpl.to_string())
+        } else {
+            Some(format!("{tpl} {q}"))
+        }
+    }
+}
+
+/// Built-in Quick Drawer tasks matching the v4.0 reference screenshot (`YouTube`, `Chrome`, `GitHub`).
+pub fn builtin_quick_tasks() -> Vec<QuickTask> {
+    vec![
+        QuickTask {
+            id: "youtube".to_string(),
+            title: "YouTube".to_string(),
+            subtitle: "Search on YouTube".to_string(),
+            icon: "youtube".to_string(),
+            url: Some("https://www.youtube.com/results?search_query={query}".to_string()),
+            prompt_template: None,
+            app_name: Some("chrome".to_string()),
+            builtin: true,
+        },
+        QuickTask {
+            id: "chrome".to_string(),
+            title: "Chrome".to_string(),
+            subtitle: "Search on Chrome".to_string(),
+            icon: "chrome".to_string(),
+            url: Some("https://www.google.com/search?q={query}".to_string()),
+            prompt_template: None,
+            app_name: Some("chrome".to_string()),
+            builtin: true,
+        },
+        QuickTask {
+            id: "github".to_string(),
+            title: "GitHub".to_string(),
+            subtitle: "Search on GitHub".to_string(),
+            icon: "github".to_string(),
+            url: Some("https://github.com/search?q={query}".to_string()),
+            prompt_template: None,
+            app_name: Some("chrome".to_string()),
+            builtin: true,
+        },
+    ]
+}
+
+/// Live push-to-talk / streaming speech pipeline state for the movable Prompt Bar & cursor rings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceState {
+    #[default]
+    Idle,
+    Listening {
+        rms: f32,
+        #[serde(default)]
+        partial_text: String,
+    },
+    Transcribing,
+    Error(String),
+}
+
+impl VoiceState {
+    #[inline]
+    pub fn is_listening(&self) -> bool {
+        matches!(self, VoiceState::Listening { .. })
+    }
+
+    #[inline]
+    pub fn rms(&self) -> f32 {
+        match self {
+            VoiceState::Listening { rms, .. } => rms.clamp(0.0, 1.0),
+            _ => 0.0,
+        }
+    }
+
+    #[inline]
+    pub fn partial_text(&self) -> Option<&str> {
+        match self {
+            VoiceState::Listening { partial_text, .. } if !partial_text.is_empty() => {
+                Some(partial_text.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Execution path taken for a user Prompt Bar or Live Voice utterance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptRouteKind {
+    /// Executed locally in `<10ms` with `0` LLM tokens via `crate::instant`.
+    #[default]
+    InstantLocal,
+    /// Multilingual emergency stop word intercepted locally in `<1ms`.
+    EmergencyStop,
+    /// Staged for Antigravity MCP brain execution (`thinking_shimmer = true`).
+    QueuedForBrain,
+}
+
+/// Payload submitted from the movable Liquid Glass Prompt Bar, Quick Drawer, or Live Voice PTT.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSubmitRequest {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OperatingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_task_id: Option<String>,
+    #[serde(default)]
+    pub from_voice: bool,
+}
+
+/// Outcome returned immediately after submitting a prompt or voice transcript.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromptSubmitResult {
+    pub ok: bool,
+    pub route: PromptRouteKind,
+    pub mode: OperatingMode,
+    pub handled_instantly: bool,
+    pub elapsed_ms: u64,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
 // Daemon Status & Local IPC Envelope (`--mcp` <-> GUI Daemon)
 // ---------------------------------------------------------------------------
 
@@ -1054,6 +1472,8 @@ pub struct DaemonStatus {
     pub dock_visible: bool,
     pub active_cursors: usize,
     pub has_active_motion: bool,
+    #[serde(default)]
+    pub mode: OperatingMode,
     pub pace: PaceMode,
     pub kill_switch_count: u64,
     pub kill_switch_tripped: bool,
@@ -1066,7 +1486,7 @@ pub struct DaemonStatus {
     pub ipc_endpoint: String,
 }
 
-/// IPC command sent from `Aether.exe --mcp` (or tray/CLI) to the live GUI daemon.
+/// IPC command sent from `Aether.exe --mcp` (or Prompt Bar / Quick Drawer / Voice / Tray) to the GUI daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
@@ -1101,11 +1521,23 @@ pub enum IpcCommand {
     SetPace {
         pace: PaceMode,
     },
+    SetMode {
+        mode: OperatingMode,
+    },
+    SubmitPrompt(PromptSubmitRequest),
+    TogglePromptBar,
+    ToggleDrawer,
+    AddCustomTask(QuickTask),
+    RemoveCustomTask {
+        id: String,
+    },
+    ListQuickTasks,
+    ToggleVoice,
     EmergencyStop,
     Shutdown,
 }
 
-/// IPC response returned by the GUI daemon over newline-delimited JSON IPC.
+/// IPC response returned by the GUI daemon over newline-delimited JSON / HTTP `/rpc` IPC.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcResponse {
@@ -1123,6 +1555,17 @@ pub enum IpcResponse {
         result: serde_json::Value,
     },
     Memory(SessionMemorySnapshot),
+    ModeChanged {
+        mode: OperatingMode,
+    },
+    PromptSubmitted(PromptSubmitResult),
+    QuickTasks {
+        tasks: Vec<QuickTask>,
+    },
+    Voice {
+        state: VoiceState,
+        voice_enabled: bool,
+    },
     Ack {
         message: String,
     },
@@ -1185,6 +1628,139 @@ mod tests {
     }
 
     #[test]
+    fn operating_mode_defaults_to_skydive_and_enforces_timings_and_lanes() {
+        assert_eq!(OperatingMode::default(), OperatingMode::Skydive);
+        assert_eq!(OperatingMode::Skydive.launch_duration_s(), 0.075);
+        assert_eq!(OperatingMode::Skydive.spring_omega(), 74.0);
+        assert_eq!(OperatingMode::Skydive.return_duration_s(), 0.095);
+        assert_eq!(OperatingMode::Skydive.max_cursors(), 1);
+        assert!(OperatingMode::Skydive.overlaps_actuation());
+
+        assert_eq!(OperatingMode::Burst.launch_duration_s(), 0.065);
+        assert_eq!(OperatingMode::Burst.max_cursors(), 8);
+        assert_eq!(OperatingMode::Team.launch_duration_s(), 0.110);
+        assert_eq!(OperatingMode::Team.min_cursors(), 2);
+
+        assert_eq!(OperatingMode::Skydive.next(), OperatingMode::Burst);
+        assert_eq!(OperatingMode::Burst.next(), OperatingMode::Team);
+        assert_eq!(OperatingMode::Team.next(), OperatingMode::Skydive);
+
+        // Skydive coalesces multi-lane requests onto 1 primary cursor
+        let multi_req = SwarmRunRequest {
+            mode: OperatingMode::Skydive,
+            lanes: vec![
+                CursorLane {
+                    slot: Some(0),
+                    name: None,
+                    role: CursorRole::Navigator,
+                    color_hex: None,
+                    actions: vec![SwarmAction::KeyPress {
+                        key: "Enter".to_string(),
+                        repeat: 1,
+                        label: None,
+                    }],
+                },
+                CursorLane {
+                    slot: Some(1),
+                    name: None,
+                    role: CursorRole::Worker,
+                    color_hex: None,
+                    actions: vec![SwarmAction::Wait {
+                        duration_ms: 10,
+                        label: None,
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+        let skydive_lanes = multi_req.resolved_lanes_for_mode();
+        assert_eq!(skydive_lanes.len(), 1);
+        assert_eq!(skydive_lanes[0].actions.len(), 2);
+    }
+
+    #[test]
+    fn builtin_quick_tasks_and_v4_ipc_contracts_round_trip() {
+        let builtins = builtin_quick_tasks();
+        assert_eq!(builtins.len(), 3);
+        assert_eq!(builtins[0].title, "YouTube");
+        assert_eq!(builtins[0].subtitle, "Search on YouTube");
+        assert_eq!(
+            builtins[0].resolve_url("lofi beats").as_deref(),
+            Some("https://www.youtube.com/results?search_query=lofi+beats")
+        );
+        assert_eq!(
+            builtins[0].resolve_url("").as_deref(),
+            Some("https://www.youtube.com")
+        );
+
+        assert_eq!(builtins[1].title, "Chrome");
+        assert_eq!(builtins[1].subtitle, "Search on Chrome");
+        assert_eq!(
+            builtins[1].resolve_url("rust win32").as_deref(),
+            Some("https://www.google.com/search?q=rust+win32")
+        );
+
+        assert_eq!(builtins[2].title, "GitHub");
+        assert_eq!(builtins[2].subtitle, "Search on GitHub");
+        assert_eq!(
+            builtins[2].resolve_url("rust mcp").as_deref(),
+            Some("https://github.com/search?q=rust+mcp")
+        );
+
+        // Verify all 8 new v4.0 IpcCommand variants serialize & deserialize cleanly
+        let commands = vec![
+            IpcCommand::SetMode {
+                mode: OperatingMode::Burst,
+            },
+            IpcCommand::SubmitPrompt(PromptSubmitRequest {
+                text: "search youtube for synthwave".to_string(),
+                mode: Some(OperatingMode::Skydive),
+                quick_task_id: Some("youtube".to_string()),
+                from_voice: true,
+            }),
+            IpcCommand::TogglePromptBar,
+            IpcCommand::ToggleDrawer,
+            IpcCommand::AddCustomTask(QuickTask {
+                id: "hn".to_string(),
+                title: "Hacker News".to_string(),
+                subtitle: "Open HN front page".to_string(),
+                icon: "custom".to_string(),
+                url: Some("https://news.ycombinator.com".to_string()),
+                prompt_template: None,
+                app_name: Some("chrome".to_string()),
+                builtin: false,
+            }),
+            IpcCommand::RemoveCustomTask {
+                id: "hn".to_string(),
+            },
+            IpcCommand::ListQuickTasks,
+            IpcCommand::ToggleVoice,
+        ];
+        for cmd in commands {
+            let encoded = serde_json::to_string(&cmd).expect("serialize v4 IpcCommand");
+            let decoded: IpcCommand =
+                serde_json::from_str(&encoded).expect("deserialize v4 IpcCommand");
+            assert_eq!(decoded, cmd);
+        }
+
+        // Verify all VoiceState variants round-trip
+        let states = vec![
+            VoiceState::Idle,
+            VoiceState::Listening {
+                rms: 0.64,
+                partial_text: "scroll down".to_string(),
+            },
+            VoiceState::Transcribing,
+            VoiceState::Error("No microphone detected".to_string()),
+        ];
+        for st in states {
+            let js = serde_json::to_string(&st).unwrap();
+            let parsed: VoiceState = serde_json::from_str(&js).unwrap();
+            assert_eq!(parsed, st);
+        }
+    }
+
+    #[test]
     fn all_swarm_action_variants_deserialize_from_mcp_json() {
         let json = r#"{
             "pace": "insane",
@@ -1210,6 +1786,7 @@ mod tests {
             ]
         }"#;
         let req: SwarmRunRequest = serde_json::from_str(json).expect("valid SwarmRunRequest");
+        assert_eq!(req.mode, OperatingMode::Skydive);
         assert_eq!(req.pace, PaceMode::Insane);
         let lanes = req.resolved_lanes();
         assert_eq!(lanes.len(), 1);

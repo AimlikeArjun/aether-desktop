@@ -3,9 +3,9 @@
 //! Compatible with MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`,
 //! `2025-11-25`, and `2026-07-28`.
 //!
-//! Exposes Aether v3.0's 6 high-leverage Windows 11 desktop & FL Studio tools:
-//! 1. `aether_observe`       — Live JPEG screenshot (`image` block) + active/open windows + UIA (`0..999`) + `SessionMemory`
-//! 2. `aether_swarm_run`     — `1..8` simultaneous Higgsfield-speed Liquid Glass cursors (`observe_after` single round-trip)
+//! Exposes Aether v4.0's 6 high-leverage Windows 11 desktop & FL Studio tools:
+//! 1. `aether_observe`       — Live JPEG screenshot (`image` block) + active/open windows + UIA (`0..999`) + `SessionMemory` + queued `pending_prompts`
+//! 2. `aether_swarm_run`     — `1..8` cursors across `skydive` (1-cursor default), `burst` (2..=8 parallel), and `team` (2..=6 specialist) modes
 //! 3. `aether_focus_or_open` — Context-aware single-window reuse (never spawns duplicate Chrome/FL Studio windows)
 //! 4. `aether_annotate`      — Sleek click-through Liquid Glass Coach callouts, boxes, rings, and arrows
 //! 5. `aether_fl_beat`       — Pure-Rust scale-locked MIDI/Piano Roll generator & live `device_AetherBridge` RPC
@@ -18,7 +18,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::protocol::{
     AnnotationKind, AnnotationMark, CursorLane, FlBeatRequest, FocusOrOpenRequest, IpcCommand,
-    IpcResponse, ObserveRequest, ObserveResult, PaceMode, SwarmRunRequest, AETHER_VERSION,
+    IpcResponse, ObserveRequest, ObserveResult, PaceMode, PromptSubmitRequest, SwarmRunRequest,
+    AETHER_VERSION,
 };
 
 /// Default MCP protocol version advertised when the client does not specify a version.
@@ -42,6 +43,11 @@ pub trait McpBackend: Send + Sync {
         &self,
         cmd: IpcCommand,
     ) -> impl Future<Output = Result<IpcResponse, String>> + Send;
+
+    /// Non-destructively peek queued Prompt Bar / Live Voice prompts waiting for Antigravity execution.
+    fn peek_pending_prompts(&self) -> impl Future<Output = Vec<PromptSubmitRequest>> + Send {
+        async { Vec::new() }
+    }
 }
 
 /// Default Stdio MCP backend that auto-wakes the local GUI daemon on `127.0.0.1:47821`
@@ -53,6 +59,15 @@ impl McpBackend for DaemonIpcBackend {
     async fn execute_ipc(&self, cmd: IpcCommand) -> Result<IpcResponse, String> {
         crate::ipc::ensure_daemon_running().await?;
         crate::ipc::ipc_client_call(cmd).await
+    }
+
+    async fn peek_pending_prompts(&self) -> Vec<PromptSubmitRequest> {
+        if crate::ipc::ensure_daemon_running().await.is_err() {
+            return Vec::new();
+        }
+        crate::ipc::ipc_client_pending_prompts()
+            .await
+            .unwrap_or_default()
     }
 }
 
@@ -235,7 +250,7 @@ pub async fn handle_jsonrpc_value<H: McpBackend>(msg: Value, backend: &H) -> Opt
                         "name": "aether",
                         "version": AETHER_VERSION
                     },
-                    "instructions": "Aether v3.0 — 120fps Liquid Glass Multi-Cursor Engine for Windows 11. Always call aether_observe first (0..999 normalized coordinate grid), reuse open apps/browsers with aether_focus_or_open instead of opening duplicates, and unleash 1..8 simultaneous cursors via aether_swarm_run."
+                    "instructions": "Aether v4.0 — 120fps Liquid Glass Multi-Cursor Engine for Windows 11. Always call aether_observe first (0..999 normalized coordinate grid), reuse open apps/browsers with aether_focus_or_open instead of opening duplicates, check pending_prompts for live user Prompt Bar/Voice requests, and run aether_swarm_run with mode='skydive' (default 1-cursor ultra-fast), 'burst' (2..8 parallel), or 'team' (2..6 specialist)."
                 }),
             ))
         }
@@ -321,8 +336,16 @@ fn mcp_tool_error_result(message: impl Into<String>) -> Value {
 /// Format an `ObserveResult` into native MCP content blocks:
 /// 1. Native `image` block (`mimeType: "image/jpeg"`, base64 data) when screenshot is present
 /// 2. Rich `text` JSON block with `active_window`, `open_windows`, `uia_elements` (`0..999`),
-///    `uia_compact_table`, `fl_status`, and `session_memory` (omitting duplicate base64 bytes).
+///    `uia_compact_table`, `fl_status`, `session_memory`, and optional `pending_prompts`.
 pub fn format_observe_mcp_content(obs: &ObserveResult) -> Vec<Value> {
+    format_observe_mcp_content_with_prompts(obs, &[])
+}
+
+/// Format an `ObserveResult` together with any queued Prompt Bar / Live Voice user prompts.
+pub fn format_observe_mcp_content_with_prompts(
+    obs: &ObserveResult,
+    pending_prompts: &[PromptSubmitRequest],
+) -> Vec<Value> {
     let mut content = Vec::with_capacity(2);
 
     if let Some(ref b64) = obs.screenshot_jpeg_base64 {
@@ -340,7 +363,7 @@ pub fn format_observe_mcp_content(obs: &ObserveResult) -> Vec<Value> {
         }
     }
 
-    let state_json = build_observe_text_summary(obs);
+    let state_json = build_observe_text_summary_with_prompts(obs, pending_prompts);
     let text = serde_json::to_string_pretty(&state_json).unwrap_or_else(|_| state_json.to_string());
     content.push(json!({
         "type": "text",
@@ -351,7 +374,14 @@ pub fn format_observe_mcp_content(obs: &ObserveResult) -> Vec<Value> {
 }
 
 fn build_observe_text_summary(obs: &ObserveResult) -> Value {
-    json!({
+    build_observe_text_summary_with_prompts(obs, &[])
+}
+
+fn build_observe_text_summary_with_prompts(
+    obs: &ObserveResult,
+    pending_prompts: &[PromptSubmitRequest],
+) -> Value {
+    let mut summary = json!({
         "timestamp_utc": obs.timestamp_utc,
         "screen_width": obs.screen_width,
         "screen_height": obs.screen_height,
@@ -364,7 +394,13 @@ fn build_observe_text_summary(obs: &ObserveResult) -> Value {
         "uia_compact_table": obs.uia_compact_table,
         "fl_status": obs.fl_status,
         "session_memory": obs.session_memory
-    })
+    });
+    if !pending_prompts.is_empty() {
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert("pending_prompts".to_string(), json!(pending_prompts));
+        }
+    }
+    summary
 }
 
 async fn dispatch_tools_call<H: McpBackend>(id: Value, params: &Value, backend: &H) -> Value {
@@ -384,7 +420,8 @@ async fn dispatch_tools_call<H: McpBackend>(id: Value, params: &Value, backend: 
             };
             match backend.execute_ipc(IpcCommand::Observe(req)).await {
                 Ok(IpcResponse::Observe(obs)) => {
-                    let blocks = format_observe_mcp_content(&obs);
+                    let pending = backend.peek_pending_prompts().await;
+                    let blocks = format_observe_mcp_content_with_prompts(&obs, &pending);
                     jsonrpc_ok(
                         id,
                         json!({
@@ -697,7 +734,11 @@ async fn dispatch_tools_call<H: McpBackend>(id: Value, params: &Value, backend: 
 
         "aether_status" => match backend.execute_ipc(IpcCommand::Status).await {
             Ok(IpcResponse::Status(st)) => {
-                let val = serde_json::to_value(&st).unwrap_or_else(|_| json!({}));
+                let mut val = serde_json::to_value(&st).unwrap_or_else(|_| json!({}));
+                let pending = backend.peek_pending_prompts().await;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("pending_prompts".to_string(), json!(pending));
+                }
                 jsonrpc_ok(id, mcp_tool_text_result(&val, false))
             }
             Ok(IpcResponse::Error { code, message }) => jsonrpc_ok(
@@ -987,7 +1028,7 @@ pub fn build_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "aether_observe",
-            "description": "Capture the live Windows 11 desktop: returns BOTH a native JPEG screenshot image AND structured JSON containing active_window, open_windows, interactive UI Automation elements mapped to Aether's 0..999 coordinate grid, FL Studio status, and cross-turn session_memory. Always call this first before acting.",
+            "description": "Capture the live Windows 11 desktop: returns BOTH a native JPEG screenshot image AND structured JSON containing active_window, open_windows, interactive UI Automation elements mapped to Aether's 0..999 coordinate grid, FL Studio status, cross-turn session_memory, and any queued pending_prompts from the floating Prompt Bar or Live Voice. Always call this first before acting.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1041,10 +1082,16 @@ pub fn build_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "aether_swarm_run",
-            "description": "Execute 1..8 synchronized 120fps Liquid Glass cursors at Higgsfield speed. Launches only the requested cursors from Aether's right-side dock along curved Bezier arcs, runs non-GUI actions in parallel while micro-slicing physical SendInput bursts with zero focus collisions, snaps cursors back to the dock when done, and optionally captures a post-execution verification screenshot in the same round-trip (observe_after=true).",
+            "description": "Execute 1..8 synchronized 120fps Liquid Glass cursors across Aether v4.0 operating modes ('skydive' 1-cursor default with 75ms launch & overlapping actuation, 'burst' 2..=8 rapid-fire parallel lanes with zero-mouse-steal UIA actuation, or 'team' 2..=6 coordinated specialist cursors across independent windows). Snaps cursors back to the dock when done and optionally captures a post-execution verification screenshot (observe_after=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["skydive", "burst", "team"],
+                        "default": "skydive",
+                        "description": "Operating mode: 'skydive' (default, 1 ultra-fast cursor), 'burst' (2..=8 parallel rapid-fire lanes), or 'team' (2..=6 coordinated specialist cursors across independent windows)."
+                    },
                     "cursors": {
                         "type": "array",
                         "minItems": 1,
@@ -1290,6 +1337,7 @@ mod tests {
     #[derive(Default, Clone)]
     struct MockMcpBackend {
         recorded: Arc<Mutex<Vec<IpcCommand>>>,
+        pending: Arc<Mutex<Vec<PromptSubmitRequest>>>,
     }
 
     impl MockMcpBackend {
@@ -1424,11 +1472,33 @@ mod tests {
                     ok: true,
                     result: json!({ "executed": command }),
                 }),
+                IpcCommand::Status => Ok(IpcResponse::Status(Box::new(crate::protocol::DaemonStatus {
+                    version: AETHER_VERSION.to_string(),
+                    pid: 1234,
+                    uptime_secs: 42,
+                    overlay_visible: false,
+                    dock_visible: true,
+                    active_cursors: 0,
+                    has_active_motion: false,
+                    mode: crate::protocol::OperatingMode::Skydive,
+                    pace: PaceMode::Fast,
+                    kill_switch_count: 0,
+                    kill_switch_tripped: false,
+                    cursors: Vec::new(),
+                    fl_bridge_connected: false,
+                    fl_midi_port: None,
+                    fl_status: None,
+                    ipc_endpoint: "http://127.0.0.1:47821".to_string(),
+                }))),
                 IpcCommand::EmergencyStop => Ok(IpcResponse::Ack {
                     message: "All cursors docked and overlay hidden".to_string(),
                 }),
                 other => Err(format!("Unhandled mock command: {other:?}")),
             }
+        }
+
+        async fn peek_pending_prompts(&self) -> Vec<PromptSubmitRequest> {
+            self.pending.lock().unwrap().clone()
         }
     }
 
@@ -1678,5 +1748,70 @@ mod tests {
             serde_json::from_str(&handle_jsonrpc_message(&stop_call, &backend).await.unwrap())
                 .unwrap();
         assert_eq!(stop_resp["result"]["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn v4_swarm_mode_schema_and_pending_prompts_surfaced() {
+        let backend = MockMcpBackend::default();
+        backend.pending.lock().unwrap().push(PromptSubmitRequest {
+            text: "organize my open browser tabs".to_string(),
+            mode: Some(crate::protocol::OperatingMode::Team),
+            quick_task_id: None,
+            from_voice: true,
+        });
+
+        // 1. Verify aether_swarm_run exposes mode enum ["skydive", "burst", "team"]
+        let tools = build_tool_definitions();
+        let swarm_tool = tools
+            .iter()
+            .find(|t| t["name"] == "aether_swarm_run")
+            .expect("aether_swarm_run tool");
+        assert_eq!(
+            swarm_tool["inputSchema"]["properties"]["mode"]["enum"],
+            json!(["skydive", "burst", "team"])
+        );
+        assert_eq!(
+            swarm_tool["inputSchema"]["properties"]["mode"]["default"],
+            json!("skydive")
+        );
+
+        // 2. Verify aether_status surfaces pending_prompts
+        let status_call = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": { "name": "aether_status", "arguments": {} }
+        })
+        .to_string();
+        let status_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_message(&status_call, &backend).await.unwrap())
+                .unwrap();
+        assert_eq!(status_resp["result"]["isError"], false);
+        let status_json: Value =
+            serde_json::from_str(status_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(status_json["pending_prompts"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            status_json["pending_prompts"][0]["text"],
+            "organize my open browser tabs"
+        );
+        assert_eq!(status_json["pending_prompts"][0]["from_voice"], true);
+
+        // 3. Verify aether_observe surfaces pending_prompts
+        let obs_call = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": { "name": "aether_observe", "arguments": {} }
+        })
+        .to_string();
+        let obs_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_message(&obs_call, &backend).await.unwrap())
+                .unwrap();
+        assert_eq!(obs_resp["result"]["isError"], false);
+        let obs_text = obs_resp["result"]["content"][1]["text"].as_str().unwrap();
+        let obs_json: Value = serde_json::from_str(obs_text).unwrap();
+        assert_eq!(obs_json["pending_prompts"].as_array().unwrap().len(), 1);
+        assert_eq!(obs_json["pending_prompts"][0]["mode"], "team");
     }
 }

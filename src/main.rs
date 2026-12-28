@@ -1,44 +1,53 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! Aether v3.0 — Antigravity-Powered 120fps Liquid Glass Multi-Cursor Engine for Windows 11.
+//! Aether v4.0 — Antigravity-Powered 120fps Liquid Glass Multi-Cursor Engine for Windows 11.
 //!
 //! Single standalone native Rust binary (`Aether.exe`) supporting:
 //! - Default (no args / double-click / `--daemon`): Single-instance 120fps Obsidian Liquid Glass
-//!   right-side cursor dock + click-through multi-cursor overlay + `<1ms` `Esc × 2` kill hook +
-//!   loopback HTTP/1.1 IPC & Streamable HTTP MCP server (`http://127.0.0.1:47821`).
+//!   right-side cursor dock + movable Prompt Bar + Quick Tasks Drawer + live Voice (`Ctrl+Space` PTT) +
+//!   click-through multi-cursor overlay + `<1ms` `Esc × 2` kill hook + loopback HTTP/1.1 IPC &
+//!   Streamable HTTP MCP server (`http://127.0.0.1:47821`).
 //! - `--mcp`: 100% spec-compliant Stdio JSON-RPC 2.0 MCP server for Antigravity IDE (auto-wakes
 //!   the GUI daemon silently if not already running).
 //! - `--connect-antigravity` (alias `--install-skill`): 1-click Antigravity `mcp_config.json`
 //!   registration + embedded `aether-desktop/SKILL.md` installation.
 //! - `--install-fl-bridge`: 1-click embedded FL Studio MIDI bridge + Piano Roll script installer.
-//! - `--version`: Prints `Aether 3.0.0`.
+//! - `--version`: Prints `Aether 4.0.0`.
 
+pub mod config;
 pub mod fl_studio;
 pub mod installer;
+pub mod instant;
 pub mod ipc;
 pub mod mcp;
 pub mod memory;
 pub mod physics;
 pub mod platform;
 pub mod protocol;
+pub mod voice;
 
-// Compatibility module aliases matching `docs/V3_RUST_ARCHITECTURE.md`
+// Compatibility module aliases matching architecture docs
 pub use platform as win_glass;
 pub use platform as win_input;
 
+use std::collections::VecDeque;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
+use crate::config::ConfigStore;
 use crate::fl_studio::FlStudioEngine;
 use crate::ipc::AppState;
 use crate::memory::SessionMemory;
 use crate::physics::PhysicsEngine;
-use crate::platform::{DesktopObserver, GlassEngineHandle, KillSwitch, PhysicalInputArbiter};
-use crate::protocol::{PaceMode, AETHER_VERSION};
+use crate::platform::{
+    DesktopObserver, GlassEngineHandle, KillSwitch, PhysicalInputArbiter, UiCommand,
+};
+use crate::protocol::{IpcCommand, PromptSubmitRequest, AETHER_VERSION};
+use crate::voice::VoiceEngine;
 
 fn init_tracing() {
     // CRITICAL: Always write logs strictly to stderr so `--mcp` stdout JSON-RPC stays 100% pure.
@@ -164,6 +173,7 @@ fn run_gui_daemon_mode() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let config = ConfigStore::load_or_default();
     let kill_switch = KillSwitch::new();
     let arbiter = PhysicalInputArbiter::new(Arc::clone(&kill_switch));
     let observer = DesktopObserver::new();
@@ -174,18 +184,149 @@ fn run_gui_daemon_mode() -> ExitCode {
     let _ = fl.ensure_scripts_installed();
 
     let (screen_w, screen_h, _dpi) = arbiter.screen_metrics();
-    let physics = PhysicsEngine::shared(screen_w, screen_h, PaceMode::Fast);
+    let physics = PhysicsEngine::shared_with_mode(screen_w, screen_h, config.mode());
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Spawn the native Win32 120fps Liquid Glass Right-Side Cursor Dock + Click-Through Overlay + System Tray.
+    // Spawn the native Win32 120fps Liquid Glass Dock + Popover + Drawer + Prompt Bar + Overlay + Tray.
     let quit_tx = shutdown_tx.clone();
     let on_quit: Arc<dyn Fn() + Send + Sync + 'static> = Arc::new(move || {
         let _ = quit_tx.send(true);
     });
     let glass = GlassEngineHandle::spawn(Arc::clone(&physics), Arc::clone(&kill_switch), on_quit);
+    glass.attach_config(config.clone());
+    glass.set_mode_visual(config.mode());
 
-    // Register <1ms Esc × 2 kill callback: release physical modifiers, snap cursors back to dock, hide overlay.
+    // Late-bound Arc<AppState> slot so VoiceEngine & UI callbacks dispatch straight into `ipc::dispatch_ipc_command`.
+    let state_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::new(Mutex::new(None));
+
+    let voice_rt = rt.handle().clone();
+    let voice_state_slot = Arc::clone(&state_slot);
+    let voice_glass = glass.clone();
+    let on_voice_transcript: Arc<dyn Fn(PromptSubmitRequest) + Send + Sync + 'static> =
+        Arc::new(move |req| {
+            let st_opt = voice_state_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(st) = st_opt {
+                voice_glass.set_voice_state(st.voice.state());
+                voice_rt.spawn(async move {
+                    let _ = ipc::dispatch_ipc_command(&st, IpcCommand::SubmitPrompt(req)).await;
+                });
+            }
+        });
+    let voice = VoiceEngine::new(config.clone(), Arc::clone(&physics), on_voice_transcript);
+
+    let state = Arc::new(AppState {
+        started_at: Instant::now(),
+        ipc_addr: ipc::ipc_addr(),
+        config: config.clone(),
+        voice: voice.clone(),
+        pending_prompts: Arc::new(Mutex::new(VecDeque::new())),
+        cached_uia: Arc::new(Mutex::new(Vec::new())),
+        physics: Arc::clone(&physics),
+        memory,
+        kill_switch: Arc::clone(&kill_switch),
+        arbiter: arbiter.clone(),
+        observer,
+        glass: glass.clone(),
+        fl,
+        shutdown_tx: shutdown_tx.clone(),
+    });
+    {
+        let mut slot = state_slot.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(Arc::clone(&state));
+    }
+
+    // Wire Dock, Popover, Left Quick Tasks Drawer, and Movable Prompt Bar commands straight to IPC dispatcher.
+    {
+        let ui_rt = rt.handle().clone();
+        let ui_state = Arc::clone(&state);
+        glass.register_on_ui_command(Arc::new(move |cmd: UiCommand| {
+            let st = Arc::clone(&ui_state);
+            match cmd {
+                UiCommand::SetMode(mode) => {
+                    ui_rt.spawn(async move {
+                        let _ = ipc::dispatch_ipc_command(&st, IpcCommand::SetMode { mode }).await;
+                    });
+                }
+                UiCommand::SubmitPrompt(req) => {
+                    ui_rt.spawn(async move {
+                        let _ =
+                            ipc::dispatch_ipc_command(&st, IpcCommand::SubmitPrompt(req)).await;
+                    });
+                }
+                UiCommand::TogglePromptBar => {
+                    ui_rt.spawn(async move {
+                        let _ = ipc::dispatch_ipc_command(&st, IpcCommand::TogglePromptBar).await;
+                    });
+                }
+                UiCommand::ToggleDrawer => {
+                    ui_rt.spawn(async move {
+                        let _ = ipc::dispatch_ipc_command(&st, IpcCommand::ToggleDrawer).await;
+                    });
+                }
+                UiCommand::AddCustomTask(task) => {
+                    ui_rt.spawn(async move {
+                        let _ =
+                            ipc::dispatch_ipc_command(&st, IpcCommand::AddCustomTask(task)).await;
+                    });
+                }
+                UiCommand::RemoveCustomTask { id } => {
+                    ui_rt.spawn(async move {
+                        let _ =
+                            ipc::dispatch_ipc_command(&st, IpcCommand::RemoveCustomTask { id })
+                                .await;
+                    });
+                }
+                UiCommand::ToggleVoice => {
+                    ui_rt.spawn(async move {
+                        let _ = ipc::dispatch_ipc_command(&st, IpcCommand::ToggleVoice).await;
+                    });
+                }
+                UiCommand::EmergencyStop => {
+                    st.emergency_stop("ui_stop");
+                }
+                UiCommand::ConnectAntigravity => {
+                    if let Err(err) = installer::connect_antigravity(None) {
+                        tracing::warn!("Connect Antigravity failed: {err}");
+                    }
+                }
+                UiCommand::InstallFlBridge => {
+                    if let Err(err) = fl_studio::install_fl_scripts(None) {
+                        tracing::warn!("Install FL Bridge failed: {err}");
+                    }
+                }
+                UiCommand::Quit => {
+                    st.request_shutdown();
+                }
+            }
+        }));
+    }
+
+    // Wire Push-to-Talk hotkey (default `Ctrl+Space`) to VoiceEngine + Prompt Bar visual ring state.
+    kill_switch.set_ptt_hotkey(&config.ptt_hotkey());
+    {
+        let press_voice = voice.clone();
+        let press_glass = glass.clone();
+        let release_voice = voice.clone();
+        let release_glass = glass.clone();
+        kill_switch.register_on_ptt(
+            Box::new(move || {
+                press_voice.begin_ptt();
+                press_glass.set_voice_state(press_voice.state());
+                press_glass.wake();
+            }),
+            Box::new(move || {
+                release_voice.end_ptt();
+                release_glass.set_voice_state(release_voice.state());
+                release_glass.wake();
+            }),
+        );
+    }
+
+    // Register <1ms Esc × 2 kill callback: release physical modifiers, clear shimmer/RMS, dock cursors, hide overlay.
     {
         let ks_physics = Arc::clone(&physics);
         let ks_arbiter = arbiter.clone();
@@ -194,6 +335,8 @@ fn run_gui_daemon_mode() -> ExitCode {
             ks_arbiter.release_all_modifiers_sync();
             {
                 let mut eng = ks_physics.lock().unwrap_or_else(|e| e.into_inner());
+                eng.set_listening_rms(0.0);
+                eng.set_thinking_shimmer(false);
                 eng.recall_all_to_dock();
             }
             ks_glass.hide_overlay_now();
@@ -202,20 +345,7 @@ fn run_gui_daemon_mode() -> ExitCode {
     }
     kill_switch.start_global_hook();
 
-    let state = Arc::new(AppState {
-        started_at: Instant::now(),
-        ipc_addr: ipc::ipc_addr(),
-        physics,
-        memory,
-        kill_switch: Arc::clone(&kill_switch),
-        arbiter,
-        observer,
-        glass: glass.clone(),
-        fl,
-        shutdown_tx: shutdown_tx.clone(),
-    });
-
-    // Listen for Ctrl+C / SIGINT for clean CLI/dev shutdown alongside tray/popover `Quit Aether`.
+    // Listen for Ctrl+C / SIGINT for clean CLI/dev shutdown alongside tray `Quit Aether`.
     let sig_tx = shutdown_tx.clone();
     rt.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -225,7 +355,8 @@ fn run_gui_daemon_mode() -> ExitCode {
 
     let server_res = rt.block_on(ipc::run_http_server(Arc::clone(&state), shutdown_rx));
 
-    // Clean teardown: unhook WH_KEYBOARD_LL / WH_MOUSE_LL and destroy overlay/dock/tray HWNDs.
+    // Clean teardown: stop voice, unhook WH_KEYBOARD_LL / WH_MOUSE_LL, destroy overlay/dock/tray HWNDs.
+    voice.shutdown();
     kill_switch.shutdown();
     glass.shutdown();
 

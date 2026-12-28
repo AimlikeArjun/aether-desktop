@@ -1,9 +1,9 @@
 [package]
 name = "aether"
-version = "3.0.0"
+version = "4.0.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Aether v3.0 — Antigravity-Powered 120fps Liquid Glass Multi-Cursor Engine for Windows 11"
+description = "Aether v4.0 — Antigravity-Powered 120fps Liquid Glass Skydive, Burst & Team Engine for Windows 11"
 license = "MIT"
 build = "build.rs"
 
@@ -37,6 +37,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Media_SpeechRecognition",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Dwm",
@@ -44,11 +52,14 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Imaging",
     "Win32_Media",
     "Win32_Media_Audio",
+    "Win32_Media_Speech",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
@@ -64,6 +75,9 @@ windows = { version = "0.58", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

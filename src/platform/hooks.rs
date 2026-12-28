@@ -1,18 +1,20 @@
-//! Hardware-level `<1ms` safety hooks (`WH_KEYBOARD_LL` + `WH_MOUSE_LL`) for Aether v3.0.
+//! Hardware-level `<1ms` safety hooks (`WH_KEYBOARD_LL` + `WH_MOUSE_LL`) for Aether v4.0.
 //!
 //! Guarantees:
 //! - Double-`Esc` (`Esc × 2` within `450ms`) trips an atomic kill flag in `<1ms` and fires
 //!   registered emergency-stop callbacks.
+//! - Push-to-Talk hotkey chord detection (default `"Ctrl+Space"`, dynamically updatable via
+//!   `set_ptt_hotkey`) with lock-free press/release transition callbacks (`register_on_ptt`).
 //! - Physical mouse movement (`>24px`) or physical clicks while `agents_active` is `true`
 //!   set the user-yield flag so Aether yields control immediately.
+//! - Hook-loss fail-safe watchdog: if Windows drops `WH_KEYBOARD_LL` while `agents_active` is
+//!   `true`, `hooks_lost` trips `KillSwitch` and releases all modifiers immediately.
 //! - **NEVER swallows or blocks a single input event**: unconditionally calls
 //!   `CallNextHookEx(None, n_code, w_param, l_param)` on every keyboard & mouse event.
 //! - Ignores Aether-injected events (`LLKHF_INJECTED`, `LLMHF_INJECTED`, and
 //!   `dwExtraInfo == AETHER_EXTRA_INFO`).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-#[cfg(windows)]
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -21,27 +23,117 @@ use std::time::Instant;
 /// so the low-level safety hooks instantly recognize and ignore Aether's own synthetic input.
 pub const AETHER_EXTRA_INFO: usize = 0xAE74_E801;
 
+/// Default Push-to-Talk hotkey chord.
+pub const DEFAULT_PTT_HOTKEY: &str = "Ctrl+Space";
+
 /// Maximum interval between two physical `Esc` presses to trip the hardware kill switch.
 pub const DOUBLE_ESC_WINDOW_MS: u64 = 450;
 
 /// Physical mouse displacement threshold (in pixels) while agents are active to signal user yield.
 pub const PHYSICAL_MOUSE_YIELD_PX: i32 = 24;
 
+// Modifier bitmask bits for lock-free PTT chord tracking inside `KillSwitch`.
+const MOD_CTRL: u32 = 1 << 0;
+const MOD_ALT: u32 = 1 << 1;
+const MOD_SHIFT: u32 = 1 << 2;
+const MOD_WIN: u32 = 1 << 3;
+
 type Callback = Box<dyn Fn() + Send + Sync + 'static>;
 
-/// Hardware-level `<1ms` double-Escape kill switch & physical-user-yield monitor.
+/// Parsed Push-to-Talk chord stored atomically for zero-lock hook-proc evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedChord {
+    required_mods: u32,
+    trigger_vk: u32,
+}
+
+impl Default for ParsedChord {
+    fn default() -> Self {
+        Self {
+            required_mods: MOD_CTRL,
+            trigger_vk: 0x20, // VK_SPACE
+        }
+    }
+}
+
+fn parse_ptt_chord(chord: &str) -> ParsedChord {
+    let mut required_mods = 0u32;
+    let mut trigger_vk = 0u32;
+
+    for raw in chord.split('+') {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" | "lctrl" | "rctrl" | "lcontrol" | "rcontrol" => {
+                required_mods |= MOD_CTRL;
+            }
+            "alt" | "menu" | "lalt" | "ralt" | "lmenu" | "rmenu" | "option" => {
+                required_mods |= MOD_ALT;
+            }
+            "shift" | "lshift" | "rshift" => {
+                required_mods |= MOD_SHIFT;
+            }
+            "win" | "lwin" | "rwin" | "super" | "meta" | "cmd" | "command" | "windows" => {
+                required_mods |= MOD_WIN;
+            }
+            other => {
+                if let Some(vk) = crate::platform::input::vk_from_name(other) {
+                    trigger_vk = vk as u32;
+                }
+            }
+        }
+    }
+
+    if trigger_vk == 0 {
+        ParsedChord::default()
+    } else {
+        ParsedChord {
+            required_mods,
+            trigger_vk,
+        }
+    }
+}
+
+#[inline]
+fn modifier_bit_for_vk(vk: u32) -> u32 {
+    match vk {
+        0x11 | 0xA2 | 0xA3 => MOD_CTRL,
+        0x12 | 0xA4 | 0xA5 => MOD_ALT,
+        0x10 | 0xA0 | 0xA1 => MOD_SHIFT,
+        0x5B | 0x5C => MOD_WIN,
+        _ => 0,
+    }
+}
+
+/// Hardware-level `<1ms` double-Escape kill switch, Push-to-Talk chord detector,
+/// physical-user-yield monitor, and hook-loss fail-safe watchdog.
 pub struct KillSwitch {
     tripped: AtomicBool,
     trigger_count: AtomicU64,
     user_yielded: AtomicBool,
     agents_active: AtomicBool,
+    hooks_lost: AtomicBool,
+    kb_hook_installed: AtomicBool,
     last_esc_ms: AtomicU64,
     epoch: Instant,
     mouse_anchor_set: AtomicBool,
     mouse_anchor_x: AtomicI32,
     mouse_anchor_y: AtomicI32,
+
+    // Lock-free Push-to-Talk state
+    ptt_label: Mutex<String>,
+    ptt_required_mods: AtomicU32,
+    ptt_trigger_vk: AtomicU32,
+    held_mods: AtomicU32,
+    ptt_trigger_held: AtomicBool,
+    ptt_active: AtomicBool,
+
     on_trip: Mutex<Vec<Callback>>,
     on_yield: Mutex<Vec<Callback>>,
+    on_ptt_press: Mutex<Vec<Callback>>,
+    on_ptt_release: Mutex<Vec<Callback>>,
     running: AtomicBool,
     #[cfg(windows)]
     hook_thread_id: AtomicU32,
@@ -60,6 +152,16 @@ pub type SafetyHooks = KillSwitch;
 enum HookSignal {
     Trip,
     Yield,
+    PttPress,
+    PttRelease,
+}
+
+/// Outcome of a lock-free PTT key-transition check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PttTransition {
+    None,
+    Pressed,
+    Released,
 }
 
 impl std::fmt::Debug for KillSwitch {
@@ -69,6 +171,9 @@ impl std::fmt::Debug for KillSwitch {
             .field("trigger_count", &self.trigger_count())
             .field("user_yielded", &self.is_user_yielded())
             .field("agents_active", &self.agents_active())
+            .field("hooks_lost", &self.hooks_lost())
+            .field("ptt_hotkey", &self.ptt_hotkey())
+            .field("ptt_active", &self.is_ptt_active())
             .field("running", &self.running.load(Ordering::Acquire))
             .finish()
     }
@@ -77,18 +182,29 @@ impl std::fmt::Debug for KillSwitch {
 impl KillSwitch {
     /// Construct a new `KillSwitch` wrapped in an `Arc`.
     pub fn new() -> Arc<Self> {
+        let default_chord = parse_ptt_chord(DEFAULT_PTT_HOTKEY);
         Arc::new(Self {
             tripped: AtomicBool::new(false),
             trigger_count: AtomicU64::new(0),
             user_yielded: AtomicBool::new(false),
             agents_active: AtomicBool::new(false),
+            hooks_lost: AtomicBool::new(false),
+            kb_hook_installed: AtomicBool::new(false),
             last_esc_ms: AtomicU64::new(0),
             epoch: Instant::now(),
             mouse_anchor_set: AtomicBool::new(false),
             mouse_anchor_x: AtomicI32::new(0),
             mouse_anchor_y: AtomicI32::new(0),
+            ptt_label: Mutex::new(DEFAULT_PTT_HOTKEY.to_string()),
+            ptt_required_mods: AtomicU32::new(default_chord.required_mods),
+            ptt_trigger_vk: AtomicU32::new(default_chord.trigger_vk),
+            held_mods: AtomicU32::new(0),
+            ptt_trigger_held: AtomicBool::new(false),
+            ptt_active: AtomicBool::new(false),
             on_trip: Mutex::new(Vec::new()),
             on_yield: Mutex::new(Vec::new()),
+            on_ptt_press: Mutex::new(Vec::new()),
+            on_ptt_release: Mutex::new(Vec::new()),
             running: AtomicBool::new(false),
             #[cfg(windows)]
             hook_thread_id: AtomicU32::new(0),
@@ -117,6 +233,7 @@ impl KillSwitch {
         {
             return;
         }
+        self.hooks_lost.store(false, Ordering::Release);
 
         #[cfg(windows)]
         {
@@ -125,6 +242,7 @@ impl KillSwitch {
 
         #[cfg(not(windows))]
         {
+            self.kb_hook_installed.store(true, Ordering::Release);
             tracing::debug!("KillSwitch mock safety hooks active (non-Windows target)");
         }
     }
@@ -132,6 +250,71 @@ impl KillSwitch {
     /// Convenience alias for [`KillSwitch::start_global_hook`].
     pub fn start(self: &Arc<Self>) {
         self.start_global_hook();
+    }
+
+    /// Dynamically update the Push-to-Talk hotkey chord (e.g. `"Ctrl+Space"`, `"Alt+Space"`, `"F9"`).
+    pub fn set_ptt_hotkey(&self, chord: &str) {
+        let trimmed = chord.trim();
+        let label = if trimmed.is_empty() {
+            DEFAULT_PTT_HOTKEY.to_string()
+        } else {
+            trimmed.to_string()
+        };
+        let parsed = parse_ptt_chord(&label);
+        self.ptt_required_mods
+            .store(parsed.required_mods, Ordering::Release);
+        self.ptt_trigger_vk
+            .store(parsed.trigger_vk, Ordering::Release);
+        self.held_mods.store(0, Ordering::Release);
+        self.ptt_trigger_held.store(false, Ordering::Release);
+        self.ptt_active.store(false, Ordering::Release);
+
+        let mut guard = self.ptt_label.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = label;
+    }
+
+    /// Return the currently configured Push-to-Talk hotkey chord label.
+    pub fn ptt_hotkey(&self) -> String {
+        self.ptt_label
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return `true` while the Push-to-Talk chord is currently held down.
+    #[inline]
+    pub fn is_ptt_active(&self) -> bool {
+        self.ptt_active.load(Ordering::Acquire)
+    }
+
+    /// Register Push-to-Talk press and release callbacks.
+    pub fn register_on_ptt(&self, on_press: Callback, on_release: Callback) {
+        {
+            let mut guard = self.on_ptt_press.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(on_press);
+        }
+        {
+            let mut guard = self.on_ptt_release.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(on_release);
+        }
+    }
+
+    /// Return `true` if Windows silently dropped `WH_KEYBOARD_LL` (triggering the fail-safe).
+    #[inline]
+    pub fn hooks_lost(&self) -> bool {
+        self.hooks_lost.load(Ordering::Acquire)
+    }
+
+    /// Fail-safe handler invoked if `WH_KEYBOARD_LL` is lost while agents are active.
+    /// Marks `hooks_lost`, releases all modifiers, and trips the kill switch immediately.
+    pub fn trigger_hooks_lost_failsafe(&self) {
+        self.kb_hook_installed.store(false, Ordering::Release);
+        self.hooks_lost.store(true, Ordering::Release);
+        if self.agents_active.load(Ordering::Acquire) {
+            tracing::error!("WH_KEYBOARD_LL hook lost while agents active; tripping kill switch!");
+            crate::platform::input::release_all_modifiers();
+            self.trip();
+        }
     }
 
     /// Immediately trip the kill switch, increment `trigger_count`, and invoke all registered callbacks.
@@ -149,7 +332,7 @@ impl KillSwitch {
         self.mouse_anchor_set.store(false, Ordering::Release);
     }
 
-    /// Return `true` if the kill switch has been tripped (`Esc × 2` or explicit `trip()`).
+    /// Return `true` if the kill switch has been tripped (`Esc × 2`, `hooks_lost`, or explicit `trip()`).
     #[inline]
     pub fn is_tripped(&self) -> bool {
         self.tripped.load(Ordering::Acquire)
@@ -169,12 +352,16 @@ impl KillSwitch {
 
     /// Mark whether Aether cursors/agents are currently actively controlling the desktop.
     ///
-    /// While `true`, physical user mouse movement (`>24px`) or physical clicks set `user_yielded`.
+    /// While `true`, physical user mouse movement (`>24px`) or physical clicks set `user_yielded`,
+    /// and a lost `WH_KEYBOARD_LL` hook trips the fail-safe immediately.
     pub fn set_agents_active(&self, active: bool) {
         self.agents_active.store(active, Ordering::Release);
         self.mouse_anchor_set.store(false, Ordering::Release);
         if !active {
             self.user_yielded.store(false, Ordering::Release);
+        } else if self.hooks_lost.load(Ordering::Acquire) {
+            crate::platform::input::release_all_modifiers();
+            self.trip();
         }
     }
 
@@ -222,6 +409,20 @@ impl KillSwitch {
         }
     }
 
+    fn invoke_ptt_press_callbacks(&self) {
+        let guard = self.on_ptt_press.lock().unwrap_or_else(|e| e.into_inner());
+        for cb in guard.iter() {
+            cb();
+        }
+    }
+
+    fn invoke_ptt_release_callbacks(&self) {
+        let guard = self.on_ptt_release.lock().unwrap_or_else(|e| e.into_inner());
+        for cb in guard.iter() {
+            cb();
+        }
+    }
+
     /// Lock-free hot-path handler called on each physical `VK_ESCAPE` keydown.
     /// Returns `true` if this press completed a `<450ms` double-`Esc` kill gesture.
     pub(crate) fn handle_physical_esc_at(&self, now_ms: u64) -> bool {
@@ -233,6 +434,35 @@ impl KillSwitch {
             return true;
         }
         false
+    }
+
+    /// Lock-free hot-path handler tracking the configured Push-to-Talk chord transitions.
+    pub(crate) fn handle_physical_key_for_ptt(&self, vk: u32, down: bool) -> PttTransition {
+        let mod_bit = modifier_bit_for_vk(vk);
+        if mod_bit != 0 {
+            if down {
+                self.held_mods.fetch_or(mod_bit, Ordering::AcqRel);
+            } else {
+                self.held_mods.fetch_and(!mod_bit, Ordering::AcqRel);
+            }
+        }
+
+        let trigger_vk = self.ptt_trigger_vk.load(Ordering::Acquire);
+        if vk == trigger_vk {
+            self.ptt_trigger_held.store(down, Ordering::Release);
+        }
+
+        let req_mods = self.ptt_required_mods.load(Ordering::Acquire);
+        let cur_mods = self.held_mods.load(Ordering::Acquire);
+        let trigger_held = self.ptt_trigger_held.load(Ordering::Acquire);
+        let should_be_active = trigger_held && (cur_mods & req_mods) == req_mods;
+
+        let was_active = self.ptt_active.swap(should_be_active, Ordering::AcqRel);
+        match (was_active, should_be_active) {
+            (false, true) => PttTransition::Pressed,
+            (true, false) => PttTransition::Released,
+            _ => PttTransition::None,
+        }
     }
 
     /// Lock-free hot-path handler called on each physical mouse event.
@@ -279,6 +509,15 @@ impl KillSwitch {
         }
     }
 
+    /// Test / mock helper: simulate a physical key transition for PTT chord testing.
+    pub fn simulate_physical_key(&self, vk: u32, down: bool) {
+        match self.handle_physical_key_for_ptt(vk, down) {
+            PttTransition::Pressed => self.invoke_ptt_press_callbacks(),
+            PttTransition::Released => self.invoke_ptt_release_callbacks(),
+            PttTransition::None => {}
+        }
+    }
+
     /// Test / mock helper: simulate a physical mouse move or click at `(x, y)`.
     pub fn simulate_physical_mouse(&self, x: i32, y: i32, is_click: bool) {
         if self.handle_physical_mouse_event(x, y, is_click) {
@@ -291,6 +530,7 @@ impl KillSwitch {
         if !self.running.swap(false, Ordering::AcqRel) {
             return;
         }
+        self.kb_hook_installed.store(false, Ordering::Release);
 
         #[cfg(windows)]
         {
@@ -334,11 +574,12 @@ mod win_hooks {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
         TranslateMessage, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
+        LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+        WM_SYSKEYUP,
     };
 
-    use super::{HookSignal, KillSwitch, AETHER_EXTRA_INFO};
+    use super::{HookSignal, KillSwitch, PttTransition, AETHER_EXTRA_INFO};
 
     static GLOBAL_KILL_SWITCH: OnceLock<Mutex<Option<Weak<KillSwitch>>>> = OnceLock::new();
 
@@ -366,15 +607,25 @@ mod win_hooks {
     ) -> LRESULT {
         if n_code >= 0 {
             let msg = w_param.0 as u32;
-            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+            if is_down || is_up {
                 let kb = &*(l_param.0 as *const KBDLLHOOKSTRUCT);
                 let is_injected = (kb.flags.0 & LLKHF_INJECTED.0) != 0
                     || kb.dwExtraInfo == AETHER_EXTRA_INFO;
-                if !is_injected && kb.vkCode == VK_ESCAPE.0 as u32 {
+                if !is_injected {
                     if let Some(ks) = current_kill_switch() {
-                        let now_ms = ks.elapsed_ms();
-                        if ks.handle_physical_esc_at(now_ms) {
-                            dispatch_signal(&ks, HookSignal::Trip);
+                        if is_down && kb.vkCode == VK_ESCAPE.0 as u32 {
+                            let now_ms = ks.elapsed_ms();
+                            if ks.handle_physical_esc_at(now_ms) {
+                                dispatch_signal(&ks, HookSignal::Trip);
+                            }
+                        }
+
+                        match ks.handle_physical_key_for_ptt(kb.vkCode, is_down) {
+                            PttTransition::Pressed => dispatch_signal(&ks, HookSignal::PttPress),
+                            PttTransition::Released => dispatch_signal(&ks, HookSignal::PttRelease),
+                            PttTransition::None => {}
                         }
                     }
                 }
@@ -429,6 +680,8 @@ mod win_hooks {
                     match sig {
                         HookSignal::Trip => ks_notify.invoke_trip_callbacks(),
                         HookSignal::Yield => ks_notify.invoke_yield_callbacks(),
+                        HookSignal::PttPress => ks_notify.invoke_ptt_press_callbacks(),
+                        HookSignal::PttRelease => ks_notify.invoke_ptt_release_callbacks(),
                     }
                 }
             })
@@ -451,9 +704,13 @@ mod win_hooks {
 
                 let kb_hook: Option<HHOOK> =
                     match SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook_proc), hinst, 0) {
-                        Ok(h) => Some(h),
+                        Ok(h) => {
+                            ks_hook.kb_hook_installed.store(true, Ordering::Release);
+                            Some(h)
+                        }
                         Err(e) => {
                             tracing::warn!("Failed to install WH_KEYBOARD_LL hook: {e}");
+                            ks_hook.trigger_hooks_lost_failsafe();
                             None
                         }
                     };
@@ -479,12 +736,18 @@ mod win_hooks {
                     }
                 }
 
+                // If the hook message loop exited unexpectedly while still running, trip fail-safe!
+                if ks_hook.running.load(Ordering::Acquire) {
+                    ks_hook.trigger_hooks_lost_failsafe();
+                }
+
                 if let Some(h) = kb_hook {
                     let _ = UnhookWindowsHookEx(h);
                 }
                 if let Some(h) = mouse_hook {
                     let _ = UnhookWindowsHookEx(h);
                 }
+                ks_hook.kb_hook_installed.store(false, Ordering::Release);
                 ks_hook.hook_thread_id.store(0, Ordering::Release);
             });
 
@@ -496,6 +759,7 @@ mod win_hooks {
             Err(e) => {
                 tracing::error!("Failed to spawn Win32 hook thread: {e}");
                 ks.running.store(false, Ordering::Release);
+                ks.trigger_hooks_lost_failsafe();
             }
         }
     }
@@ -599,5 +863,68 @@ mod tests {
         assert_eq!(yields.load(Ordering::SeqCst), 2);
 
         ks.stop();
+    }
+
+    #[test]
+    fn ptt_chord_press_release_and_dynamic_rebind() {
+        let ks = KillSwitch::new();
+        let presses = Arc::new(AtomicUsize::new(0));
+        let releases = Arc::new(AtomicUsize::new(0));
+        let p = Arc::clone(&presses);
+        let r = Arc::clone(&releases);
+        ks.register_on_ptt(
+            Box::new(move || {
+                p.fetch_add(1, Ordering::SeqCst);
+            }),
+            Box::new(move || {
+                r.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+
+        assert_eq!(ks.ptt_hotkey(), "Ctrl+Space");
+        // Default Ctrl+Space
+        ks.simulate_physical_key(0x11, true); // Ctrl down
+        assert!(!ks.is_ptt_active());
+        ks.simulate_physical_key(0x20, true); // Space down -> press!
+        assert!(ks.is_ptt_active());
+        ks.simulate_physical_key(0x20, true); // Repeat Space -> ignored!
+        assert_eq!(presses.load(Ordering::SeqCst), 1);
+        ks.simulate_physical_key(0x20, false); // Space up -> release!
+        assert!(!ks.is_ptt_active());
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
+        ks.simulate_physical_key(0x11, false); // Ctrl up
+
+        // Dynamic rebind to Alt+Space
+        ks.set_ptt_hotkey("Alt+Space");
+        assert_eq!(ks.ptt_hotkey(), "Alt+Space");
+        ks.simulate_physical_key(0x11, true);
+        ks.simulate_physical_key(0x20, true);
+        assert!(!ks.is_ptt_active());
+        ks.simulate_physical_key(0x11, false);
+        ks.simulate_physical_key(0x20, false);
+
+        ks.simulate_physical_key(0x12, true); // Alt down
+        ks.simulate_physical_key(0x20, true); // Space down -> press!
+        assert!(ks.is_ptt_active());
+        assert_eq!(presses.load(Ordering::SeqCst), 2);
+        ks.simulate_physical_key(0x12, false); // Alt up -> release!
+        assert!(!ks.is_ptt_active());
+        assert_eq!(releases.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn hooks_lost_failsafe_trips_when_agents_active() {
+        let ks = KillSwitch::new();
+        assert!(!ks.hooks_lost());
+
+        // While idle, marks lost without tripping
+        ks.trigger_hooks_lost_failsafe();
+        assert!(ks.hooks_lost());
+        assert!(!ks.is_tripped());
+
+        // Activating agents while hooks_lost is true immediately trips fail-safe
+        ks.set_agents_active(true);
+        assert!(ks.is_tripped());
+        assert!(ks.trigger_count() >= 1);
     }
 }

@@ -201,6 +201,77 @@ pub fn release_all_modifiers() {
     }
 }
 
+/// Return `true` when `keys` represents a destructive or system-lock hotkey chord
+/// (`Alt+F4`, `Ctrl+Q`, `Shift+Delete`, `Win+R`, `Win+L`).
+pub fn is_destructive_hotkey(keys: &[String]) -> bool {
+    if keys.len() < 2 {
+        return false;
+    }
+
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut has_win = false;
+    let mut has_f4 = false;
+    let mut has_q = false;
+    let mut has_delete = false;
+    let mut has_r = false;
+    let mut has_l = false;
+
+    for raw in keys {
+        match vk_from_name(raw) {
+            Some(0x11 | 0xA2 | 0xA3) => has_ctrl = true,
+            Some(0x12 | 0xA4 | 0xA5) => has_alt = true,
+            Some(0x10 | 0xA0 | 0xA1) => has_shift = true,
+            Some(0x5B | 0x5C) => has_win = true,
+            Some(0x73) => has_f4 = true,
+            Some(0x51) => has_q = true,
+            Some(0x2E) => has_delete = true,
+            Some(0x52) => has_r = true,
+            Some(0x4C) => has_l = true,
+            _ => {}
+        }
+    }
+
+    (has_alt && has_f4)
+        || (has_ctrl && has_q)
+        || (has_shift && has_delete)
+        || (has_win && has_r)
+        || (has_win && has_l)
+}
+
+/// Return `true` if the physical user is currently holding `Ctrl`, `Alt`, `Shift`, or `Win`
+/// (checked via Win32 `GetAsyncKeyState`). Always returns `false` on non-Windows targets.
+pub fn user_modifiers_held() -> bool {
+    #[cfg(windows)]
+    {
+        win_input_impl::any_physical_modifier_held()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Wait up to `120ms` for physical user-held modifiers to clear before synthesizing input.
+#[cfg(windows)]
+async fn wait_for_modifiers_clear(kill_switch: &KillSwitch) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_millis(120);
+    while win_input_impl::any_physical_modifier_held() {
+        if kill_switch.is_tripped() {
+            return Err("Aborted by Esc×2 kill switch".to_string());
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "Aborted synthetic input: user is physically holding modifier keys (Ctrl/Alt/Shift/Win)"
+                    .to_string(),
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    Ok(())
+}
+
 /// Mutex-serialized physical Win32 `SendInput` arbiter.
 ///
 /// Visual cursors glide concurrently in `PhysicsEngine` at 120fps, while each
@@ -400,7 +471,8 @@ impl PhysicalInputArbiter {
         Ok(())
     }
 
-    /// Type arbitrary Unicode text using batched `KEYEVENTF_UNICODE` `SendInput` syscalls.
+    /// Type arbitrary Unicode text using batched `KEYEVENTF_UNICODE` `SendInput` syscalls
+    /// (or safe `13ms`/char pacing when targeting Windows 11 Notepad `RichEditD2DPT` for `<=48` chars).
     pub async fn type_text_unicode(
         &self,
         text: &str,
@@ -412,6 +484,7 @@ impl PhysicalInputArbiter {
 
         #[cfg(windows)]
         {
+            wait_for_modifiers_clear(&self.kill_switch).await?;
             if clear_first {
                 win_input_impl::send_hotkey_vks(&[0x11, 0x41])?; // Ctrl+A
                 tokio::time::sleep(Duration::from_millis(12)).await;
@@ -420,7 +493,11 @@ impl PhysicalInputArbiter {
             }
             self.check_not_killed()?;
             if !text.is_empty() {
-                win_input_impl::send_unicode_text_batched(text)?;
+                if win_input_impl::is_notepad_foreground() && text.chars().count() <= 48 {
+                    win_input_impl::send_unicode_text_paced(text, 13, &self.kill_switch).await?;
+                } else {
+                    win_input_impl::send_unicode_text_batched(text)?;
+                }
             }
             if press_enter {
                 tokio::time::sleep(Duration::from_millis(8)).await;
@@ -437,12 +514,22 @@ impl PhysicalInputArbiter {
     }
 
     /// Press a hotkey chord (e.g., `["ctrl", "t"]`, `["ctrl", "shift", "p"]`) atomically.
+    ///
+    /// Automatically blocks unconfirmed destructive/system-lock chords (`Alt+F4`, `Ctrl+Q`,
+    /// `Shift+Delete`, `Win+R`, `Win+L`).
     pub async fn hotkey(&self, keys: &[String]) -> Result<(), String> {
         let _guard = self.lock.lock().await;
         self.check_not_killed()?;
 
         if keys.is_empty() {
             return Ok(());
+        }
+
+        if is_destructive_hotkey(keys) {
+            return Err(format!(
+                "Blocked destructive/system hotkey chord: {}",
+                keys.join("+")
+            ));
         }
 
         let mut vks = Vec::with_capacity(keys.len());
@@ -453,6 +540,7 @@ impl PhysicalInputArbiter {
 
         #[cfg(windows)]
         {
+            wait_for_modifiers_clear(&self.kill_switch).await?;
             win_input_impl::send_hotkey_vks(&vks)?;
         }
         #[cfg(not(windows))]
@@ -473,6 +561,7 @@ impl PhysicalInputArbiter {
 
         #[cfg(windows)]
         {
+            wait_for_modifiers_clear(&self.kill_switch).await?;
             for i in 0..count {
                 self.check_not_killed()?;
                 win_input_impl::send_key_vk(vk)?;
@@ -766,22 +855,53 @@ mod win_input_impl {
     use windows::Win32::Foundation::{BOOL, HWND};
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE,
-        MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-        MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+        KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+        MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+        MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-        IsIconic, IsWindow, SetForegroundWindow, ShowWindow, ASFW_ANY, SW_RESTORE, SW_SHOW,
-        WHEEL_DELTA,
+        AllowSetForegroundWindow, BringWindowToTop, GetClassNameW, GetForegroundWindow,
+        GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow, ShowWindow, ASFW_ANY,
+        SW_RESTORE, SW_SHOW, WHEEL_DELTA,
     };
 
     use crate::platform::capture::screen_metrics;
-    use crate::platform::hooks::AETHER_EXTRA_INFO;
+    use crate::platform::hooks::{KillSwitch, AETHER_EXTRA_INFO};
     use crate::platform::input::{is_extended_vk, px_to_virtual_abs, MouseButton};
+
+    /// Return `true` if any physical modifier key (`Ctrl`, `Alt`, `Shift`, `Win`) is currently held.
+    pub fn any_physical_modifier_held() -> bool {
+        const CHECK_VKS: [i32; 6] = [
+            0x11, // VK_CONTROL
+            0x12, // VK_MENU (Alt)
+            0x10, // VK_SHIFT
+            0x5B, // VK_LWIN
+            0x5C, // VK_RWIN
+            0xA5, // VK_RMENU
+        ];
+        unsafe { CHECK_VKS.iter().any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0) }
+    }
+
+    /// Return `true` when the foreground window is Windows 11 Notepad (`RichEditD2DPT` / `Notepad`).
+    pub fn is_notepad_foreground() -> bool {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_invalid() {
+                return false;
+            }
+            let mut buf = [0u16; 128];
+            let len = GetClassNameW(fg, &mut buf);
+            if len <= 0 {
+                return false;
+            }
+            let cls = String::from_utf16_lossy(&buf[..len as usize]);
+            cls.eq_ignore_ascii_case("RichEditD2DPT") || cls.eq_ignore_ascii_case("Notepad")
+        }
+    }
 
     fn send_inputs(inputs: &[INPUT]) -> Result<(), String> {
         if inputs.is_empty() {
@@ -941,6 +1061,35 @@ mod win_input_impl {
         // Dispatch in chunks of up to 512 INPUT events (single syscall for all normal strings).
         for chunk in batch.chunks(512) {
             send_inputs(chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Pace `KEYEVENTF_UNICODE` 1 char per `SendInput` with `gap_ms` (12–15ms) so
+    /// Windows 11 Notepad (`RichEditD2DPT`) never drops or repeats characters.
+    pub async fn send_unicode_text_paced(
+        text: &str,
+        gap_ms: u64,
+        kill_switch: &KillSwitch,
+    ) -> Result<(), String> {
+        let normalized = text.replace("\r\n", "\n");
+        let gap = std::time::Duration::from_millis(gap_ms.clamp(12, 15));
+
+        for ch in normalized.chars() {
+            if kill_switch.is_tripped() {
+                return Err("Typing aborted by Esc×2 kill switch".to_string());
+            }
+            match ch {
+                '\n' | '\r' => send_key_vk(0x0D)?,
+                '\t' => send_key_vk(0x09)?,
+                _ => {
+                    let mut utf16 = [0u16; 2];
+                    for &unit in ch.encode_utf16(&mut utf16).iter() {
+                        send_inputs(&[key_unicode_input(unit, false), key_unicode_input(unit, true)])?;
+                    }
+                }
+            }
+            tokio::time::sleep(gap).await;
         }
         Ok(())
     }
@@ -1278,5 +1427,34 @@ mod tests {
             assert!(!res.reused_existing);
             assert!(!res.spawned_new);
         }
+    }
+
+    #[tokio::test]
+    async fn destructive_hotkey_detection_and_blocking() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        assert!(is_destructive_hotkey(&s(&["Alt", "F4"])));
+        assert!(is_destructive_hotkey(&s(&["lalt", "f4"])));
+        assert!(is_destructive_hotkey(&s(&["Ctrl", "Q"])));
+        assert!(is_destructive_hotkey(&s(&["control", "q"])));
+        assert!(is_destructive_hotkey(&s(&["Shift", "Delete"])));
+        assert!(is_destructive_hotkey(&s(&["lshift", "del"])));
+        assert!(is_destructive_hotkey(&s(&["Win", "R"])));
+        assert!(is_destructive_hotkey(&s(&["super", "r"])));
+        assert!(is_destructive_hotkey(&s(&["Win", "L"])));
+        assert!(is_destructive_hotkey(&s(&["rwin", "l"])));
+
+        assert!(!is_destructive_hotkey(&s(&["Ctrl", "C"])));
+        assert!(!is_destructive_hotkey(&s(&["Ctrl", "T"])));
+        assert!(!is_destructive_hotkey(&s(&["Ctrl", "L"])));
+        assert!(!is_destructive_hotkey(&s(&["Alt", "Tab"])));
+        assert!(!is_destructive_hotkey(&s(&["F4"])));
+
+        let ks = KillSwitch::new();
+        let arbiter = PhysicalInputArbiter::new(ks);
+        let err = arbiter.hotkey(&s(&["Alt", "F4"])).await.unwrap_err();
+        assert!(err.contains("destructive"));
+        let err = arbiter.hotkey(&s(&["Win", "L"])).await.unwrap_err();
+        assert!(err.contains("destructive"));
     }
 }
