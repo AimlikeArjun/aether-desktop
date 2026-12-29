@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// Semantic version of the Aether v4.0 native Rust engine.
-pub const AETHER_VERSION: &str = "4.0.0";
+pub const AETHER_VERSION: &str = "4.0.1";
 
 /// Number of visual cursor slots rendered in the right-side Liquid Glass dock (`0..6`).
 pub const MAX_CURSORS: usize = 6;

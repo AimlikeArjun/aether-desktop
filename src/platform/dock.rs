@@ -1635,13 +1635,13 @@ mod win32_glass {
         DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateBitmap, DeleteObject, EndPaint, InvalidateRect, PAINTSTRUCT,
-        SRCCOPY,
+        BeginPaint, BitBlt, CreateBitmap, DeleteObject, EndPaint, InvalidateRect, UpdateWindow,
+        PAINTSTRUCT, SRCCOPY,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
+        ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
         VK_ESCAPE, VK_RETURN, VK_TAB,
     };
     use windows::Win32::UI::Shell::{
@@ -1659,9 +1659,9 @@ mod win32_glass {
         SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CHAR, WM_CONTEXTMENU,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-        WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use super::{
@@ -1693,6 +1693,7 @@ mod win32_glass {
     const WM_APP_TRAY: u32 = WM_APP + 20;
 
     const TIMER_FAST_120HZ: usize = 1;
+    const TIMER_CARET_BLINK: usize = 2;
     const TRAY_UID: u32 = 0xAE74;
 
     const MENU_TOGGLE_STATUS: u32 = 1001;
@@ -1835,6 +1836,7 @@ mod win32_glass {
         tray_added: bool,
         tracking_popover_mouse: bool,
         dragging_prompt_bar: bool,
+        prompt_bar_down_pos: Option<(i32, i32)>,
         drag_offset: (i32, i32),
     }
 
@@ -1872,25 +1874,37 @@ mod win32_glass {
         fn repaint_dock_with(&mut self, frame: &OverlayFrame) {
             let rgba = self.dock.render_dock(frame);
             copy_rgba_to_bgra(rgba, self.dock_surface.bgra_slice_mut());
-            unsafe { let _ = InvalidateRect(self.dock_hwnd, None, BOOL(0)); }
+            unsafe {
+                let _ = InvalidateRect(self.dock_hwnd, None, BOOL(0));
+                let _ = UpdateWindow(self.dock_hwnd);
+            }
         }
 
         fn repaint_popover(&mut self) {
             let rgba = self.dock.render_popover();
             copy_rgba_to_bgra(rgba, self.popover_surface.bgra_slice_mut());
-            unsafe { let _ = InvalidateRect(self.popover_hwnd, None, BOOL(0)); }
+            unsafe {
+                let _ = InvalidateRect(self.popover_hwnd, None, BOOL(0));
+                let _ = UpdateWindow(self.popover_hwnd);
+            }
         }
 
         fn repaint_drawer(&mut self) {
             let rgba = self.dock.render_drawer();
             copy_rgba_to_bgra(rgba, self.drawer_surface.bgra_slice_mut());
-            unsafe { let _ = InvalidateRect(self.drawer_hwnd, None, BOOL(0)); }
+            unsafe {
+                let _ = InvalidateRect(self.drawer_hwnd, None, BOOL(0));
+                let _ = UpdateWindow(self.drawer_hwnd);
+            }
         }
 
         fn repaint_prompt_bar(&mut self) {
             render_prompt_bar_frame(&mut self.prompt_bar_pixmap, &self.prompt_bar);
             copy_rgba_to_bgra(self.prompt_bar_pixmap.data(), self.prompt_bar_surface.bgra_slice_mut());
-            unsafe { let _ = InvalidateRect(self.prompt_bar_hwnd, None, BOOL(0)); }
+            unsafe {
+                let _ = InvalidateRect(self.prompt_bar_hwnd, None, BOOL(0));
+                let _ = UpdateWindow(self.prompt_bar_hwnd);
+            }
         }
 
         fn show_popover(&mut self, visible: bool) {
@@ -2230,26 +2244,49 @@ mod win32_glass {
                     }
                     return LRESULT(0);
                 }
+                WM_LBUTTONDOWN => {
+                    let _ = SetForegroundWindow(hwnd);
+                    return LRESULT(0);
+                }
                 WM_LBUTTONUP => {
                     let mx = (lparam.0 & 0xFFFF) as i16 as f32;
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                     if let Some(action) = hit_test_popover_button(mx, my) {
                         match action {
                             PopoverAction::ConnectAntigravity => {
-                                st.shared.emit_command(UiCommand::ConnectAntigravity);
-                                let _ = crate::installer::connect_antigravity(None);
-                                st.dock.popover_state_mut().refresh_connection_status();
+                                match crate::installer::connect_antigravity(None) {
+                                    Ok(_) => {
+                                        let ps = st.dock.popover_state_mut();
+                                        ps.antigravity_connected = true;
+                                        ps.status_pill_text = "Antigravity Ready".to_string();
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("Connect Antigravity failed: {err}");
+                                        let ps = st.dock.popover_state_mut();
+                                        ps.status_pill_text = "Connect Failed".to_string();
+                                    }
+                                }
                                 st.repaint_popover();
                             }
                             PopoverAction::InstallFlBridge => {
-                                st.shared.emit_command(UiCommand::InstallFlBridge);
-                                let _ = crate::fl_studio::install_fl_scripts(None);
+                                match crate::fl_studio::install_fl_scripts(None) {
+                                    Ok(_) => {
+                                        st.dock.popover_state_mut().status_pill_text =
+                                            "FL Bridge Ready".to_string();
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("Install FL Bridge failed: {err}");
+                                        st.dock.popover_state_mut().status_pill_text =
+                                            "FL Not Found".to_string();
+                                    }
+                                }
                                 st.repaint_popover();
                             }
                             PopoverAction::ToggleMore => {
+                                // Toggle directly here without emitting UiCommand::ToggleDrawer
+                                // (emitting ToggleDrawer bounced back WM_APP_TOGGLE_DRAWER and immediately closed it!).
                                 let next = !st.dock.is_drawer_visible();
                                 st.show_drawer(next);
-                                st.shared.emit_command(UiCommand::ToggleDrawer);
                             }
                             PopoverAction::SelectMode(mode) => {
                                 *st.shared.mode_visual.lock().unwrap_or_else(|e| e.into_inner()) = mode;
@@ -2289,6 +2326,24 @@ mod win32_glass {
                     let _ = EndPaint(hwnd, &ps);
                     return LRESULT(0);
                 }
+                WM_MOUSEMOVE => {
+                    let mx = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    let hovered = match hit_test_drawer(mx, my, st.dock.drawer_state()) {
+                        Some(DrawerAction::RunTask(id)) => Some(id),
+                        _ => None,
+                    };
+                    if st.dock.drawer_state().hovered_task_id != hovered {
+                        st.dock.drawer_state_mut().hovered_task_id = hovered;
+                        st.repaint_drawer();
+                    }
+                    return LRESULT(0);
+                }
+                WM_LBUTTONDOWN => {
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(hwnd);
+                    return LRESULT(0);
+                }
                 WM_LBUTTONUP => {
                     let mx = (lparam.0 & 0xFFFF) as i16 as f32;
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -2298,6 +2353,8 @@ mod win32_glass {
                             DrawerAction::OpenAddForm => {
                                 st.dock.drawer_state_mut().adding_custom = true;
                                 st.dock.drawer_state_mut().active_field = DrawerAddField::Title;
+                                let _ = SetForegroundWindow(hwnd);
+                                let _ = SetFocus(hwnd);
                                 st.repaint_drawer();
                             }
                             DrawerAction::CancelAddForm => {
@@ -2306,10 +2363,14 @@ mod win32_glass {
                             }
                             DrawerAction::FocusAddTitle => {
                                 st.dock.drawer_state_mut().active_field = DrawerAddField::Title;
+                                let _ = SetForegroundWindow(hwnd);
+                                let _ = SetFocus(hwnd);
                                 st.repaint_drawer();
                             }
                             DrawerAction::FocusAddTarget => {
                                 st.dock.drawer_state_mut().active_field = DrawerAddField::Target;
+                                let _ = SetForegroundWindow(hwnd);
+                                let _ = SetFocus(hwnd);
                                 st.repaint_drawer();
                             }
                             DrawerAction::SaveNewTask => {
@@ -2332,9 +2393,22 @@ mod win32_glass {
                             }
                             DrawerAction::RunTask(id) => {
                                 if let Some(task) = st.dock.drawer_state().tasks.iter().find(|t| t.id == id).cloned() {
-                                    st.prompt_bar.scope_quick_task(task.id, task.title);
-                                    st.show_prompt_bar(true);
-                                    let _ = SetForegroundWindow(st.prompt_bar_hwnd);
+                                    if !st.prompt_bar.text.trim().is_empty() {
+                                        st.prompt_bar.scope_quick_task(task.id, task.title);
+                                        if let Some(req) = st.prompt_bar.take_submit_request() {
+                                            st.shared.emit_command(UiCommand::SubmitPrompt(req));
+                                            st.repaint_prompt_bar();
+                                        }
+                                    } else {
+                                        st.prompt_bar.scope_quick_task(task.id, task.title);
+                                        st.prompt_bar.focused = true;
+                                        st.prompt_bar.caret_visible = true;
+                                        st.show_prompt_bar(true);
+                                        let _ = SetForegroundWindow(st.prompt_bar_hwnd);
+                                        let _ = SetFocus(st.prompt_bar_hwnd);
+                                        let _ = SetTimer(st.prompt_bar_hwnd, TIMER_CARET_BLINK, 530, None);
+                                        st.repaint_prompt_bar();
+                                    }
                                 }
                             }
                         }
@@ -2372,6 +2446,18 @@ mod win32_glass {
                             DrawerAddField::Target => DrawerAddField::Title,
                         };
                         st.repaint_drawer();
+                    } else if vk == VK_RETURN.0 {
+                        let active = st.dock.drawer_state().active_field;
+                        if active == DrawerAddField::Title && st.dock.drawer_state().new_target.is_empty() {
+                            st.dock.drawer_state_mut().active_field = DrawerAddField::Target;
+                        } else if let Some(task) = st.dock.drawer_state_mut().build_new_custom_task() {
+                            if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                let _ = cfg.add_custom_task(task.clone());
+                                st.dock.drawer_state_mut().sync_from_config(cfg);
+                            }
+                            st.shared.emit_command(UiCommand::AddCustomTask(task));
+                        }
+                        st.repaint_drawer();
                     } else if vk == VK_ESCAPE.0 {
                         st.dock.drawer_state_mut().adding_custom = false;
                         st.repaint_drawer();
@@ -2397,40 +2483,87 @@ mod win32_glass {
                     let _ = EndPaint(hwnd, &ps);
                     return LRESULT(0);
                 }
-                WM_LBUTTONDOWN => {
-                    let mx = (lparam.0 & 0xFFFF) as i16 as f32;
-                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                    let hit = hit_test_prompt_bar(mx, my, st.prompt_bar.should_show_stop());
-                    if hit == PromptBarAction::DragHandle {
-                        let mut pt = POINT::default();
-                        let _ = GetCursorPos(&mut pt);
-                        st.dragging_prompt_bar = true;
-                        st.drag_offset = (pt.x - st.prompt_bar.pos.0, pt.y - st.prompt_bar.pos.1);
-                        SetCapture(hwnd);
+                WM_SETFOCUS => {
+                    st.prompt_bar.focused = true;
+                    st.prompt_bar.caret_visible = true;
+                    let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
+                    st.repaint_prompt_bar();
+                    return LRESULT(0);
+                }
+                WM_KILLFOCUS => {
+                    st.prompt_bar.focused = false;
+                    st.prompt_bar.caret_visible = false;
+                    let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
+                    st.repaint_prompt_bar();
+                    return LRESULT(0);
+                }
+                WM_TIMER if wparam.0 == TIMER_CARET_BLINK => {
+                    if st.prompt_bar.focused {
+                        st.prompt_bar.caret_visible = !st.prompt_bar.caret_visible;
+                        st.repaint_prompt_bar();
                     }
                     return LRESULT(0);
                 }
+                WM_LBUTTONDOWN => {
+                    let mx = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    st.prompt_bar_down_pos = Some((pt.x, pt.y));
+                    st.drag_offset = (pt.x - st.prompt_bar.pos.0, pt.y - st.prompt_bar.pos.1);
+
+                    let hit = hit_test_prompt_bar(mx, my, st.prompt_bar.should_show_stop());
+                    if hit == PromptBarAction::FocusInput {
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = SetFocus(hwnd);
+                        st.prompt_bar.focused = true;
+                        st.prompt_bar.caret_visible = true;
+                        let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
+                        st.repaint_prompt_bar();
+                    } else if hit == PromptBarAction::DragHandle {
+                        st.dragging_prompt_bar = true;
+                    }
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
                 WM_MOUSEMOVE => {
-                    if st.dragging_prompt_bar {
+                    let mx = (lparam.0 & 0xFFFF) as i16 as f32;
+                    let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    if let Some((dx0, dy0)) = st.prompt_bar_down_pos {
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
-                        let (nx, ny) = clamp_prompt_bar_pos(
-                            pt.x - st.drag_offset.0,
-                            pt.y - st.drag_offset.1,
-                            st.work_rect.left,
-                            st.work_rect.top,
-                            st.work_rect.right - st.work_rect.left,
-                            st.work_rect.bottom - st.work_rect.top,
-                        );
-                        st.prompt_bar.pos = (nx, ny);
-                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                        if !st.dragging_prompt_bar
+                            && ((pt.x - dx0).abs() > 6 || (pt.y - dy0).abs() > 6)
+                        {
+                            st.dragging_prompt_bar = true;
+                        }
+                        if st.dragging_prompt_bar {
+                            let (nx, ny) = clamp_prompt_bar_pos(
+                                pt.x - st.drag_offset.0,
+                                pt.y - st.drag_offset.1,
+                                st.work_rect.left,
+                                st.work_rect.top,
+                                st.work_rect.right - st.work_rect.left,
+                                st.work_rect.bottom - st.work_rect.top,
+                            );
+                            st.prompt_bar.pos = (nx, ny);
+                            let _ = SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
+                    } else {
+                        let hovered = Some(hit_test_prompt_bar(mx, my, st.prompt_bar.should_show_stop()));
+                        if st.prompt_bar.hovered_action != hovered {
+                            st.prompt_bar.hovered_action = hovered;
+                            st.repaint_prompt_bar();
+                        }
                     }
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP => {
-                    if st.dragging_prompt_bar {
-                        st.dragging_prompt_bar = false;
-                        let _ = ReleaseCapture();
+                    let was_dragging = st.dragging_prompt_bar;
+                    st.dragging_prompt_bar = false;
+                    st.prompt_bar_down_pos = None;
+                    let _ = ReleaseCapture();
+                    if was_dragging {
                         if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                             let _ = cfg.set_prompt_bar_pos(Some(st.prompt_bar.pos));
                         }
@@ -2444,15 +2577,23 @@ mod win32_glass {
                             st.prompt_bar.mode = next;
                             st.dock.popover_state_mut().active_mode = next;
                             *st.shared.mode_visual.lock().unwrap_or_else(|e| e.into_inner()) = next;
+                            {
+                                let mut eng = st.physics.lock().unwrap_or_else(|e| e.into_inner());
+                                eng.set_mode(next);
+                            }
                             if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                                 let _ = cfg.set_mode(next);
                             }
                             st.shared.emit_command(UiCommand::SetMode(next));
                             st.repaint_prompt_bar();
+                            if st.dock.is_popover_visible() { st.repaint_popover(); }
                         }
                         PromptBarAction::FocusInput => {
                             st.prompt_bar.focused = true;
+                            st.prompt_bar.caret_visible = true;
                             let _ = SetForegroundWindow(hwnd);
+                            let _ = SetFocus(hwnd);
+                            let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
                             st.repaint_prompt_bar();
                         }
                         PromptBarAction::ToggleVoice => {
@@ -2475,6 +2616,7 @@ mod win32_glass {
                 WM_CHAR => {
                     if let Some(ch) = char::from_u32(wparam.0 as u32) {
                         st.prompt_bar.push_char(ch);
+                        st.prompt_bar.caret_visible = true;
                         st.repaint_prompt_bar();
                     }
                     return LRESULT(0);
@@ -2483,6 +2625,7 @@ mod win32_glass {
                     let vk = wparam.0 as u16;
                     if vk == VK_BACK.0 {
                         st.prompt_bar.pop_char();
+                        st.prompt_bar.caret_visible = true;
                         st.repaint_prompt_bar();
                     } else if vk == VK_RETURN.0 {
                         if let Some(req) = st.prompt_bar.take_submit_request() {
@@ -2492,6 +2635,8 @@ mod win32_glass {
                     } else if vk == VK_ESCAPE.0 {
                         st.prompt_bar.clear_quick_task_scope();
                         st.prompt_bar.focused = false;
+                        st.prompt_bar.caret_visible = false;
+                        let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
                         st.repaint_prompt_bar();
                     }
                     return LRESULT(0);
@@ -2756,7 +2901,7 @@ mod win32_glass {
                 PCWSTR(wide_null("Aether").as_ptr()),
                 WS_POPUP,
                 px, py, pw as i32, ph as i32,
-                dock_hwnd, HMENU::default(), hinstance, None,
+                HWND::default(), HMENU::default(), hinstance, None,
             ).unwrap_or_default();
 
             let drawer_hwnd = CreateWindowExW(
@@ -2765,11 +2910,13 @@ mod win32_glass {
                 PCWSTR(wide_null("Aether Quick Tasks").as_ptr()),
                 WS_POPUP,
                 dx, dy, dw as i32, dh as i32,
-                dock_hwnd, HMENU::default(), hinstance, None,
+                HWND::default(), HMENU::default(), hinstance, None,
             ).unwrap_or_default();
 
+            // CRITICAL: Do NOT set WS_EX_NOACTIVATE on prompt_bar_hwnd — clicking the Prompt Bar
+            // must activate it so Windows delivers WM_CHAR / WM_KEYDOWN keyboard events!
             let prompt_bar_hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(wide_null("AetherLiquidPromptBarClass").as_ptr()),
                 PCWSTR(wide_null("Aether Prompt Bar").as_ptr()),
                 WS_POPUP,
@@ -2817,6 +2964,7 @@ mod win32_glass {
                 tray_added: false,
                 tracking_popover_mouse: false,
                 dragging_prompt_bar: false,
+                prompt_bar_down_pos: None,
                 drag_offset: (0, 0),
             });
 
