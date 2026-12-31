@@ -269,7 +269,7 @@ impl VoiceStt for WhisperLoopbackStt {
 
 #[cfg(windows)]
 mod win_stt {
-    use std::sync::{Arc, Mutex};
+    // (sync imports not needed here)
 
     use windows::Foundation::TypedEventHandler;
     use windows::Media::SpeechRecognition::{
@@ -292,10 +292,47 @@ mod win_stt {
             &self,
             on_partial: Option<&(dyn Fn(&str) + Send + Sync)>,
         ) -> Result<String, String> {
+            use std::sync::mpsc;
+            use std::time::Duration;
+            use windows::Foundation::AsyncStatus;
+            use windows::Win32::System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED,
+            };
+
+            struct ComGuard(bool);
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe { CoUninitialize() };
+                    }
+                }
+            }
+
+            struct RecognizerGuard {
+                recognizer: SpeechRecognizer,
+                token: Option<windows::Foundation::EventRegistrationToken>,
+            }
+            impl Drop for RecognizerGuard {
+                fn drop(&mut self) {
+                    if let Some(tok) = self.token.take() {
+                        let _ = self.recognizer.RemoveHypothesisGenerated(tok);
+                    }
+                    let _ = self.recognizer.Close();
+                }
+            }
+
+            let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let _com = ComGuard(com_hr.is_ok());
+
             let recognizer = SpeechRecognizer::new()
                 .map_err(|e| format!("WinRT SpeechRecognizer init failed: {e}"))?;
+            let mut guard = RecognizerGuard {
+                recognizer,
+                token: None,
+            };
 
-            let compiled = recognizer
+            let compiled = guard
+                .recognizer
                 .CompileConstraintsAsync()
                 .map_err(|e| format!("CompileConstraintsAsync failed: {e}"))?
                 .get()
@@ -308,40 +345,48 @@ mod win_stt {
                 ));
             }
 
-            let latest_partial = Arc::new(Mutex::new(String::new()));
-            let partial_clone = Arc::clone(&latest_partial);
-            let _token = recognizer
-                .HypothesisGenerated(&TypedEventHandler::<
-                    SpeechRecognizer,
-                    SpeechRecognitionHypothesisGeneratedEventArgs,
-                >::new(move |_sender, args| {
-                    if let Some(a) = args.as_ref() {
-                        if let Ok(hyp) = a.Hypothesis() {
-                            if let Ok(hstr) = hyp.Text() {
-                                let text = hstr.to_string();
-                                if let Ok(mut guard) = partial_clone.lock() {
-                                    *guard = text;
-                                }
+            let (ptx, prx) = mpsc::channel::<String>();
+            if let Ok(tok) = guard.recognizer.HypothesisGenerated(&TypedEventHandler::<
+                SpeechRecognizer,
+                SpeechRecognitionHypothesisGeneratedEventArgs,
+            >::new(move |_sender, args| {
+                if let Some(a) = args.as_ref() {
+                    if let Ok(hyp) = a.Hypothesis() {
+                        if let Ok(hstr) = hyp.Text() {
+                            let text = hstr.to_string();
+                            if !text.is_empty() {
+                                let _ = ptx.send(text);
                             }
                         }
                     }
-                    Ok(())
-                }))
-                .ok();
+                }
+                Ok(())
+            })) {
+                guard.token = Some(tok);
+            }
 
-            let result = recognizer
+            let op = guard
+                .recognizer
                 .RecognizeAsync()
-                .map_err(|e| format!("RecognizeAsync failed: {e}"))?
-                .get()
-                .map_err(|e| format!("RecognizeAsync wait failed: {e}"))?;
+                .map_err(|e| format!("RecognizeAsync failed: {e}"))?;
 
-            if let Some(cb) = on_partial {
-                if let Ok(guard) = latest_partial.lock() {
-                    if !guard.is_empty() {
-                        cb(guard.as_str());
+            while op.Status().unwrap_or(AsyncStatus::Error) == AsyncStatus::Started {
+                while let Ok(partial) = prx.try_recv() {
+                    if let Some(cb) = on_partial {
+                        cb(&partial);
                     }
                 }
+                std::thread::sleep(Duration::from_millis(12));
             }
+            while let Ok(partial) = prx.try_recv() {
+                if let Some(cb) = on_partial {
+                    cb(&partial);
+                }
+            }
+
+            let result = op
+                .GetResults()
+                .map_err(|e| format!("RecognizeAsync wait failed: {e}"))?;
 
             let text = result
                 .Text()

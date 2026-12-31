@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="3.0.0.0"
+    version="5.0.0.0"
     processorArchitecture="*"
     name="Aether.Desktop.Engine"
     type="win32"
   />
-  <description>Aether v3.0 — Antigravity-Powered 120fps Liquid Glass Multi-Cursor Engine</description>
+  <description>Aether v5.0 — Translucent Liquid Glass Skydive Desktop Engine</description>
 
   <dependency>
     <dependentAssembly>

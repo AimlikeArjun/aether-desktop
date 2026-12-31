@@ -3,9 +3,9 @@
 //! Compatible with MCP protocol versions `2024-11-05`, `2025-03-26`, `2025-06-18`,
 //! `2025-11-25`, and `2026-07-28`.
 //!
-//! Exposes Aether v4.0's 6 high-leverage Windows 11 desktop & FL Studio tools:
-//! 1. `aether_observe`       — Live JPEG screenshot (`image` block) + active/open windows + UIA (`0..999`) + `SessionMemory` + queued `pending_prompts`
-//! 2. `aether_swarm_run`     — `1..8` cursors across `skydive` (1-cursor default), `burst` (2..=8 parallel), and `team` (2..=6 specialist) modes
+//! Exposes Aether v5.0's 6 high-leverage Windows 11 desktop & FL Studio tools:
+//! 1. `aether_observe`       — Live JPEG screenshot (`image` block) + active/open windows + UIA (`0..999`) + `SessionMemory` + drained `pending_prompts`
+//! 2. `aether_swarm_run`     — `1..8` cursors across `skydive` (1-cursor watchable default) and `burst` (2..=8 parallel) modes
 //! 3. `aether_focus_or_open` — Context-aware single-window reuse (never spawns duplicate Chrome/FL Studio windows)
 //! 4. `aether_annotate`      — Sleek click-through Liquid Glass Coach callouts, boxes, rings, and arrows
 //! 5. `aether_fl_beat`       — Pure-Rust scale-locked MIDI/Piano Roll generator & live `device_AetherBridge` RPC
@@ -16,6 +16,7 @@ use std::future::Future;
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
+use crate::config::ConfigStore;
 use crate::protocol::{
     AnnotationKind, AnnotationMark, CursorLane, FlBeatRequest, FocusOrOpenRequest, IpcCommand,
     IpcResponse, ObserveRequest, ObserveResult, PaceMode, PromptSubmitRequest, SwarmRunRequest,
@@ -44,28 +45,59 @@ pub trait McpBackend: Send + Sync {
         cmd: IpcCommand,
     ) -> impl Future<Output = Result<IpcResponse, String>> + Send;
 
-    /// Non-destructively peek queued Prompt Bar / Live Voice prompts waiting for Antigravity execution.
+    /// Non-destructively peek queued Live Voice / Quick Task prompts waiting for Antigravity execution.
     fn peek_pending_prompts(&self) -> impl Future<Output = Vec<PromptSubmitRequest>> + Send {
         async { Vec::new() }
     }
+
+    /// Consume queued prompts when delivered via `aether_observe` (defaults to `peek_pending_prompts`).
+    fn take_pending_prompts(&self) -> impl Future<Output = Vec<PromptSubmitRequest>> + Send {
+        self.peek_pending_prompts()
+    }
 }
 
-/// Default Stdio MCP backend that auto-wakes the local GUI daemon on `127.0.0.1:47821`
-/// and dispatches commands via HTTP loopback IPC.
+/// Check whether the daemon is reachable at `addr`, refusing to respawn `Aether.exe`
+/// unless `auto_wake` is explicitly opted in (prevents Task Manager kill-and-respawn loops).
+pub(crate) async fn daemon_ready_or_error(addr: &str, auto_wake: bool) -> Result<(), String> {
+    if crate::ipc::ipc_client_health_at(addr).await.is_ok() {
+        return Ok(());
+    }
+    if auto_wake {
+        return crate::ipc::ensure_daemon_running().await;
+    }
+    Err(
+        "Aether Desktop is closed. Launch Aether.exe when you want live desktop cursor control."
+            .to_string(),
+    )
+}
+
+/// Default Stdio MCP backend forwarding commands to a running Aether GUI daemon on `127.0.0.1:47821`.
+/// Does **NOT** respawn `Aether.exe` when closed (unless user enables `auto_wake_daemon` in config).
 #[derive(Debug, Clone, Default)]
 pub struct DaemonIpcBackend;
 
 impl McpBackend for DaemonIpcBackend {
     async fn execute_ipc(&self, cmd: IpcCommand) -> Result<IpcResponse, String> {
-        crate::ipc::ensure_daemon_running().await?;
+        let addr = crate::ipc::ipc_addr();
+        let auto_wake = ConfigStore::load_or_default().auto_wake_daemon();
+        daemon_ready_or_error(&addr, auto_wake).await?;
         crate::ipc::ipc_client_call(cmd).await
     }
 
     async fn peek_pending_prompts(&self) -> Vec<PromptSubmitRequest> {
-        if crate::ipc::ensure_daemon_running().await.is_err() {
+        if crate::ipc::ipc_client_health().await.is_err() {
             return Vec::new();
         }
         crate::ipc::ipc_client_pending_prompts()
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn take_pending_prompts(&self) -> Vec<PromptSubmitRequest> {
+        if crate::ipc::ipc_client_health().await.is_err() {
+            return Vec::new();
+        }
+        crate::ipc::ipc_client_drain_pending_prompts()
             .await
             .unwrap_or_default()
     }
@@ -73,14 +105,12 @@ impl McpBackend for DaemonIpcBackend {
 
 /// Run the newline-delimited JSON-RPC 2.0 MCP server over `stdin` / `stdout`.
 ///
-/// **CRITICAL**: Never writes log output to `stdout`; all diagnostics go strictly to `stderr`.
+/// **CRITICAL**:
+/// - Never writes log output to `stdout`; all diagnostics go strictly to `stderr`.
+/// - Never spawns `Aether.exe` automatically on `--mcp` startup, so closing Aether from
+///   Task Manager or the tray keeps it closed until the user launches it again!
 pub async fn run_stdio_server() -> Result<(), String> {
     let backend = DaemonIpcBackend;
-    // Best-effort wake of the right-side Liquid Glass dock daemon on startup so the user
-    // immediately sees Aether ready, while remaining resilient if spawned lazily on first tool call.
-    if let Err(err) = crate::ipc::ensure_daemon_running().await {
-        tracing::warn!("Deferred daemon auto-start during --mcp boot: {err}");
-    }
 
     let stdin = tokio::io::stdin();
     let mut stdout = tokio::io::stdout();
@@ -250,7 +280,7 @@ pub async fn handle_jsonrpc_value<H: McpBackend>(msg: Value, backend: &H) -> Opt
                         "name": "aether",
                         "version": AETHER_VERSION
                     },
-                    "instructions": "Aether v4.0 — 120fps Liquid Glass Multi-Cursor Engine for Windows 11. Always call aether_observe first (0..999 normalized coordinate grid), reuse open apps/browsers with aether_focus_or_open instead of opening duplicates, check pending_prompts for live user Prompt Bar/Voice requests, and run aether_swarm_run with mode='skydive' (default 1-cursor ultra-fast), 'burst' (2..8 parallel), or 'team' (2..6 specialist)."
+                    "instructions": "Aether v5.0 — Translucent Liquid Glass Skydive Engine for Windows 11. Always call aether_observe first (0..999 normalized coordinate grid), reuse open apps/browsers with aether_focus_or_open instead of opening duplicates, check pending_prompts for live user Voice/Quick-Task requests, and run aether_swarm_run with mode='skydive' (default 1-cursor watchable Skydive glide) or 'burst' (2..8 parallel)."
                 }),
             ))
         }
@@ -420,7 +450,7 @@ async fn dispatch_tools_call<H: McpBackend>(id: Value, params: &Value, backend: 
             };
             match backend.execute_ipc(IpcCommand::Observe(req)).await {
                 Ok(IpcResponse::Observe(obs)) => {
-                    let pending = backend.peek_pending_prompts().await;
+                    let pending = backend.take_pending_prompts().await;
                     let blocks = format_observe_mcp_content_with_prompts(&obs, &pending);
                     jsonrpc_ok(
                         id,
@@ -980,8 +1010,8 @@ pub fn build_tool_definitions() -> Vec<Value> {
             "slot": {
                 "type": "integer",
                 "minimum": 0,
-                "maximum": 7,
-                "description": "Right-side Liquid Glass dock slot index (0..7)."
+                "maximum": 5,
+                "description": "Right-side Liquid Glass dock slot index (0..5)."
             },
             "name": {
                 "type": "string",
@@ -1028,7 +1058,7 @@ pub fn build_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "aether_observe",
-            "description": "Capture the live Windows 11 desktop: returns BOTH a native JPEG screenshot image AND structured JSON containing active_window, open_windows, interactive UI Automation elements mapped to Aether's 0..999 coordinate grid, FL Studio status, cross-turn session_memory, and any queued pending_prompts from the floating Prompt Bar or Live Voice. Always call this first before acting.",
+            "description": "Capture the live Windows 11 desktop: returns BOTH a native JPEG screenshot image AND structured JSON containing active_window, open_windows, interactive UI Automation elements mapped to Aether's 0..999 coordinate grid, FL Studio status, cross-turn session_memory, and any drained pending_prompts from Live Voice or Quick Tasks. Always call this first before acting.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1082,29 +1112,28 @@ pub fn build_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "aether_swarm_run",
-            "description": "Execute 1..8 synchronized 120fps Liquid Glass cursors across Aether v4.0 operating modes ('skydive' 1-cursor default with 75ms launch & overlapping actuation, 'burst' 2..=8 rapid-fire parallel lanes with zero-mouse-steal UIA actuation, or 'team' 2..=6 coordinated specialist cursors across independent windows). Snaps cursors back to the dock when done and optionally captures a post-execution verification screenshot (observe_after=true).",
+            "description": "Execute 1..6 synchronized 120fps Liquid Glass cursors across Aether v5.0 operating modes ('skydive' 1-cursor watchable glide, or 'burst' 2..=6 parallel lanes with zero-mouse-steal UIA actuation). Omits mode/pace to honor the user's active Main Menu/More Drawer selection. Snaps cursors back to the dock when done and optionally captures a post-execution verification screenshot (observe_after=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["skydive", "burst", "team"],
-                        "default": "skydive",
-                        "description": "Operating mode: 'skydive' (default, 1 ultra-fast cursor), 'burst' (2..=8 parallel rapid-fire lanes), or 'team' (2..=6 coordinated specialist cursors across independent windows)."
+                        "enum": ["skydive", "burst"],
+                        "description": "Optional operating mode override: 'skydive' (1 smooth watchable cursor) or 'burst' (2..=6 parallel lanes). Omit to use user's Main Menu mode."
                     },
                     "cursors": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 8,
+                        "maxItems": 6,
                         "items": cursor_lane_schema.clone(),
-                        "description": "1..8 simultaneous cursor lanes launched out of their exact right-side dock slots."
+                        "description": "1..6 simultaneous cursor lanes launched out of their exact right-side dock slots."
                     },
                     "lanes": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": 8,
+                        "maxItems": 6,
                         "items": cursor_lane_schema,
-                        "description": "Alias for 'cursors' (1..8 concurrent CursorLanes)."
+                        "description": "Alias for 'cursors' (1..6 concurrent CursorLanes)."
                     },
                     "actions": {
                         "type": "array",
@@ -1115,7 +1144,7 @@ pub fn build_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "enum": ["insane", "fast", "smooth"],
                         "default": "fast",
-                        "description": "Choreography speed: 'insane' (0.11s launch, max batch speed), 'fast' (0.15s launch, default), or 'smooth' (0.24s watchable coach pace)."
+                        "description": "Choreography speed: 'smooth' (Slow, 0.32..0.54s), 'fast' (Skydive default, 0.19..0.35s), or 'insane' (Fast, 0.12..0.22s)."
                     },
                     "observe_after": {
                         "type": "boolean",
@@ -1417,7 +1446,7 @@ mod tests {
                     };
                     Ok(IpcResponse::SwarmRun(SwarmRunResult {
                         ok: true,
-                        pace: req.pace,
+                        pace: req.pace.unwrap_or_default(),
                         lanes_used: count,
                         total_actions_executed: total_actions,
                         elapsed_ms: 14,
@@ -1751,16 +1780,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v4_swarm_mode_schema_and_pending_prompts_surfaced() {
+    async fn v5_swarm_mode_schema_and_pending_prompts_surfaced() {
         let backend = MockMcpBackend::default();
         backend.pending.lock().unwrap().push(PromptSubmitRequest {
             text: "organize my open browser tabs".to_string(),
-            mode: Some(crate::protocol::OperatingMode::Team),
+            mode: Some(crate::protocol::OperatingMode::Burst),
             quick_task_id: None,
             from_voice: true,
         });
 
-        // 1. Verify aether_swarm_run exposes mode enum ["skydive", "burst", "team"]
+        // 1. Verify aether_swarm_run exposes mode enum ["skydive", "burst"] (no Team mode)
         let tools = build_tool_definitions();
         let swarm_tool = tools
             .iter()
@@ -1768,11 +1797,11 @@ mod tests {
             .expect("aether_swarm_run tool");
         assert_eq!(
             swarm_tool["inputSchema"]["properties"]["mode"]["enum"],
-            json!(["skydive", "burst", "team"])
+            json!(["skydive", "burst"])
         );
         assert_eq!(
             swarm_tool["inputSchema"]["properties"]["mode"]["default"],
-            json!("skydive")
+            json!(null)
         );
 
         // 2. Verify aether_status surfaces pending_prompts
@@ -1812,6 +1841,21 @@ mod tests {
         let obs_text = obs_resp["result"]["content"][1]["text"].as_str().unwrap();
         let obs_json: Value = serde_json::from_str(obs_text).unwrap();
         assert_eq!(obs_json["pending_prompts"].as_array().unwrap().len(), 1);
-        assert_eq!(obs_json["pending_prompts"][0]["mode"], "team");
+        assert_eq!(obs_json["pending_prompts"][0]["mode"], "burst");
+    }
+
+    #[tokio::test]
+    async fn closed_daemon_does_not_respawn_when_auto_wake_is_false() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap().to_string();
+        drop(listener);
+
+        let err = daemon_ready_or_error(&closed_addr, false)
+            .await
+            .expect_err("Expected closed daemon error without respawning");
+        assert!(
+            err.contains("Aether Desktop is closed"),
+            "Unexpected error message: {err}"
+        );
     }
 }

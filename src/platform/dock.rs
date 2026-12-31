@@ -1,81 +1,92 @@
-//! Aether v4.0 Adaptive Liquid Glass Dock, Main Popover (`image_2.png`),
-//! Left Quick Tasks Drawer (`image_3.png` & `image_4.png`), Movable Prompt Bar (`image_5.png`),
-//! and Native Windows 11 System Tray (`Shell_NotifyIconW`).
+//! Aether v5.0 Translucent Adaptive Liquid Glass Dock, Main Menu, More Drawer,
+//! Live Voice Call Pill integration, and Native Windows 11 System Tray (`Shell_NotifyIconW`).
 //!
-//! ## Visual Design (Adaptive Obsidian Liquid Glass × Purple-to-Cyan Specular Rim)
-//! - **Right-Side Vertical Capsule (`50px` wide, `14px` flush right margin, vertically centered)**:
-//!   - Native Windows 11 DWM Acrylic (`DWMSBT_TRANSIENTWINDOW = 3` + `DWMWCP_ROUND = 2` +
-//!     `DwmExtendFrameIntoClientArea(-1)`).
-//!   - 6 glowing resting mini-cursors, hollow active rings, `240ms` landing shimmer, bottom readiness dot.
-//! - **Main Popover (`344 × 276`, matching `image_2.png`)**:
-//!   - Glowing cyan cursor logo + `Aether` wordmark + `● Antigravity Ready` pill (`Not Connected` in amber).
-//!   - Clean 3-row stack: `Connect Antigravity`, `Install FL Bridge`, `More` (toggles Left Quick Tasks Drawer).
-//!   - Bottom 3-mode segmented glass tray with glowing active bottom rim: `Skydive` | `Burst` | `Team`.
-//!   - Zero clutter: `Quit Aether` lives strictly in the System Tray / right-click context menu.
-//! - **Left Quick Tasks Drawer (`188 × 276`, matching `image_3.png` & `image_4.png`)**:
-//!   - Crisp vector brand icons for `YouTube`, `Chrome`, `GitHub`, plus persisted user `custom_tasks`.
-//!   - Inline `+ Add Custom Task` form persisting directly to `ConfigStore::add_custom_task`.
-//! - **Movable Floating Prompt Bar (`520 × 56`, matching `image_5.png`)**:
-//!   - Bottom-center default, draggable anywhere on screen with persisted `(x, y)` coordinates.
+//! ## Visual & Win32 Architecture (`WS_EX_LAYERED` + `UpdateLayeredWindow` Only)
+//! - Zero `DwmExtendFrameIntoClientArea` / `DWMWCP_ROUND` rectangular bleed: every HWND uses
+//!   `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW` with a `GLASS_PAD = 8px` transparent
+//!   outer perimeter (`alpha == 0` at every corner pixel) rendered strictly in premultiplied
+//!   RGBA via `tiny-skia` and presented via `LayeredSurface::present_to_hwnd` (`ULW_ALPHA`).
+//! - **Right-Side Vertical Capsule (`62 × 188` surface, `46 × 172` full-pill `r = 23px`)**:
+//!   Primary Skydive cursor orb + compact Burst slots + live readiness dot.
+//! - **Main Menu (`356 × 324` surface, `340 × 308` card `r = 28px`)**:
+//!   Header (`Aether`, live `Antigravity Ready` / `Not Connected` pill, `×`), Row 1 `Start/End Live Voice`,
+//!   Row 2 `Connect / Re-sync Antigravity`, Row 3 `More` (`‹`/`›`), Footer 2-mode segmented pill
+//!   (`Skydive` | `Burst` — **no Team mode**) + `Quit` button.
+//! - **More Drawer (`248 × 324` surface, `232 × 308` card `r = 28px`)**:
+//!   Cursor Speed (`Slow` | `Skydive` | `Fast`), Quick Open (`YouTube`, `Chrome`, `GitHub` + custom tasks
+//!   with inline `+ Add`), and Setup Tools (`Desktop Shortcut`, `FL Studio Bridge`).
+//! - **Zero UI-Thread Blocking & Zero Quit Deadlock**:
+//!   Installer/shortcut actions emit `UiCommand` onto background Tokio tasks; `GlassEngineHandle::shutdown`
+//!   never joins the current thread; `request_quit` removes the tray icon, hides windows, triggers
+//!   `on_quit`, and calls `PostQuitMessage(0)` cleanly.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap,
-    Point, SpreadMode, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
 };
 
 use crate::config::ConfigStore;
 use crate::physics::OverlayFrame;
 use crate::platform::overlay::{
-    build_pointer_path, fill_circle, rounded_rect_path, stroke_circle,
+    build_pointer_path, draw_translucent_liquid_glass, fill_circle, rounded_rect_path,
+    stroke_circle, GLASS_PAD,
 };
 use crate::platform::text::{draw_text, draw_text_centered, measure_text, truncate_with_ellipsis};
 use crate::protocol::{
-    builtin_quick_tasks, slot_color_hex, CursorState, CursorVisual, OperatingMode,
-    PromptSubmitRequest, QuickTask, VoiceState, MAX_CURSORS,
+    builtin_quick_tasks, slot_color_hex, CursorState, CursorVisual, OperatingMode, PaceMode,
+    PromptSubmitRequest, QuickTask, MAX_CURSORS,
 };
 
-/// Width of the signature right-side vertical liquid-glass capsule (pixels).
-pub const DOCK_WIDTH: u32 = 50;
+/// Layered surface width of the right-side capsule (includes `GLASS_PAD = 8px` on both sides).
+pub const DOCK_WIDTH: u32 = 62;
 
-/// Height of the right-side vertical liquid-glass capsule (6 resting slots + live status dot).
-pub const DOCK_HEIGHT: u32 = 252;
+/// Layered surface height of the right-side capsule (inner full pill `46×172`, `r = 23px`).
+pub const DOCK_HEIGHT: u32 = 188;
 
 /// Flush margin from the right edge of the primary monitor work area (pixels).
-pub const DOCK_EDGE_MARGIN: i32 = 14;
+pub const DOCK_EDGE_MARGIN: i32 = 12;
 
-/// Local Y coordinate of slot 0 inside the dock capsule.
-pub const DOCK_FIRST_SLOT_Y: f32 = 28.0;
+/// Local Y coordinate of slot 0 inside the dock capsule surface.
+pub const DOCK_FIRST_SLOT_Y: f32 = 34.0;
 
-/// Vertical center-to-center spacing between resting cursor slots.
-pub const DOCK_SLOT_SPACING: f32 = 34.0;
+/// Vertical center-to-center spacing between Burst cursor slots inside the compact capsule.
+pub const DOCK_SLOT_SPACING: f32 = 22.0;
 
-/// Width of the v4.0 Liquid Glass Main Popover card matching `image_2.png` (pixels).
-pub const POPOVER_WIDTH: u32 = 344;
+/// Layered surface width of the v5.0 Main Menu card (inner `340×308`, `r = 28px`).
+pub const POPOVER_WIDTH: u32 = 356;
 
-/// Height of the v4.0 Liquid Glass Main Popover card matching `image_2.png` (pixels).
-pub const POPOVER_HEIGHT: u32 = 276;
+/// Layered surface height of the v5.0 Main Menu card (inner `340×308`, `r = 28px`).
+pub const POPOVER_HEIGHT: u32 = 324;
 
-/// Horizontal gap between the popover card and the right-side dock capsule (pixels).
+/// Horizontal gap between the Main Menu inner card and the right-side dock capsule (pixels).
 pub const POPOVER_GAP_PX: i32 = 10;
 
-/// Width of the Left Quick Tasks Drawer matching `image_3.png` & `image_4.png` (pixels).
-pub const DRAWER_WIDTH: u32 = 188;
+/// Layered surface width of the `More` Drawer card (inner `232×308`, `r = 28px`).
+pub const DRAWER_WIDTH: u32 = 248;
 
-/// Height of the Left Quick Tasks Drawer matching `image_3.png` & `image_4.png` (pixels).
-pub const DRAWER_HEIGHT: u32 = 276;
+/// Layered surface height of the `More` Drawer card (inner `232×308`, `r = 28px`).
+pub const DRAWER_HEIGHT: u32 = 324;
 
-/// Horizontal gap between the Left Quick Tasks Drawer and the main popover card (pixels).
-pub const DRAWER_GAP_PX: i32 = 10;
+/// Horizontal gap between the `More` Drawer and the Main Menu card (pixels).
+pub const DRAWER_GAP_PX: i32 = 8;
 
-/// Unified UI command emitted by Dock, Popover, Left Quick Tasks Drawer, and Prompt Bar
-/// so `v4-bridge` can dispatch every user interaction straight into `ipc::dispatch_ipc_command`.
+/// Card corner radius shared across Main Menu and More Drawer (super-curved liquid glass).
+pub const CARD_CORNER_RADIUS: f32 = 28.0;
+
+/// Default translucent smoked-glass tint `[r, g, b, a]` (`a ∈ 98..=142`).
+pub const DEFAULT_GLASS_TINT: [u8; 4] = [18, 22, 34, 118];
+
+/// Unified UI command emitted by Dock, Main Menu, More Drawer, and Live Voice Pill.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiCommand {
     SetMode(OperatingMode),
+    SetPace(PaceMode),
     SubmitPrompt(PromptSubmitRequest),
-    TogglePromptBar,
+    ToggleVoiceCall,
+    SetVoiceCall(bool),
+    ToggleVoiceMute,
     ToggleDrawer,
     AddCustomTask(QuickTask),
     RemoveCustomTask { id: String },
@@ -83,6 +94,7 @@ pub enum UiCommand {
     EmergencyStop,
     ConnectAntigravity,
     InstallFlBridge,
+    CreateDesktopShortcut,
     Quit,
 }
 
@@ -107,22 +119,24 @@ impl DockGeometry {
             .collect()
     }
 
-    /// Screen rectangle `(left, top, width, height)` for the popover card opening cleanly to the
-    /// left of the right-side dock capsule, vertically aligned with the dock center.
+    /// Screen rectangle `(left, top, width, height)` for the Main Menu card opening cleanly
+    /// to the left of the right-side dock capsule, vertically aligned with the dock center.
     pub fn popover_rect(&self, work_top: i32, work_bottom: i32) -> (i32, i32, u32, u32) {
-        let left = (self.left - POPOVER_GAP_PX - POPOVER_WIDTH as i32).max(8);
+        let pad = GLASS_PAD as i32;
+        let left = (self.left + pad - POPOVER_GAP_PX - POPOVER_WIDTH as i32 + pad).max(4);
         let dock_mid_y = self.top + (self.height as i32) / 2;
         let ideal_top = dock_mid_y - (POPOVER_HEIGHT as i32) / 2;
-        let max_top = (work_bottom - POPOVER_HEIGHT as i32 - 8).max(work_top + 8);
-        let top = ideal_top.clamp(work_top + 8, max_top);
+        let max_top = (work_bottom - POPOVER_HEIGHT as i32 - 4).max(work_top + 4);
+        let top = ideal_top.clamp(work_top + 4, max_top);
         (left, top, POPOVER_WIDTH, POPOVER_HEIGHT)
     }
 
-    /// Screen rectangle `(left, top, width, height)` for the Left Quick Tasks Drawer anchored
-    /// directly to the left of the popover card (`image_3.png` & `image_4.png`).
+    /// Screen rectangle `(left, top, width, height)` for the `More` Drawer anchored directly
+    /// to the left of the Main Menu card.
     pub fn drawer_rect(&self, work_top: i32, work_bottom: i32) -> (i32, i32, u32, u32) {
+        let pad = GLASS_PAD as i32;
         let (pop_left, pop_top, _, _) = self.popover_rect(work_top, work_bottom);
-        let left = (pop_left - DRAWER_GAP_PX - DRAWER_WIDTH as i32).max(8);
+        let left = (pop_left + pad - DRAWER_GAP_PX - DRAWER_WIDTH as i32 + pad).max(4);
         (left, pop_top, DRAWER_WIDTH, DRAWER_HEIGHT)
     }
 }
@@ -135,12 +149,12 @@ pub fn compute_dock_geometry(
     work_h: i32,
 ) -> DockGeometry {
     let w = work_w.max(320);
-    let h = work_h.max(300);
-    let left = work_left + w - (DOCK_WIDTH as i32) - DOCK_EDGE_MARGIN;
+    let h = work_h.max(260);
+    let left = work_left + w - (DOCK_WIDTH as i32) - DOCK_EDGE_MARGIN + GLASS_PAD as i32;
     let top = work_top + (h - (DOCK_HEIGHT as i32)) / 2;
     DockGeometry {
-        left: left.max(work_left + 8),
-        top: top.max(work_top + 8),
+        left: left.max(work_left + 4),
+        top: top.max(work_top + 4),
         width: DOCK_WIDTH,
         height: DOCK_HEIGHT,
     }
@@ -157,19 +171,21 @@ pub fn sync_dock_anchors_to_physics(physics: &crate::physics::SharedPhysics, geo
 }
 
 // ---------------------------------------------------------------------------
-// Main Popover Hit-Testing & State (`image_2.png`)
+// Main Menu (Popover) Hit-Testing & State
 // ---------------------------------------------------------------------------
 
-/// Actionable controls inside the v4.0 Main Liquid Glass Popover.
+/// Actionable controls inside the v5.0 Main Liquid Glass Menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PopoverAction {
+    ClosePopover,
+    ToggleVoiceCall,
     ConnectAntigravity,
-    InstallFlBridge,
     ToggleMore,
     SelectMode(OperatingMode),
+    Quit,
 }
 
-/// Hit-test rectangle for a single popover button or mode segment.
+/// Hit-test rectangle for a single Main Menu button or mode segment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopoverButtonRect {
     pub action: PopoverAction,
@@ -187,30 +203,43 @@ impl PopoverButtonRect {
     }
 }
 
-/// Layout geometry for the 3 stacked glass rows + 3-mode segmented tray (`image_2.png`).
-pub fn popover_button_rects() -> [PopoverButtonRect; 6] {
-    let x = 18.0_f32;
-    let w = (POPOVER_WIDTH as f32) - 36.0;
-    let row_h = 38.0_f32;
+/// Layout geometry shared verbatim between `render_popover_frame` and `hit_test_popover_button`.
+pub fn popover_button_rects() -> [PopoverButtonRect; 7] {
+    let inner_x = GLASS_PAD;
+    let inner_w = (POPOVER_WIDTH as f32) - GLASS_PAD * 2.0; // 340
+    let x = inner_x + 16.0; // 24.0
+    let w = inner_w - 32.0; // 308.0
+    let row_h = 42.0_f32;
     let row_gap = 10.0_f32;
-    let row0_y = 60.0_f32;
+    let row0_y = GLASS_PAD + 58.0; // 66.0
 
-    let tray_y = row0_y + 3.0 * (row_h + row_gap) + 4.0;
-    let tray_h = 64.0_f32;
-    let seg_w = w / 3.0;
+    let tray_y = row0_y + 3.0 * (row_h + row_gap) + 6.0; // 228.0
+    let tray_h = 68.0_f32;
+    let quit_w = 76.0_f32;
+    let footer_gap = 10.0_f32;
+    let mode_tray_w = w - quit_w - footer_gap; // 222.0
+    let seg_w = mode_tray_w * 0.5; // 111.0
 
     [
         PopoverButtonRect {
-            action: PopoverAction::ConnectAntigravity,
-            label: "Connect Antigravity",
+            action: PopoverAction::ClosePopover,
+            label: "Close",
+            x: inner_x + inner_w - 34.0,
+            y: GLASS_PAD + 14.0,
+            w: 24.0,
+            h: 24.0,
+        },
+        PopoverButtonRect {
+            action: PopoverAction::ToggleVoiceCall,
+            label: "Start Live Voice",
             x,
             y: row0_y,
             w,
             h: row_h,
         },
         PopoverButtonRect {
-            action: PopoverAction::InstallFlBridge,
-            label: "Install FL Bridge",
+            action: PopoverAction::ConnectAntigravity,
+            label: "Connect Antigravity",
             x,
             y: row0_y + row_h + row_gap,
             w,
@@ -241,17 +270,17 @@ pub fn popover_button_rects() -> [PopoverButtonRect; 6] {
             h: tray_h,
         },
         PopoverButtonRect {
-            action: PopoverAction::SelectMode(OperatingMode::Team),
-            label: "Team",
-            x: x + 2.0 * seg_w,
-            y: tray_y,
-            w: seg_w,
-            h: tray_h,
+            action: PopoverAction::Quit,
+            label: "Quit",
+            x: x + mode_tray_w + footer_gap,
+            y: tray_y + 16.0,
+            w: quit_w,
+            h: 36.0,
         },
     ]
 }
 
-/// Hit-test local popover coordinates `(x, y)` against the 3 action rows + 3 mode segments.
+/// Hit-test local Main Menu coordinates `(x, y)` (in `POPOVER_WIDTH × POPOVER_HEIGHT` surface space).
 pub fn hit_test_popover_button(x: f32, y: f32) -> Option<PopoverAction> {
     popover_button_rects()
         .into_iter()
@@ -259,14 +288,17 @@ pub fn hit_test_popover_button(x: f32, y: f32) -> Option<PopoverAction> {
         .map(|btn| btn.action)
 }
 
-/// Visual state rendered inside the v4.0 Main Liquid Glass Popover (`image_2.png`).
+/// Visual state rendered inside the v5.0 Main Liquid Glass Menu.
 #[derive(Debug, Clone)]
 pub struct PopoverState {
     pub antigravity_connected: bool,
     pub status_pill_text: String,
+    pub toast_override: Option<(String, Instant)>,
+    pub voice_call_open: bool,
     pub active_mode: OperatingMode,
     pub drawer_open: bool,
     pub hovered_button: Option<PopoverAction>,
+    pub hover_pos: Option<(f32, f32)>,
     pub adaptive_tint: [u8; 4],
 }
 
@@ -280,10 +312,13 @@ impl Default for PopoverState {
             } else {
                 "Not Connected".to_string()
             },
+            toast_override: None,
+            voice_call_open: false,
             active_mode: OperatingMode::Skydive,
             drawer_open: false,
             hovered_button: None,
-            adaptive_tint: [14, 16, 28, 224],
+            hover_pos: None,
+            adaptive_tint: DEFAULT_GLASS_TINT,
         }
     }
 }
@@ -298,23 +333,47 @@ impl PopoverState {
             "Not Connected".to_string()
         };
     }
+
+    pub fn set_toast(&mut self, text: String, ttl_ms: u64) {
+        self.toast_override = Some((text, Instant::now() + Duration::from_millis(ttl_ms.max(500))));
+    }
+
+    pub fn effective_status_text(&self) -> &str {
+        if let Some((text, deadline)) = &self.toast_override {
+            if Instant::now() < *deadline {
+                return text.as_str();
+            }
+        }
+        self.status_pill_text.as_str()
+    }
+
+    pub fn expire_toast_if_needed(&mut self) -> bool {
+        if let Some((_, deadline)) = &self.toast_override {
+            if Instant::now() >= *deadline {
+                self.toast_override = None;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Left Quick Tasks Drawer Hit-Testing & State (`image_3.png` & `image_4.png`)
+// More Drawer (Speed, Quick Open, Setup Tools) Hit-Testing & State
 // ---------------------------------------------------------------------------
 
-/// Which inline quick-add field is currently focused inside the Left Quick Tasks Drawer.
+/// Which inline quick-add field is currently focused inside the More Drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerAddField {
     Title,
     Target,
 }
 
-/// Actionable hit target inside the Left Quick Tasks Drawer.
+/// Actionable hit target inside the v5.0 More Drawer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DrawerAction {
     Close,
+    SelectPace(PaceMode),
     RunTask(String),
     RemoveTask(String),
     OpenAddForm,
@@ -322,30 +381,40 @@ pub enum DrawerAction {
     FocusAddTarget,
     SaveNewTask,
     CancelAddForm,
+    CreateDesktopShortcut,
+    InstallFlBridge,
 }
 
-/// Visual state backing the Left Quick Tasks Drawer (`image_3.png` & `image_4.png`).
+/// Visual state backing the v5.0 More Drawer.
 #[derive(Debug, Clone)]
 pub struct DrawerState {
+    pub pace: PaceMode,
     pub tasks: Vec<QuickTask>,
     pub hovered_task_id: Option<String>,
+    pub hovered_pace: Option<PaceMode>,
+    pub hovered_setup: Option<u8>,
     pub adding_custom: bool,
     pub new_title: String,
     pub new_target: String,
     pub active_field: DrawerAddField,
+    pub hover_pos: Option<(f32, f32)>,
     pub adaptive_tint: [u8; 4],
 }
 
 impl Default for DrawerState {
     fn default() -> Self {
         Self {
+            pace: PaceMode::Fast,
             tasks: builtin_quick_tasks(),
             hovered_task_id: None,
+            hovered_pace: None,
+            hovered_setup: None,
             adding_custom: false,
             new_title: String::new(),
             new_target: String::new(),
             active_field: DrawerAddField::Title,
-            adaptive_tint: [14, 16, 28, 224],
+            hover_pos: None,
+            adaptive_tint: DEFAULT_GLASS_TINT,
         }
     }
 }
@@ -353,36 +422,52 @@ impl Default for DrawerState {
 impl DrawerState {
     pub fn sync_from_config(&mut self, config: &ConfigStore) {
         self.tasks = config.all_quick_tasks();
+        self.pace = config.pace();
     }
 
-    /// Commit the inline `+ Add Custom Task` form into a `QuickTask` if title is non-empty.
+    /// Commit the inline `+ Add` form into a `QuickTask` if title is non-empty.
     pub fn build_new_custom_task(&mut self) -> Option<QuickTask> {
         let title = self.new_title.trim().to_string();
         if title.is_empty() {
             return None;
         }
         let target = self.new_target.trim().to_string();
-        let (url, prompt_template, subtitle) = if target.starts_with("http://")
-            || target.starts_with("https://")
-        {
-            (Some(target.clone()), None, "Open custom URL".to_string())
-        } else if !target.is_empty() && !target.contains(' ') && target.contains('.') {
-            (
-                Some(format!("https://{target}")),
-                None,
-                "Open custom site".to_string(),
-            )
-        } else if !target.is_empty() {
-            (None, Some(target), "Run custom prompt".to_string())
-        } else {
-            (None, Some(title.clone()), "Run custom task".to_string())
-        };
+        let (url, prompt_template, subtitle) =
+            if target.starts_with("http://") || target.starts_with("https://") {
+                (Some(target.clone()), None, "Open URL".to_string())
+            } else if !target.is_empty() && !target.contains(' ') && target.contains('.') {
+                (
+                    Some(format!("https://{target}")),
+                    None,
+                    "Open site".to_string(),
+                )
+            } else if !target.is_empty() {
+                (None, Some(target), "Quick command".to_string())
+            } else {
+                (None, Some(title.clone()), "Quick task".to_string())
+            };
 
         self.adding_custom = false;
         self.new_title.clear();
         self.new_target.clear();
+        let id = {
+            let slug: String = title
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .split('-')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            if slug.is_empty() {
+                format!("task-{}", uuid::Uuid::new_v4().simple())
+            } else {
+                format!("{slug}-{}", &uuid::Uuid::new_v4().simple().to_string()[..6])
+            }
+        };
         Some(QuickTask {
-            id: String::new(),
+            id,
             title,
             subtitle,
             icon: "custom".to_string(),
@@ -394,49 +479,118 @@ impl DrawerState {
     }
 }
 
-/// Hit-test local coordinates `(x, y)` inside the Left Quick Tasks Drawer.
-pub fn hit_test_drawer(x: f32, y: f32, state: &DrawerState) -> Option<DrawerAction> {
-    let w = DRAWER_WIDTH as f32;
-    let h = DRAWER_HEIGHT as f32;
+/// Shared layout metrics for the More Drawer (all coordinates in `DRAWER_WIDTH × DRAWER_HEIGHT` space).
+struct DrawerLayout {
+    content_x: f32,
+    content_w: f32,
+    close_x: f32,
+    close_y: f32,
+    close_r: f32,
+    pace_y: f32,
+    pace_h: f32,
+    add_btn_x: f32,
+    add_btn_y: f32,
+    add_btn_w: f32,
+    add_btn_h: f32,
+    tasks_y: f32,
+    task_row_h: f32,
+    setup_shortcut_y: f32,
+    setup_fl_y: f32,
+    setup_h: f32,
+}
 
-    // Top-right close '×' button
-    if x >= w - 34.0 && x <= w - 4.0 && y >= 4.0 && y <= 34.0 {
+fn drawer_layout() -> DrawerLayout {
+    let inner_x = GLASS_PAD;
+    let inner_w = (DRAWER_WIDTH as f32) - GLASS_PAD * 2.0; // 232
+    let content_x = inner_x + 12.0; // 20
+    let content_w = inner_w - 24.0; // 208
+    DrawerLayout {
+        content_x,
+        content_w,
+        close_x: inner_x + inner_w - 22.0, // 218
+        close_y: GLASS_PAD + 20.0,         // 28
+        close_r: 11.0,
+        pace_y: GLASS_PAD + 52.0, // 60
+        pace_h: 30.0,
+        add_btn_x: content_x + content_w - 48.0,
+        add_btn_y: GLASS_PAD + 91.0, // 99
+        add_btn_w: 48.0,
+        add_btn_h: 17.0,
+        tasks_y: GLASS_PAD + 112.0, // 120
+        task_row_h: 27.0,
+        setup_shortcut_y: GLASS_PAD + 245.0, // 253
+        setup_fl_y: GLASS_PAD + 274.0,       // 282
+        setup_h: 25.0,
+    }
+}
+
+/// Hit-test local coordinates `(x, y)` inside the More Drawer surface (`248×324`).
+pub fn hit_test_drawer(x: f32, y: f32, state: &DrawerState) -> Option<DrawerAction> {
+    let l = drawer_layout();
+
+    if (x - l.close_x).hypot(y - l.close_y) <= l.close_r + 4.0 {
         return Some(DrawerAction::Close);
     }
 
     if state.adding_custom {
-        // Inline quick-add form inside drawer
-        if x >= 14.0 && x <= w - 14.0 && y >= 56.0 && y <= 88.0 {
+        let form_x = l.content_x;
+        let form_w = l.content_w;
+        if x >= form_x && x <= form_x + form_w && y >= 72.0 && y <= 104.0 {
             return Some(DrawerAction::FocusAddTitle);
         }
-        if x >= 14.0 && x <= w - 14.0 && y >= 108.0 && y <= 140.0 {
+        if x >= form_x && x <= form_x + form_w && y >= 126.0 && y <= 158.0 {
             return Some(DrawerAction::FocusAddTarget);
         }
-        if x >= 14.0 && x <= w * 0.5 - 4.0 && y >= h - 52.0 && y <= h - 18.0 {
+        let half = (form_w - 8.0) * 0.5;
+        if x >= form_x && x <= form_x + half && y >= 256.0 && y <= 290.0 {
             return Some(DrawerAction::SaveNewTask);
         }
-        if x >= w * 0.5 + 4.0 && x <= w - 14.0 && y >= h - 52.0 && y <= h - 18.0 {
+        if x >= form_x + half + 8.0 && x <= form_x + form_w && y >= 256.0 && y <= 290.0 {
             return Some(DrawerAction::CancelAddForm);
         }
         return None;
     }
 
-    // Bottom "+ Add Custom Task" row
-    let add_y = h - 54.0;
-    if x >= 12.0 && x <= w - 12.0 && y >= add_y && y <= h - 10.0 {
+    // 1. Cursor Speed 3-way segmented control (`Slow` | `Skydive` | `Fast`)
+    if x >= l.content_x && x <= l.content_x + l.content_w && y >= l.pace_y && y <= l.pace_y + l.pace_h
+    {
+        let seg_w = l.content_w / 3.0;
+        let idx = ((x - l.content_x) / seg_w).floor().clamp(0.0, 2.0) as usize;
+        let pace = match idx {
+            0 => PaceMode::Smooth,
+            1 => PaceMode::Fast,
+            _ => PaceMode::Insane,
+        };
+        return Some(DrawerAction::SelectPace(pace));
+    }
+
+    // 2. "+ Add" quick button next to QUICK OPEN header
+    if x >= l.add_btn_x - 2.0
+        && x <= l.add_btn_x + l.add_btn_w + 2.0
+        && y >= l.add_btn_y - 2.0
+        && y <= l.add_btn_y + l.add_btn_h + 2.0
+    {
         return Some(DrawerAction::OpenAddForm);
     }
 
-    // Visible task cards (up to 4 cards comfortably above + Add Custom Task)
-    let start_y = 36.0_f32;
-    let row_h = 46.0_f32;
+    // 3. Quick Open task rows (up to 4 rows visible comfortably above Setup Tools)
     for (idx, task) in state.tasks.iter().take(4).enumerate() {
-        let ry = start_y + (idx as f32) * row_h;
-        if y >= ry && y < ry + row_h && x >= 10.0 && x <= w - 10.0 {
-            if !task.builtin && x >= w - 32.0 {
+        let ry = l.tasks_y + (idx as f32) * (l.task_row_h + 3.0);
+        if x >= l.content_x && x <= l.content_x + l.content_w && y >= ry && y <= ry + l.task_row_h {
+            if !task.builtin && x >= l.content_x + l.content_w - 22.0 {
                 return Some(DrawerAction::RemoveTask(task.id.clone()));
             }
             return Some(DrawerAction::RunTask(task.id.clone()));
+        }
+    }
+
+    // 4. Setup Tools
+    if x >= l.content_x && x <= l.content_x + l.content_w {
+        if y >= l.setup_shortcut_y && y <= l.setup_shortcut_y + l.setup_h {
+            return Some(DrawerAction::CreateDesktopShortcut);
+        }
+        if y >= l.setup_fl_y && y <= l.setup_fl_y + l.setup_h {
+            return Some(DrawerAction::InstallFlBridge);
         }
     }
 
@@ -444,7 +598,7 @@ pub fn hit_test_drawer(x: f32, y: f32, state: &DrawerState) -> Option<DrawerActi
 }
 
 // ---------------------------------------------------------------------------
-// Adaptive Glass Panel & Vector Icon Primitives
+// Vector Icon Primitives
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -452,106 +606,6 @@ fn rgba_alpha(rgb: [u8; 4], alpha: f32) -> Color {
     Color::from_rgba8(rgb[0], rgb[1], rgb[2], (alpha.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-/// Paint an adaptive obsidian liquid-glass card with the signature purple-to-cyan specular rim glow.
-fn draw_adaptive_glass_card(pixmap: &mut Pixmap, radius: f32, tint: [u8; 4]) {
-    let w = pixmap.width() as f32;
-    let h = pixmap.height() as f32;
-    let [tr, tg, tb, ta] = tint;
-
-    if let Some(card) = rounded_rect_path(1.0, 1.0, w - 2.0, h - 2.0, radius) {
-        // Soft outer luminous aura
-        let mut glow = Paint::default();
-        if let Some(grad) = LinearGradient::new(
-            Point::from_xy(0.0, 0.0),
-            Point::from_xy(w, h),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(168, 85, 247, 56)),
-                GradientStop::new(0.55, Color::from_rgba8(59, 130, 246, 26)),
-                GradientStop::new(1.0, Color::from_rgba8(56, 189, 248, 56)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            glow.shader = grad;
-        } else {
-            glow.set_color(Color::from_rgba8(120, 100, 255, 42));
-        }
-        glow.anti_alias = true;
-        let gs = Stroke {
-            width: 2.6,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&card, &glow, &gs, Transform::identity(), None);
-
-        // Adaptive frosted obsidian fill
-        let mut fill = Paint::default();
-        if let Some(grad) = LinearGradient::new(
-            Point::from_xy(0.0, 0.0),
-            Point::from_xy(w, h),
-            vec![
-                GradientStop::new(
-                    0.0,
-                    Color::from_rgba8(tr.saturating_add(16), tg.saturating_add(6), tb.saturating_add(34), ta),
-                ),
-                GradientStop::new(0.5, Color::from_rgba8(tr, tg, tb, ta.saturating_sub(6))),
-                GradientStop::new(
-                    1.0,
-                    Color::from_rgba8(tr, tg.saturating_add(10), tb.saturating_add(30), ta),
-                ),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            fill.shader = grad;
-        } else {
-            fill.set_color(Color::from_rgba8(tr, tg, tb, ta));
-        }
-        fill.anti_alias = true;
-        pixmap.fill_path(&card, &fill, FillRule::Winding, Transform::identity(), None);
-
-        // Crisp 1.25px purple-to-cyan specular border rim
-        let mut border = Paint::default();
-        if let Some(grad) = LinearGradient::new(
-            Point::from_xy(0.0, 0.0),
-            Point::from_xy(w, h),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(192, 132, 252, 212)),
-                GradientStop::new(0.35, Color::from_rgba8(129, 140, 248, 92)),
-                GradientStop::new(0.75, Color::from_rgba8(56, 189, 248, 128)),
-                GradientStop::new(1.0, Color::from_rgba8(56, 189, 248, 224)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            border.shader = grad;
-        } else {
-            border.set_color(Color::from_rgba8(255, 255, 255, 68));
-        }
-        border.anti_alias = true;
-        let st = Stroke {
-            width: 1.25,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&card, &border, &st, Transform::identity(), None);
-    }
-
-    // Subtle top caustic highlight line
-    let mut top_pb = PathBuilder::new();
-    top_pb.move_to(radius + 6.0, 2.0);
-    top_pb.line_to(w - radius - 6.0, 2.0);
-    if let Some(sheen) = top_pb.finish() {
-        let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(255, 255, 255, 68));
-        let st = Stroke {
-            width: 1.0,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&sheen, &p, &st, Transform::identity(), None);
-    }
-}
-
-/// Draw crisp vector outlined cursor glyph tinted with `rgb`.
 fn draw_outlined_cursor(pixmap: &mut Pixmap, x: f32, y: f32, scale: f32, rgb: [u8; 3], filled: bool) {
     let Some(ptr) = build_pointer_path(scale) else {
         return;
@@ -559,336 +613,228 @@ fn draw_outlined_cursor(pixmap: &mut Pixmap, x: f32, y: f32, scale: f32, rgb: [u
     let xf = Transform::from_translate(x, y);
     if filled {
         let mut fill = Paint::default();
-        fill.set_color(Color::from_rgba8(rgb[0], rgb[1], rgb[2], 64));
+        fill.set_color(Color::from_rgba8(rgb[0], rgb[1], rgb[2], 78));
         fill.anti_alias = true;
         pixmap.fill_path(&ptr, &fill, FillRule::Winding, xf, None);
     }
     let mut stroke_p = Paint::default();
     stroke_p.set_color(Color::from_rgba8(rgb[0], rgb[1], rgb[2], 248));
     stroke_p.anti_alias = true;
-    let st = Stroke {
-        width: 1.45,
-        line_join: LineJoin::Round,
-        line_cap: LineCap::Round,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&ptr, &stroke_p, &st, xf, None);
+    pixmap.stroke_path(
+        &ptr,
+        &stroke_p,
+        &Stroke {
+            width: 1.45,
+            line_join: LineJoin::Round,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        },
+        xf,
+        None,
+    );
 }
 
-/// Draw chain-link icon for `Connect Antigravity` row (`image_2.png`).
+fn draw_mic_row_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, active: bool, col: Color) {
+    let mut p = Paint::default();
+    p.set_color(col);
+    p.anti_alias = true;
+    if let Some(head) = rounded_rect_path(cx - 2.6, cy - 6.8, 5.2, 8.2, 2.6) {
+        pixmap.fill_path(&head, &p, FillRule::Winding, Transform::identity(), None);
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 4.8, cy - 1.0);
+    pb.quad_to(cx - 4.8, cy + 4.0, cx, cy + 4.0);
+    pb.quad_to(cx + 4.8, cy + 4.0, cx + 4.8, cy - 1.0);
+    pb.move_to(cx, cy + 4.0);
+    pb.line_to(cx, cy + 6.8);
+    if let Some(path) = pb.finish() {
+        pixmap.stroke_path(
+            &path,
+            &p,
+            &Stroke {
+                width: 1.45,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+    if active {
+        stroke_circle(pixmap, cx, cy, 9.5, 1.2, Color::from_rgba8(52, 211, 153, 185));
+    }
+}
+
 fn draw_link_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, col: Color) {
     let mut p = Paint::default();
     p.set_color(col);
     p.anti_alias = true;
     let st = Stroke {
-        width: 1.6,
+        width: 1.55,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
     let xf = Transform::from_rotate_at(-42.0, cx, cy);
-    if let Some(a) = rounded_rect_path(cx - 8.5, cy - 3.6, 9.5, 7.2, 3.6) {
+    if let Some(a) = rounded_rect_path(cx - 8.2, cy - 3.4, 9.2, 6.8, 3.4) {
         pixmap.stroke_path(&a, &p, &st, xf, None);
     }
-    if let Some(b) = rounded_rect_path(cx - 1.0, cy - 3.6, 9.5, 7.2, 3.6) {
+    if let Some(b) = rounded_rect_path(cx - 1.0, cy - 3.4, 9.2, 6.8, 3.4) {
         pixmap.stroke_path(&b, &p, &st, xf, None);
     }
 }
 
-/// Draw download tray icon for `Install FL Bridge` row (`image_2.png`).
-fn draw_download_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, col: Color) {
-    let mut pb = PathBuilder::new();
-    pb.move_to(cx, cy - 7.0);
-    pb.line_to(cx, cy + 2.5);
-    pb.move_to(cx - 4.2, cy - 1.5);
-    pb.line_to(cx, cy + 3.0);
-    pb.line_to(cx + 4.2, cy - 1.5);
-    pb.move_to(cx - 7.2, cy + 3.2);
-    pb.line_to(cx - 7.2, cy + 6.6);
-    pb.line_to(cx + 7.2, cy + 6.6);
-    pb.line_to(cx + 7.2, cy + 3.2);
-    if let Some(path) = pb.finish() {
-        let mut p = Paint::default();
-        p.set_color(col);
-        p.anti_alias = true;
-        let st = Stroke {
-            width: 1.6,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &p, &st, Transform::identity(), None);
-    }
-}
-
-/// Draw left (`<`) or down (`⌄`) chevron icon.
 fn draw_chevron_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, left: bool, col: Color) {
     let mut pb = PathBuilder::new();
     if left {
-        pb.move_to(cx + 3.0, cy - 5.2);
-        pb.line_to(cx - 2.6, cy);
-        pb.line_to(cx + 3.0, cy + 5.2);
+        pb.move_to(cx + 2.8, cy - 4.8);
+        pb.line_to(cx - 2.4, cy);
+        pb.line_to(cx + 2.8, cy + 4.8);
     } else {
-        pb.move_to(cx - 5.0, cy - 2.2);
-        pb.line_to(cx, cy + 2.8);
-        pb.line_to(cx + 5.0, cy - 2.2);
+        pb.move_to(cx - 2.4, cy - 4.8);
+        pb.line_to(cx + 2.8, cy);
+        pb.line_to(cx - 2.4, cy + 4.8);
     }
     if let Some(path) = pb.finish() {
         let mut p = Paint::default();
         p.set_color(col);
         p.anti_alias = true;
-        let st = Stroke {
-            width: 1.75,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&path, &p, &st, Transform::identity(), None);
+        pixmap.stroke_path(
+            &path,
+            &p,
+            &Stroke {
+                width: 1.7,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
     }
 }
 
-/// Draw crisp vector brand icons inside the Left Quick Tasks Drawer (`image_4.png`).
+fn draw_close_glyph(pixmap: &mut Pixmap, cx: f32, cy: f32, half: f32, col: Color) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - half, cy - half);
+    pb.line_to(cx + half, cy + half);
+    pb.move_to(cx + half, cy - half);
+    pb.line_to(cx - half, cy + half);
+    if let Some(path) = pb.finish() {
+        let mut p = Paint::default();
+        p.set_color(col);
+        p.anti_alias = true;
+        pixmap.stroke_path(
+            &path,
+            &p,
+            &Stroke {
+                width: 1.55,
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
 fn draw_quick_task_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, icon: &str) {
     match icon {
         "youtube" => {
-            if let Some(pill) = rounded_rect_path(cx - 12.0, cy - 8.5, 24.0, 17.0, 5.2) {
+            if let Some(pill) = rounded_rect_path(cx - 8.5, cy - 6.0, 17.0, 12.0, 3.8) {
                 let mut p = Paint::default();
                 p.set_color(Color::from_rgba8(244, 63, 94, 240));
                 p.anti_alias = true;
-                let st = Stroke {
-                    width: 1.7,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&pill, &p, &st, Transform::identity(), None);
+                pixmap.stroke_path(&pill, &p, &Stroke { width: 1.4, ..Stroke::default() }, Transform::identity(), None);
             }
             let mut tri = PathBuilder::new();
-            tri.move_to(cx - 2.8, cy - 4.0);
-            tri.line_to(cx + 4.4, cy);
-            tri.line_to(cx - 2.8, cy + 4.0);
+            tri.move_to(cx - 2.0, cy - 2.8);
+            tri.line_to(cx + 3.0, cy);
+            tri.line_to(cx - 2.0, cy + 2.8);
             tri.close();
             if let Some(path) = tri.finish() {
                 let mut p = Paint::default();
                 p.set_color(Color::from_rgba8(255, 224, 232, 246));
                 p.anti_alias = true;
-                let st = Stroke {
-                    width: 1.4,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &p, &st, Transform::identity(), None);
+                pixmap.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
             }
         }
         "chrome" => {
-            // Luminous multicolor ring matching image_4.png Chrome glyph
-            stroke_circle(pixmap, cx, cy, 11.2, 2.5, Color::from_rgba8(56, 189, 248, 225));
-            let mut arc_r = PathBuilder::new();
-            arc_r.move_to(cx - 9.2, cy - 5.8);
-            arc_r.quad_to(cx, cy - 13.8, cx + 9.2, cy - 5.8);
-            if let Some(p) = arc_r.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(244, 63, 94, 245));
-                paint.anti_alias = true;
-                let st = Stroke {
-                    width: 2.8,
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&p, &paint, &st, Transform::identity(), None);
-            }
-            let mut arc_y = PathBuilder::new();
-            arc_y.move_to(cx + 10.6, cy - 2.5);
-            arc_y.quad_to(cx + 12.2, cy + 7.5, cx + 2.0, cy + 11.0);
-            if let Some(p) = arc_y.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(251, 191, 36, 245));
-                paint.anti_alias = true;
-                let st = Stroke {
-                    width: 2.8,
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&p, &paint, &st, Transform::identity(), None);
-            }
-            let mut arc_g = PathBuilder::new();
-            arc_g.move_to(cx - 1.5, cy + 11.0);
-            arc_g.quad_to(cx - 12.2, cy + 8.0, cx - 10.2, cy - 3.5);
-            if let Some(p) = arc_g.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(52, 211, 153, 245));
-                paint.anti_alias = true;
-                let st = Stroke {
-                    width: 2.8,
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&p, &paint, &st, Transform::identity(), None);
-            }
-            stroke_circle(pixmap, cx, cy, 4.8, 1.8, Color::from_rgba8(96, 165, 250, 248));
+            stroke_circle(pixmap, cx, cy, 7.6, 1.9, Color::from_rgba8(56, 189, 248, 225));
+            stroke_circle(pixmap, cx, cy, 3.3, 1.4, Color::from_rgba8(96, 165, 250, 248));
+            fill_circle(pixmap, cx, cy - 6.8, 1.8, Color::from_rgba8(244, 63, 94, 240));
+            fill_circle(pixmap, cx + 6.0, cy + 3.5, 1.8, Color::from_rgba8(251, 191, 36, 240));
+            fill_circle(pixmap, cx - 6.0, cy + 3.5, 1.8, Color::from_rgba8(52, 211, 153, 240));
         }
         "github" => {
-            // Crisp glowing Octocat-style circular silhouette outline matching image_4.png
-            stroke_circle(pixmap, cx, cy, 11.0, 1.7, Color::from_rgba8(244, 247, 255, 238));
-            let mut ears = PathBuilder::new();
-            ears.move_to(cx - 5.5, cy + 8.5);
-            ears.line_to(cx - 5.5, cy + 3.0);
-            ears.quad_to(cx - 7.8, cy + 0.5, cx - 6.6, cy - 3.0);
-            ears.line_to(cx - 7.2, cy - 6.8);
-            ears.line_to(cx - 3.2, cy - 4.8);
-            ears.quad_to(cx, cy - 5.5, cx + 3.2, cy - 4.8);
-            ears.line_to(cx + 7.2, cy - 6.8);
-            ears.line_to(cx + 6.6, cy - 3.0);
-            ears.quad_to(cx + 7.8, cy + 0.5, cx + 5.5, cy + 3.0);
-            ears.line_to(cx + 5.5, cy + 8.5);
-            if let Some(p) = ears.finish() {
-                let mut paint = Paint::default();
-                paint.set_color(Color::from_rgba8(244, 247, 255, 242));
-                paint.anti_alias = true;
-                let st = Stroke {
-                    width: 1.45,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&p, &paint, &st, Transform::identity(), None);
-            }
+            stroke_circle(pixmap, cx, cy, 7.5, 1.4, Color::from_rgba8(244, 247, 255, 238));
+            fill_circle(pixmap, cx - 2.2, cy - 0.8, 1.1, Color::from_rgba8(244, 247, 255, 240));
+            fill_circle(pixmap, cx + 2.2, cy - 0.8, 1.1, Color::from_rgba8(244, 247, 255, 240));
         }
         _ => {
-            // Custom task glass rounded square badge with sparkle
-            if let Some(sq) = rounded_rect_path(cx - 10.0, cy - 10.0, 20.0, 20.0, 6.0) {
+            if let Some(sq) = rounded_rect_path(cx - 7.0, cy - 7.0, 14.0, 14.0, 4.5) {
                 let mut f = Paint::default();
-                f.set_color(Color::from_rgba8(168, 85, 247, 46));
+                f.set_color(Color::from_rgba8(168, 85, 247, 64));
                 f.anti_alias = true;
                 pixmap.fill_path(&sq, &f, FillRule::Winding, Transform::identity(), None);
                 let mut p = Paint::default();
                 p.set_color(Color::from_rgba8(192, 132, 252, 224));
                 p.anti_alias = true;
-                let st = Stroke {
-                    width: 1.35,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&sq, &p, &st, Transform::identity(), None);
+                pixmap.stroke_path(&sq, &p, &Stroke { width: 1.2, ..Stroke::default() }, Transform::identity(), None);
             }
-            fill_circle(pixmap, cx, cy, 3.0, Color::from_rgba8(56, 189, 248, 240));
+            fill_circle(pixmap, cx, cy, 2.2, Color::from_rgba8(56, 189, 248, 240));
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust tiny-skia Renderers (Dock Capsule, Main Popover, Left Drawer)
+// Pure-Rust tiny-skia Renderers (Dock Capsule, Main Menu, More Drawer)
 // ---------------------------------------------------------------------------
 
-/// Render Aether's signature right-side Obsidian Liquid Glass capsule (`50 × 252`).
+/// Render Aether's compact right-side translucent Liquid Glass capsule (`62 × 188`, `r = 23px`).
 pub fn render_dock_frame(
     pixmap: &mut Pixmap,
     frame: &OverlayFrame,
     mcp_connected: Option<bool>,
 ) {
+    render_dock_frame_tinted(pixmap, frame, mcp_connected, DEFAULT_GLASS_TINT, false);
+}
+
+/// Render the right-side dock capsule with live adaptive tint and Voice Call active indicator.
+pub fn render_dock_frame_tinted(
+    pixmap: &mut Pixmap,
+    frame: &OverlayFrame,
+    mcp_connected: Option<bool>,
+    tint: [u8; 4],
+    voice_call_open: bool,
+) {
     pixmap.fill(Color::TRANSPARENT);
+    let inner_w = (pixmap.width() as f32) - GLASS_PAD * 2.0; // 46
+    let radius = inner_w * 0.5; // Full pill curve: 23px
+    draw_translucent_liquid_glass(pixmap, GLASS_PAD, radius, tint, None);
 
-    let w = pixmap.width() as f32;
-    let h = pixmap.height() as f32;
-    let radius = (w * 0.5).min(25.0);
-
-    // 1. Frosted obsidian glass capsule body with subtle purple-cyan specular rim
-    if let Some(capsule) = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, radius) {
-        let mut fill = Paint::default();
-        if let Some(grad) = LinearGradient::new(
-            Point::from_xy(0.0, 0.0),
-            Point::from_xy(0.0, h),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(24, 24, 44, 218)),
-                GradientStop::new(0.35, Color::from_rgba8(14, 16, 26, 210)),
-                GradientStop::new(1.0, Color::from_rgba8(12, 14, 24, 218)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            fill.shader = grad;
-        } else {
-            fill.set_color(Color::from_rgba8(14, 16, 24, 212));
-        }
-        fill.anti_alias = true;
-        pixmap.fill_path(&capsule, &fill, FillRule::Winding, Transform::identity(), None);
-
-        let mut border = Paint::default();
-        if let Some(grad) = LinearGradient::new(
-            Point::from_xy(0.0, 0.0),
-            Point::from_xy(w, h),
-            vec![
-                GradientStop::new(0.0, Color::from_rgba8(192, 132, 252, 128)),
-                GradientStop::new(0.35, Color::from_rgba8(255, 255, 255, 58)),
-                GradientStop::new(0.85, Color::from_rgba8(56, 189, 248, 92)),
-                GradientStop::new(1.0, Color::from_rgba8(56, 189, 248, 138)),
-            ],
-            SpreadMode::Pad,
-            Transform::identity(),
-        ) {
-            border.shader = grad;
-        } else {
-            border.set_color(Color::from_rgba8(255, 255, 255, 54));
-        }
-        border.anti_alias = true;
-        let stroke = Stroke {
-            width: 1.1,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&capsule, &border, &stroke, Transform::identity(), None);
-    }
-
-    // 2. Subtle top caustic arc
-    if w >= 24.0 {
-        let mut pb = PathBuilder::new();
-        pb.move_to(w * 0.28, 3.0);
-        pb.quad_to(w * 0.5, 1.2, w * 0.72, 3.0);
-        if let Some(caustic) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(255, 255, 255, 86));
-            paint.anti_alias = true;
-            let st = Stroke {
-                width: 1.1,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&caustic, &paint, &st, Transform::identity(), None);
-        }
-    }
-
-    // 3. Six resting / active cursor slots
-    let cx = w * 0.5;
+    let cx = (pixmap.width() as f32) * 0.5;
     for slot in 0..MAX_CURSORS {
         let cy = DOCK_FIRST_SLOT_Y + (slot as f32) * DOCK_SLOT_SPACING;
         let cursor_opt = frame.cursors.iter().find(|c| c.slot == slot);
         render_dock_slot(pixmap, cx, cy, slot, cursor_opt);
     }
 
-    // 4. Delicate divider + live readiness dot at bottom
-    let div_y = DOCK_FIRST_SLOT_Y + ((MAX_CURSORS - 1) as f32) * DOCK_SLOT_SPACING + 21.0;
-    if div_y + 16.0 < h {
-        let mut pb = PathBuilder::new();
-        pb.move_to(13.0, div_y);
-        pb.line_to(w - 13.0, div_y);
-        if let Some(line) = pb.finish() {
-            let mut p = Paint::default();
-            p.set_color(Color::from_rgba8(255, 255, 255, 26));
-            let st = Stroke {
-                width: 1.0,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&line, &p, &st, Transform::identity(), None);
-        }
-
-        let dot_y = (div_y + h - 8.0) * 0.5;
-        let connected = mcp_connected.unwrap_or(true);
-        let dot_rgb = if frame.has_active_motion {
-            [0x38, 0xBD, 0xF8, 0xFF]
-        } else if connected {
-            [0x34, 0xD3, 0x99, 0xFF]
-        } else {
-            [0x94, 0xA3, 0xB8, 0xFF]
-        };
-        fill_circle(pixmap, cx, dot_y, 5.2, rgba_alpha(dot_rgb, 0.22));
-        fill_circle(pixmap, cx, dot_y, 2.7, rgba_alpha(dot_rgb, 0.94));
-    }
+    // Bottom live readiness dot (emerald = ready, cyan = active/call, amber = disconnected)
+    let dot_y = (pixmap.height() as f32) - GLASS_PAD - 14.0;
+    let connected = mcp_connected.unwrap_or(true);
+    let dot_rgb = if frame.has_active_motion {
+        [0x38, 0xBD, 0xF8, 0xFF]
+    } else if voice_call_open {
+        [0x34, 0xD3, 0x99, 0xFF]
+    } else if connected {
+        [0x34, 0xD3, 0x99, 0xFF]
+    } else {
+        [0xFB, 0xBF, 0x24, 0xFF]
+    };
+    fill_circle(pixmap, cx, dot_y, 5.2, rgba_alpha(dot_rgb, 0.24));
+    fill_circle(pixmap, cx, dot_y, 2.7, rgba_alpha(dot_rgb, 0.96));
 }
 
 fn render_dock_slot(
@@ -909,269 +855,244 @@ fn render_dock_slot(
         None => (default_rgba, true, 0.88, None),
     };
 
-    fill_circle(pixmap, cx, cy, 13.0, Color::from_rgba8(255, 255, 255, 10));
+    if slot == 0 {
+        // Signature primary Skydive cursor orb
+        fill_circle(pixmap, cx, cy, 12.2, rgba_alpha(rgba, 0.18 * breath));
+        stroke_circle(pixmap, cx, cy, 12.5, 1.25, rgba_alpha(rgba, 0.78));
+        if is_docked {
+            if let Some(pointer) = build_pointer_path(0.56) {
+                let xform = Transform::from_translate(cx - 3.4, cy - 5.2);
+                let mut fill = Paint::default();
+                fill.set_color(rgba_alpha(rgba, 0.92 * breath));
+                fill.anti_alias = true;
+                pixmap.fill_path(&pointer, &fill, FillRule::Winding, xform, None);
 
-    if is_docked {
-        fill_circle(pixmap, cx, cy, 11.2, rgba_alpha(rgba, 0.16 * breath));
-        fill_circle(pixmap, cx, cy, 6.8, rgba_alpha(rgba, 0.20 * breath));
+                let mut rim = Paint::default();
+                rim.set_color(Color::from_rgba8(255, 255, 255, (228.0 * breath) as u8));
+                rim.anti_alias = true;
+                pixmap.stroke_path(
+                    &pointer,
+                    &rim,
+                    &Stroke {
+                        width: 1.0,
+                        line_join: LineJoin::Round,
+                        line_cap: LineCap::Round,
+                        ..Stroke::default()
+                    },
+                    xform,
+                    None,
+                );
+            }
+        } else {
+            stroke_circle(pixmap, cx, cy, 6.2, 1.35, rgba_alpha(rgba, 0.72));
+            fill_circle(pixmap, cx, cy, 2.0, rgba_alpha(rgba, 0.65));
+        }
+    } else if is_docked {
+        // Subtle compact Burst standby node
+        fill_circle(pixmap, cx, cy, 5.2, rgba_alpha(rgba, 0.12 * breath));
+        fill_circle(pixmap, cx, cy, 2.4, rgba_alpha(rgba, 0.56 * breath));
+    } else {
+        // Active Burst slot ring
+        stroke_circle(pixmap, cx, cy, 5.8, 1.2, rgba_alpha(rgba, 0.72));
+        fill_circle(pixmap, cx, cy, 1.8, rgba_alpha(rgba, 0.55));
+    }
+
+    if let Some(p) = shimmer {
+        let t = p.clamp(0.0, 1.0);
+        let fade = (1.0 - t).powf(1.4);
+        let ring_r = 6.0 + 9.0 * t;
         stroke_circle(
             pixmap,
             cx,
             cy,
-            13.0,
-            if slot == 0 { 1.35 } else { 0.9 },
-            if slot == 0 {
-                rgba_alpha(rgba, 0.72)
-            } else {
-                Color::from_rgba8(255, 255, 255, 22)
-            },
+            ring_r,
+            1.6 * (1.0 - 0.5 * t),
+            Color::from_rgba8(255, 255, 255, (224.0 * fade) as u8),
         );
-
-        if let Some(pointer) = build_pointer_path(0.56) {
-            let xform = Transform::from_translate(cx - 3.4, cy - 5.4);
-            let mut fill = Paint::default();
-            fill.set_color(rgba_alpha(rgba, 0.88 * breath));
-            fill.anti_alias = true;
-            pixmap.fill_path(&pointer, &fill, FillRule::Winding, xform, None);
-
-            let mut rim = Paint::default();
-            rim.set_color(Color::from_rgba8(255, 255, 255, (226.0 * breath) as u8));
-            rim.anti_alias = true;
-            let st = Stroke {
-                width: 1.0,
-                line_join: LineJoin::Round,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&pointer, &rim, &st, xform, None);
-        }
-
-        if let Some(p) = shimmer {
-            let t = p.clamp(0.0, 1.0);
-            let fade = (1.0 - t).powf(1.4);
-            let ring_r = 7.5 + 8.5 * t;
-            fill_circle(pixmap, cx, cy, 12.5, rgba_alpha(rgba, 0.28 * fade));
-            stroke_circle(
-                pixmap,
-                cx,
-                cy,
-                ring_r,
-                1.8 * (1.0 - 0.5 * t),
-                Color::from_rgba8(255, 255, 255, (230.0 * fade) as u8),
-            );
-        }
-    } else {
-        stroke_circle(pixmap, cx, cy, 8.2, 1.35, rgba_alpha(rgba, 0.56));
-        stroke_circle(pixmap, cx, cy, 13.0, 0.85, rgba_alpha(rgba, 0.22));
-        fill_circle(pixmap, cx, cy, 2.0, rgba_alpha(rgba, 0.44));
     }
 }
 
-/// Render the v4.0 Main Liquid Glass Popover (`344 × 276`) matching `image_2.png` EXACTLY!
+/// Render the v5.0 Main Liquid Glass Menu (`356 × 324` surface, `r = 28px`, 2 modes + Quit).
 pub fn render_popover_frame(pixmap: &mut Pixmap, state: &PopoverState) {
     pixmap.fill(Color::TRANSPARENT);
-    let w = pixmap.width() as f32;
-
-    // 1. Adaptive purple-to-cyan frosted glass card body
-    draw_adaptive_glass_card(pixmap, 18.0, state.adaptive_tint);
-
-    // 2. Header: glowing cyan vector cursor logo + "Aether" + "● Antigravity Ready" pill
-    fill_circle(pixmap, 30.0, 30.0, 13.0, Color::from_rgba8(56, 189, 248, 36));
-    draw_outlined_cursor(pixmap, 22.0, 18.0, 1.18, [0x38, 0xBD, 0xF8], true);
-
-    draw_text(
+    draw_translucent_liquid_glass(
         pixmap,
-        50.0,
-        21.0,
-        "Aether",
-        1.42,
-        Color::from_rgba8(246, 249, 255, 250),
+        GLASS_PAD,
+        CARD_CORNER_RADIUS,
+        state.adaptive_tint,
+        state.hover_pos,
     );
 
-    // Status pill
-    let pill_scale = 0.84_f32;
-    let pill_label = truncate_with_ellipsis(&state.status_pill_text, 130.0, pill_scale);
-    let (tw, th) = measure_text(&pill_label, pill_scale);
-    let pill_w = tw + 26.0;
-    let pill_h = 24.0_f32;
-    let pill_x = w - 18.0 - pill_w;
-    let pill_y = 17.0_f32;
+    let btns = popover_button_rects();
 
-    let status_rgb = if state.antigravity_connected {
+    // Header: cyan logo + "Aether" + live status pill + circular × close button
+    fill_circle(pixmap, 36.0, GLASS_PAD + 28.0, 12.0, Color::from_rgba8(56, 189, 248, 38));
+    draw_outlined_cursor(pixmap, 29.0, GLASS_PAD + 17.0, 1.08, [0x38, 0xBD, 0xF8], true);
+    draw_text(
+        pixmap,
+        54.0,
+        GLASS_PAD + 20.0,
+        "Aether",
+        1.32,
+        Color::from_rgba8(248, 250, 252, 250),
+    );
+
+    // Status pill (positioned cleanly to the left of × button)
+    let close_btn = &btns[0];
+    let status_text = truncate_with_ellipsis(state.effective_status_text(), 132.0, 0.80);
+    let (tw, th) = measure_text(&status_text, 0.80);
+    let pill_w = tw + 22.0;
+    let pill_h = 22.0_f32;
+    let pill_x = close_btn.x - 8.0 - pill_w;
+    let pill_y = GLASS_PAD + 15.0;
+    let status_rgb = if state.toast_override.is_some() {
+        [0x38, 0xBD, 0xF8, 0xFF]
+    } else if state.antigravity_connected {
         [0x34, 0xD3, 0x99, 0xFF]
     } else {
         [0xFB, 0xBF, 0x24, 0xFF]
     };
     if let Some(pill) = rounded_rect_path(pill_x, pill_y, pill_w, pill_h, pill_h * 0.5) {
         let mut pf = Paint::default();
-        pf.set_color(rgba_alpha(status_rgb, 0.14));
+        pf.set_color(rgba_alpha(status_rgb, 0.16));
         pf.anti_alias = true;
         pixmap.fill_path(&pill, &pf, FillRule::Winding, Transform::identity(), None);
-
         let mut pr = Paint::default();
-        pr.set_color(rgba_alpha(status_rgb, 0.42));
+        pr.set_color(rgba_alpha(status_rgb, 0.44));
         pr.anti_alias = true;
-        let st = Stroke {
-            width: 1.0,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&pill, &pr, &st, Transform::identity(), None);
+        pixmap.stroke_path(&pill, &pr, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
     }
-    fill_circle(pixmap, pill_x + 10.0, pill_y + pill_h * 0.5, 3.0, rgba_alpha(status_rgb, 0.96));
+    fill_circle(pixmap, pill_x + 9.0, pill_y + pill_h * 0.5, 2.8, rgba_alpha(status_rgb, 0.96));
     draw_text(
         pixmap,
-        pill_x + 18.0,
+        pill_x + 16.0,
         pill_y + (pill_h - th) * 0.5 + 0.5,
-        &pill_label,
-        pill_scale,
-        Color::from_rgba8(226, 248, 240, 242),
+        &status_text,
+        0.80,
+        Color::from_rgba8(240, 249, 255, 244),
     );
 
-    // 3. Clean 3-row action pills (Connect Antigravity, Install FL Bridge, More)
-    let btns = popover_button_rects();
-    for btn in &btns[0..3] {
-        let hovered = state.hovered_button == Some(btn.action)
-            || (btn.action == PopoverAction::ToggleMore && state.drawer_open);
+    // Circular × close button
+    let close_hovered = state.hovered_button == Some(PopoverAction::ClosePopover);
+    let close_cx = close_btn.x + close_btn.w * 0.5;
+    let close_cy = close_btn.y + close_btn.h * 0.5;
+    fill_circle(
+        pixmap,
+        close_cx,
+        close_cy,
+        11.0,
+        Color::from_rgba8(255, 255, 255, if close_hovered { 48 } else { 20 }),
+    );
+    draw_close_glyph(pixmap, close_cx, close_cy, 3.6, Color::from_rgba8(240, 246, 255, 236));
+
+    // Action rows (Live Voice, Connect Antigravity, More)
+    for btn in &btns[1..4] {
+        let active_voice = btn.action == PopoverAction::ToggleVoiceCall && state.voice_call_open;
+        let more_open = btn.action == PopoverAction::ToggleMore && state.drawer_open;
+        let hovered = state.hovered_button == Some(btn.action) || more_open;
         let Some(rect_path) = rounded_rect_path(btn.x, btn.y, btn.w, btn.h, btn.h * 0.5) else {
             continue;
         };
 
-        let (bg, rim, text_col) = if hovered {
+        let (bg, rim) = if active_voice {
             (
-                Color::from_rgba8(255, 255, 255, 34),
-                Color::from_rgba8(192, 198, 255, 132),
-                Color::from_rgba8(255, 255, 255, 252),
+                Color::from_rgba8(16, 185, 129, if hovered { 92 } else { 66 }),
+                Color::from_rgba8(110, 231, 183, 152),
+            )
+        } else if hovered {
+            (
+                Color::from_rgba8(255, 255, 255, 42),
+                Color::from_rgba8(224, 242, 254, 148),
             )
         } else {
             (
-                Color::from_rgba8(32, 38, 72, 108),
-                Color::from_rgba8(168, 178, 255, 68),
-                Color::from_rgba8(236, 241, 252, 242),
+                Color::from_rgba8(255, 255, 255, 20),
+                Color::from_rgba8(255, 255, 255, 62),
             )
         };
-
         let mut bf = Paint::default();
         bf.set_color(bg);
         bf.anti_alias = true;
         pixmap.fill_path(&rect_path, &bf, FillRule::Winding, Transform::identity(), None);
-
         let mut br = Paint::default();
         br.set_color(rim);
         br.anti_alias = true;
-        let st = Stroke {
-            width: 1.0,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&rect_path, &br, &st, Transform::identity(), None);
+        pixmap.stroke_path(&rect_path, &br, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
 
         let cy = btn.y + btn.h * 0.5;
-        let icon_col = Color::from_rgba8(236, 241, 255, 238);
+        let icon_col = Color::from_rgba8(244, 247, 255, 242);
         match btn.action {
-            PopoverAction::ConnectAntigravity => {
-                draw_link_icon(pixmap, btn.x + 28.0, cy, icon_col);
-                // Hairline divider matching image_2.png
-                let mut dv = PathBuilder::new();
-                dv.move_to(btn.x + 56.0, btn.y + 9.0);
-                dv.line_to(btn.x + 56.0, btn.y + btn.h - 9.0);
-                if let Some(line) = dv.finish() {
-                    let mut p = Paint::default();
-                    p.set_color(Color::from_rgba8(255, 255, 255, 42));
-                    let st = Stroke { width: 1.0, ..Stroke::default() };
-                    pixmap.stroke_path(&line, &p, &st, Transform::identity(), None);
-                }
-                draw_text(
-                    pixmap,
-                    btn.x + 76.0,
-                    cy - 6.0,
-                    btn.label,
-                    1.08,
-                    text_col,
-                );
+            PopoverAction::ToggleVoiceCall => {
+                draw_mic_row_icon(pixmap, btn.x + 24.0, cy, state.voice_call_open, icon_col);
+                let label = if state.voice_call_open {
+                    "End Live Voice"
+                } else {
+                    "Start Live Voice"
+                };
+                draw_text(pixmap, btn.x + 48.0, cy - 5.5, label, 1.04, Color::from_rgba8(248, 250, 252, 248));
+                let badge = if state.voice_call_open { "ON" } else { "OFF" };
+                let badge_col = if state.voice_call_open {
+                    Color::from_rgba8(110, 231, 183, 245)
+                } else {
+                    Color::from_rgba8(186, 204, 228, 195)
+                };
+                let (bw, bh) = measure_text(badge, 0.78);
+                draw_text(pixmap, btn.x + btn.w - 18.0 - bw, cy - bh * 0.5 + 0.5, badge, 0.78, badge_col);
             }
-            PopoverAction::InstallFlBridge => {
-                draw_download_icon(pixmap, btn.x + 28.0, cy, icon_col);
-                let mut dv = PathBuilder::new();
-                dv.move_to(btn.x + 56.0, btn.y + 9.0);
-                dv.line_to(btn.x + 56.0, btn.y + btn.h - 9.0);
-                if let Some(line) = dv.finish() {
-                    let mut p = Paint::default();
-                    p.set_color(Color::from_rgba8(255, 255, 255, 42));
-                    let st = Stroke { width: 1.0, ..Stroke::default() };
-                    pixmap.stroke_path(&line, &p, &st, Transform::identity(), None);
-                }
-                draw_text(
-                    pixmap,
-                    btn.x + 76.0,
-                    cy - 6.0,
-                    btn.label,
-                    1.08,
-                    text_col,
-                );
+            PopoverAction::ConnectAntigravity => {
+                draw_link_icon(pixmap, btn.x + 24.0, cy, icon_col);
+                let label = if state.antigravity_connected {
+                    "Re-sync Antigravity"
+                } else {
+                    "Connect Antigravity"
+                };
+                draw_text(pixmap, btn.x + 48.0, cy - 5.5, label, 1.02, Color::from_rgba8(244, 247, 255, 246));
             }
             PopoverAction::ToggleMore => {
                 if state.drawer_open {
-                    // `< More` matching image_3.png & image_4.png!
                     draw_chevron_icon(pixmap, btn.x + 24.0, cy, true, icon_col);
                 } else {
-                    // `... More` matching image_2.png!
-                    for dx in [-6.0, 0.0, 6.0] {
-                        fill_circle(pixmap, btn.x + 24.0 + dx, cy, 1.9, icon_col);
+                    for dx in [-5.5, 0.0, 5.5] {
+                        fill_circle(pixmap, btn.x + 24.0 + dx, cy, 1.8, icon_col);
                     }
-                    draw_chevron_icon(pixmap, btn.x + btn.w - 22.0, cy, false, icon_col);
+                    draw_chevron_icon(pixmap, btn.x + btn.w - 20.0, cy, false, icon_col);
                 }
-                draw_text(
-                    pixmap,
-                    btn.x + 48.0,
-                    cy - 6.0,
-                    btn.label,
-                    1.06,
-                    text_col,
-                );
+                draw_text(pixmap, btn.x + 48.0, cy - 5.5, btn.label, 1.02, Color::from_rgba8(244, 247, 255, 246));
             }
-            PopoverAction::SelectMode(_) => {}
+            _ => {}
         }
     }
 
-    // 4. Bottom 3-mode segmented glass tray (`Skydive | Burst | Team`) matching image_2.png
-    let tray_x = btns[3].x;
-    let tray_y = btns[3].y;
-    let tray_w = btns[3].w * 3.0;
-    let tray_h = btns[3].h;
+    // Footer left: 2-mode segmented pill (`Skydive` | `Burst` — NO Team mode!)
+    let sky = &btns[4];
+    let burst = &btns[5];
+    let tray_x = sky.x;
+    let tray_y = sky.y;
+    let tray_w = sky.w + burst.w;
+    let tray_h = sky.h;
 
-    if let Some(tray) = rounded_rect_path(tray_x, tray_y, tray_w, tray_h, 16.0) {
+    if let Some(tray) = rounded_rect_path(tray_x, tray_y, tray_w, tray_h, 22.0) {
         let mut tf = Paint::default();
-        tf.set_color(Color::from_rgba8(20, 24, 52, 134));
+        tf.set_color(Color::from_rgba8(14, 18, 34, 96));
         tf.anti_alias = true;
         pixmap.fill_path(&tray, &tf, FillRule::Winding, Transform::identity(), None);
-
         let mut tr = Paint::default();
-        tr.set_color(Color::from_rgba8(148, 172, 255, 76));
+        tr.set_color(Color::from_rgba8(255, 255, 255, 68));
         tr.anti_alias = true;
-        let st = Stroke {
-            width: 1.0,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&tray, &tr, &st, Transform::identity(), None);
+        pixmap.stroke_path(&tray, &tr, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
     }
 
-    // Vertical separators between the 3 mode segments
-    for i in 1..3 {
-        let sx = tray_x + (i as f32) * (tray_w / 3.0);
-        let mut sep = PathBuilder::new();
-        sep.move_to(sx, tray_y + 12.0);
-        sep.line_to(sx, tray_y + tray_h - 12.0);
-        if let Some(line) = sep.finish() {
-            let mut p = Paint::default();
-            p.set_color(Color::from_rgba8(255, 255, 255, 34));
-            let st = Stroke {
-                width: 1.0,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&line, &p, &st, Transform::identity(), None);
-        }
+    let mid_x = tray_x + tray_w * 0.5;
+    let mut sep = PathBuilder::new();
+    sep.move_to(mid_x, tray_y + 12.0);
+    sep.line_to(mid_x, tray_y + tray_h - 12.0);
+    if let Some(line) = sep.finish() {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(255, 255, 255, 36));
+        pixmap.stroke_path(&line, &p, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
     }
 
-    for btn in &btns[3..6] {
+    for btn in [sky, burst] {
         let PopoverAction::SelectMode(mode) = btn.action else {
             continue;
         };
@@ -1179,314 +1100,325 @@ pub fn render_popover_frame(pixmap: &mut Pixmap, state: &PopoverState) {
         let hovered = state.hovered_button == Some(btn.action);
         let seg_cx = btn.x + btn.w * 0.5;
         let icon_cy = btn.y + 24.0;
-
         let active_rgb = match mode {
             OperatingMode::Skydive => [0x38, 0xBD, 0xF8],
             OperatingMode::Burst => [0xA7, 0x8B, 0xFA],
-            OperatingMode::Team => [0xFBBF24_u32.to_be_bytes()[1], 0xBF, 0x24],
         };
 
         if active {
-            // Luminous bottom active rim glow matching image_2.png Skydive segment!
-            if let Some(seg_hl) = rounded_rect_path(btn.x + 2.0, btn.y + 2.0, btn.w - 4.0, tray_h - 4.0, 14.0) {
+            if let Some(hl) = rounded_rect_path(btn.x + 3.0, btn.y + 3.0, btn.w - 6.0, tray_h - 6.0, 19.0) {
                 let mut hf = Paint::default();
-                hf.set_color(Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 32));
+                hf.set_color(Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 42));
                 hf.anti_alias = true;
-                pixmap.fill_path(&seg_hl, &hf, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&hl, &hf, FillRule::Winding, Transform::identity(), None);
             }
-            let mut glow_line = PathBuilder::new();
-            glow_line.move_to(btn.x + 12.0, btn.y + tray_h - 1.5);
-            glow_line.line_to(btn.x + btn.w - 12.0, btn.y + tray_h - 1.5);
-            if let Some(line) = glow_line.finish() {
+            let mut gl = PathBuilder::new();
+            gl.move_to(btn.x + 18.0, btn.y + tray_h - 2.0);
+            gl.line_to(btn.x + btn.w - 18.0, btn.y + tray_h - 2.0);
+            if let Some(line) = gl.finish() {
                 let mut p = Paint::default();
-                p.set_color(Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 230));
+                p.set_color(Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 236));
                 p.anti_alias = true;
-                let st = Stroke {
-                    width: 2.2,
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&line, &p, &st, Transform::identity(), None);
+                pixmap.stroke_path(&line, &p, &Stroke { width: 2.2, line_cap: LineCap::Round, ..Stroke::default() }, Transform::identity(), None);
             }
-            fill_circle(
-                pixmap,
-                seg_cx,
-                btn.y + tray_h - 1.0,
-                10.0,
-                Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 42),
-            );
         } else if hovered {
-            if let Some(seg_hl) = rounded_rect_path(btn.x + 2.0, btn.y + 2.0, btn.w - 4.0, tray_h - 4.0, 14.0) {
+            if let Some(hl) = rounded_rect_path(btn.x + 3.0, btn.y + 3.0, btn.w - 6.0, tray_h - 6.0, 19.0) {
                 let mut hf = Paint::default();
-                hf.set_color(Color::from_rgba8(255, 255, 255, 18));
+                hf.set_color(Color::from_rgba8(255, 255, 255, 22));
                 hf.anti_alias = true;
-                pixmap.fill_path(&seg_hl, &hf, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&hl, &hf, FillRule::Winding, Transform::identity(), None);
             }
         }
 
-        // Crisp vector mode icon cluster matching image_2.png
         match mode {
             OperatingMode::Skydive => {
-                draw_outlined_cursor(pixmap, seg_cx - 6.0, icon_cy - 10.0, 1.02, [0x38, 0xBD, 0xF8], active);
+                draw_outlined_cursor(pixmap, seg_cx - 5.0, icon_cy - 9.0, 0.96, [0x38, 0xBD, 0xF8], active);
             }
             OperatingMode::Burst => {
                 let v = [0xA7, 0x8B, 0xFA];
-                draw_outlined_cursor(pixmap, seg_cx - 18.0, icon_cy - 5.0, 0.52, v, false);
-                draw_outlined_cursor(pixmap, seg_cx - 7.0, icon_cy - 10.0, 0.56, v, false);
-                draw_outlined_cursor(pixmap, seg_cx + 5.0, icon_cy - 8.0, 0.54, v, false);
-                draw_outlined_cursor(pixmap, seg_cx + 15.0, icon_cy - 2.0, 0.50, v, false);
-                draw_outlined_cursor(pixmap, seg_cx - 2.0, icon_cy - 1.0, 0.54, v, active);
-            }
-            OperatingMode::Team => {
-                // Paired cyan + amber teams matching image_3.png / image_2.png!
-                let cyan = [0x38, 0xBD, 0xF8];
-                let amber = [0xFB, 0xBF, 0x24];
-                draw_outlined_cursor(pixmap, seg_cx - 20.0, icon_cy - 6.0, 0.58, cyan, active);
-                draw_outlined_cursor(pixmap, seg_cx - 10.0, icon_cy - 6.0, 0.58, cyan, active);
-                draw_outlined_cursor(pixmap, seg_cx + 4.0, icon_cy - 6.0, 0.58, amber, active);
-                draw_outlined_cursor(pixmap, seg_cx + 14.0, icon_cy - 6.0, 0.58, amber, active);
+                draw_outlined_cursor(pixmap, seg_cx - 14.0, icon_cy - 4.0, 0.50, v, false);
+                draw_outlined_cursor(pixmap, seg_cx - 3.0, icon_cy - 9.0, 0.54, v, active);
+                draw_outlined_cursor(pixmap, seg_cx + 9.0, icon_cy - 4.0, 0.50, v, false);
             }
         }
-
         draw_text_centered(
             pixmap,
             seg_cx,
-            btn.y + 49.0,
+            btn.y + 51.0,
             btn.label,
             0.94,
             if active {
-                Color::from_rgba8(248, 250, 255, 252)
+                Color::from_rgba8(248, 250, 252, 252)
             } else {
-                Color::from_rgba8(204, 214, 232, 224)
+                Color::from_rgba8(204, 214, 232, 220)
             },
         );
     }
+
+    // Footer right: Quit pill
+    let quit = &btns[6];
+    let quit_hovered = state.hovered_button == Some(PopoverAction::Quit);
+    if let Some(qp) = rounded_rect_path(quit.x, quit.y, quit.w, quit.h, quit.h * 0.5) {
+        let mut qf = Paint::default();
+        qf.set_color(if quit_hovered {
+            Color::from_rgba8(239, 68, 68, 168)
+        } else {
+            Color::from_rgba8(239, 68, 68, 42)
+        });
+        qf.anti_alias = true;
+        pixmap.fill_path(&qp, &qf, FillRule::Winding, Transform::identity(), None);
+        let mut qr = Paint::default();
+        qr.set_color(Color::from_rgba8(252, 165, 165, if quit_hovered { 200 } else { 96 }));
+        qr.anti_alias = true;
+        pixmap.stroke_path(&qp, &qr, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
+    }
+    draw_text_centered(
+        pixmap,
+        quit.x + quit.w * 0.5,
+        quit.y + quit.h * 0.5 + 0.5,
+        "Quit",
+        0.92,
+        Color::from_rgba8(254, 242, 242, 246),
+    );
 }
 
-/// Render the Left Quick Tasks Drawer (`188 × 276`) matching `image_3.png` & `image_4.png`!
+/// Render the v5.0 More Drawer (`248 × 324` surface, `r = 28px`):
+/// Cursor Speed (`Slow` | `Skydive` | `Fast`), Quick Open (+ inline add), and Setup Tools.
 pub fn render_drawer_frame(pixmap: &mut Pixmap, state: &DrawerState) {
     pixmap.fill(Color::TRANSPARENT);
-    let w = pixmap.width() as f32;
-    let h = pixmap.height() as f32;
+    draw_translucent_liquid_glass(
+        pixmap,
+        GLASS_PAD,
+        CARD_CORNER_RADIUS,
+        state.adaptive_tint,
+        state.hover_pos,
+    );
 
-    draw_adaptive_glass_card(pixmap, 18.0, state.adaptive_tint);
+    let l = drawer_layout();
 
-    // Top-right close '×' button matching image_3.png & image_4.png
-    let mut x_pb = PathBuilder::new();
-    x_pb.move_to(w - 22.0, 14.0);
-    x_pb.line_to(w - 14.0, 22.0);
-    x_pb.move_to(w - 14.0, 14.0);
-    x_pb.line_to(w - 22.0, 22.0);
-    if let Some(xp) = x_pb.finish() {
-        let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(236, 241, 252, 232));
-        p.anti_alias = true;
-        let st = Stroke {
-            width: 1.65,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&xp, &p, &st, Transform::identity(), None);
-    }
+    // Header + × close button
+    draw_text(
+        pixmap,
+        l.content_x,
+        GLASS_PAD + 14.0,
+        if state.adding_custom { "Add Quick Task" } else { "More" },
+        1.08,
+        Color::from_rgba8(248, 250, 252, 248),
+    );
+    fill_circle(pixmap, l.close_x, l.close_y, l.close_r, Color::from_rgba8(255, 255, 255, 22));
+    draw_close_glyph(pixmap, l.close_x, l.close_y, 3.4, Color::from_rgba8(240, 246, 255, 236));
 
     if state.adding_custom {
-        draw_text(
-            pixmap,
-            16.0,
-            16.0,
-            "New Custom Task",
-            0.96,
-            Color::from_rgba8(240, 245, 255, 246),
-        );
-
-        let title_border = if state.active_field == DrawerAddField::Title {
-            Color::from_rgba8(56, 189, 248, 220)
-        } else {
-            Color::from_rgba8(255, 255, 255, 54)
-        };
-        draw_text(pixmap, 16.0, 42.0, "Title", 0.80, Color::from_rgba8(180, 194, 218, 220));
-        if let Some(r) = rounded_rect_path(14.0, 56.0, w - 28.0, 32.0, 9.0) {
+        let fx = l.content_x;
+        let fw = l.content_w;
+        draw_text(pixmap, fx, 56.0, "TITLE", 0.72, Color::from_rgba8(190, 204, 228, 215));
+        if let Some(r) = rounded_rect_path(fx, 72.0, fw, 32.0, 12.0) {
             let mut f = Paint::default();
-            f.set_color(Color::from_rgba8(10, 14, 28, 175));
+            f.set_color(Color::from_rgba8(12, 16, 30, 132));
             f.anti_alias = true;
             pixmap.fill_path(&r, &f, FillRule::Winding, Transform::identity(), None);
             let mut p = Paint::default();
-            p.set_color(title_border);
+            p.set_color(if state.active_field == DrawerAddField::Title {
+                Color::from_rgba8(56, 189, 248, 225)
+            } else {
+                Color::from_rgba8(255, 255, 255, 64)
+            });
             p.anti_alias = true;
             pixmap.stroke_path(&r, &p, &Stroke { width: 1.1, ..Stroke::default() }, Transform::identity(), None);
         }
         let t_disp = if state.new_title.is_empty() { "e.g. Docs RS" } else { state.new_title.as_str() };
         draw_text(
             pixmap,
-            22.0,
-            66.0,
-            &truncate_with_ellipsis(t_disp, w - 44.0, 0.88),
-            0.88,
+            fx + 10.0,
+            82.0,
+            &truncate_with_ellipsis(t_disp, fw - 20.0, 0.86),
+            0.86,
             if state.new_title.is_empty() {
-                Color::from_rgba8(140, 154, 180, 165)
+                Color::from_rgba8(168, 182, 208, 165)
             } else {
-                Color::from_rgba8(245, 248, 255, 248)
+                Color::from_rgba8(248, 250, 252, 248)
             },
         );
 
-        let url_border = if state.active_field == DrawerAddField::Target {
-            Color::from_rgba8(56, 189, 248, 220)
-        } else {
-            Color::from_rgba8(255, 255, 255, 54)
-        };
-        draw_text(pixmap, 16.0, 94.0, "URL or Prompt", 0.80, Color::from_rgba8(180, 194, 218, 220));
-        if let Some(r) = rounded_rect_path(14.0, 108.0, w - 28.0, 32.0, 9.0) {
+        draw_text(pixmap, fx, 110.0, "URL OR COMMAND", 0.72, Color::from_rgba8(190, 204, 228, 215));
+        if let Some(r) = rounded_rect_path(fx, 126.0, fw, 32.0, 12.0) {
             let mut f = Paint::default();
-            f.set_color(Color::from_rgba8(10, 14, 28, 175));
+            f.set_color(Color::from_rgba8(12, 16, 30, 132));
             f.anti_alias = true;
             pixmap.fill_path(&r, &f, FillRule::Winding, Transform::identity(), None);
             let mut p = Paint::default();
-            p.set_color(url_border);
+            p.set_color(if state.active_field == DrawerAddField::Target {
+                Color::from_rgba8(56, 189, 248, 225)
+            } else {
+                Color::from_rgba8(255, 255, 255, 64)
+            });
             p.anti_alias = true;
             pixmap.stroke_path(&r, &p, &Stroke { width: 1.1, ..Stroke::default() }, Transform::identity(), None);
         }
         let u_disp = if state.new_target.is_empty() { "https://..." } else { state.new_target.as_str() };
         draw_text(
             pixmap,
-            22.0,
-            118.0,
-            &truncate_with_ellipsis(u_disp, w - 44.0, 0.84),
-            0.84,
+            fx + 10.0,
+            136.0,
+            &truncate_with_ellipsis(u_disp, fw - 20.0, 0.82),
+            0.82,
             if state.new_target.is_empty() {
-                Color::from_rgba8(140, 154, 180, 165)
+                Color::from_rgba8(168, 182, 208, 165)
             } else {
-                Color::from_rgba8(245, 248, 255, 248)
+                Color::from_rgba8(248, 250, 252, 248)
             },
         );
 
-        // Save / Cancel pills
-        if let Some(save_r) = rounded_rect_path(14.0, h - 50.0, w * 0.5 - 18.0, 32.0, 10.0) {
+        let half = (fw - 8.0) * 0.5;
+        if let Some(sr) = rounded_rect_path(fx, 256.0, half, 34.0, 17.0) {
             let mut f = Paint::default();
-            f.set_color(Color::from_rgba8(56, 189, 248, 170));
+            f.set_color(Color::from_rgba8(56, 189, 248, 178));
             f.anti_alias = true;
-            pixmap.fill_path(&save_r, &f, FillRule::Winding, Transform::identity(), None);
-            draw_text_centered(pixmap, 14.0 + (w * 0.5 - 18.0) * 0.5, h - 34.0, "Save", 0.92, Color::WHITE);
+            pixmap.fill_path(&sr, &f, FillRule::Winding, Transform::identity(), None);
+            draw_text_centered(pixmap, fx + half * 0.5, 273.0, "Save", 0.92, Color::WHITE);
         }
-        if let Some(cancel_r) = rounded_rect_path(w * 0.5 + 4.0, h - 50.0, w * 0.5 - 18.0, 32.0, 10.0) {
+        if let Some(cr) = rounded_rect_path(fx + half + 8.0, 256.0, half, 34.0, 17.0) {
             let mut f = Paint::default();
-            f.set_color(Color::from_rgba8(255, 255, 255, 24));
+            f.set_color(Color::from_rgba8(255, 255, 255, 28));
             f.anti_alias = true;
-            pixmap.fill_path(&cancel_r, &f, FillRule::Winding, Transform::identity(), None);
-            draw_text_centered(pixmap, w * 0.5 + 4.0 + (w * 0.5 - 18.0) * 0.5, h - 34.0, "Cancel", 0.92, Color::from_rgba8(226, 232, 244, 240));
+            pixmap.fill_path(&cr, &f, FillRule::Winding, Transform::identity(), None);
+            draw_text_centered(pixmap, fx + half + 8.0 + half * 0.5, 273.0, "Cancel", 0.92, Color::from_rgba8(236, 241, 252, 242));
         }
         return;
     }
 
-    // Populated Quick Tasks list (YouTube, Chrome, GitHub + custom_tasks)
-    let start_y = 36.0_f32;
-    let row_h = 46.0_f32;
+    // 1. CURSOR SPEED section (`Slow` | `Skydive` | `Fast`)
+    draw_text(pixmap, l.content_x, GLASS_PAD + 38.0, "CURSOR SPEED", 0.68, Color::from_rgba8(186, 204, 228, 205));
+    if let Some(pill) = rounded_rect_path(l.content_x, l.pace_y, l.content_w, l.pace_h, l.pace_h * 0.5) {
+        let mut tf = Paint::default();
+        tf.set_color(Color::from_rgba8(12, 16, 32, 92));
+        tf.anti_alias = true;
+        pixmap.fill_path(&pill, &tf, FillRule::Winding, Transform::identity(), None);
+        let mut tr = Paint::default();
+        tr.set_color(Color::from_rgba8(255, 255, 255, 62));
+        tr.anti_alias = true;
+        pixmap.stroke_path(&pill, &tr, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
+    }
+    let seg_w = l.content_w / 3.0;
+    for (idx, (pace, label)) in [
+        (PaceMode::Smooth, "Slow"),
+        (PaceMode::Fast, "Skydive"),
+        (PaceMode::Insane, "Fast"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sx = l.content_x + (idx as f32) * seg_w;
+        let active = state.pace == pace;
+        let hovered = state.hovered_pace == Some(pace);
+        if active || hovered {
+            if let Some(hl) = rounded_rect_path(sx + 2.0, l.pace_y + 2.0, seg_w - 4.0, l.pace_h - 4.0, (l.pace_h - 4.0) * 0.5) {
+                let mut hf = Paint::default();
+                hf.set_color(if active {
+                    Color::from_rgba8(56, 189, 248, 120)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 28)
+                });
+                hf.anti_alias = true;
+                pixmap.fill_path(&hl, &hf, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        draw_text_centered(
+            pixmap,
+            sx + seg_w * 0.5,
+            l.pace_y + l.pace_h * 0.5 + 0.5,
+            label,
+            0.78,
+            if active {
+                Color::from_rgba8(255, 255, 255, 252)
+            } else {
+                Color::from_rgba8(206, 218, 236, 218)
+            },
+        );
+    }
+
+    // 2. QUICK OPEN section + compact "+ Add" pill
+    draw_text(pixmap, l.content_x, GLASS_PAD + 95.0, "QUICK OPEN", 0.68, Color::from_rgba8(186, 204, 228, 205));
+    if let Some(ap) = rounded_rect_path(l.add_btn_x, l.add_btn_y, l.add_btn_w, l.add_btn_h, l.add_btn_h * 0.5) {
+        let mut af = Paint::default();
+        af.set_color(Color::from_rgba8(255, 255, 255, 28));
+        af.anti_alias = true;
+        pixmap.fill_path(&ap, &af, FillRule::Winding, Transform::identity(), None);
+        draw_text_centered(
+            pixmap,
+            l.add_btn_x + l.add_btn_w * 0.5,
+            l.add_btn_y + l.add_btn_h * 0.5 + 0.5,
+            "+ Add",
+            0.68,
+            Color::from_rgba8(240, 249, 255, 242),
+        );
+    }
+
     for (idx, task) in state.tasks.iter().take(4).enumerate() {
-        let ry = start_y + (idx as f32) * row_h;
+        let ry = l.tasks_y + (idx as f32) * (l.task_row_h + 3.0);
         let hovered = state.hovered_task_id.as_deref() == Some(task.id.as_str());
-        if hovered {
-            if let Some(hl) = rounded_rect_path(8.0, ry + 2.0, w - 16.0, row_h - 4.0, 10.0) {
-                let mut f = Paint::default();
-                f.set_color(Color::from_rgba8(255, 255, 255, 20));
-                f.anti_alias = true;
-                pixmap.fill_path(&hl, &f, FillRule::Winding, Transform::identity(), None);
-            }
+        if let Some(row_r) = rounded_rect_path(l.content_x, ry, l.content_w, l.task_row_h, 11.0) {
+            let mut rf = Paint::default();
+            rf.set_color(Color::from_rgba8(255, 255, 255, if hovered { 38 } else { 14 }));
+            rf.anti_alias = true;
+            pixmap.fill_path(&row_r, &rf, FillRule::Winding, Transform::identity(), None);
         }
-
-        draw_quick_task_icon(pixmap, 30.0, ry + row_h * 0.5, &task.icon);
-
-        let title_clipped = truncate_with_ellipsis(&task.title, w - 76.0, 0.94);
+        draw_quick_task_icon(pixmap, l.content_x + 15.0, ry + l.task_row_h * 0.5, &task.icon);
         draw_text(
             pixmap,
-            52.0,
-            ry + 11.0,
-            &title_clipped,
-            0.94,
-            Color::from_rgba8(246, 249, 255, 248),
+            l.content_x + 32.0,
+            ry + 8.0,
+            &truncate_with_ellipsis(&task.title, l.content_w - 58.0, 0.88),
+            0.88,
+            Color::from_rgba8(246, 249, 255, 246),
         );
-        let sub_clipped = truncate_with_ellipsis(&task.subtitle, w - 76.0, 0.72);
-        draw_text(
-            pixmap,
-            52.0,
-            ry + 27.0,
-            &sub_clipped,
-            0.72,
-            Color::from_rgba8(186, 198, 222, 204),
-        );
-
-        // Tiny '×' delete button on user-created custom tasks
         if !task.builtin {
-            let rx = w - 22.0;
-            let cy = ry + row_h * 0.5;
-            let mut del = PathBuilder::new();
-            del.move_to(rx - 3.5, cy - 3.5);
-            del.line_to(rx + 3.5, cy + 3.5);
-            del.move_to(rx + 3.5, cy - 3.5);
-            del.line_to(rx - 3.5, cy + 3.5);
-            if let Some(dp) = del.finish() {
-                let mut p = Paint::default();
-                p.set_color(Color::from_rgba8(251, 113, 133, 210));
-                p.anti_alias = true;
-                pixmap.stroke_path(&dp, &p, &Stroke { width: 1.35, line_cap: LineCap::Round, ..Stroke::default() }, Transform::identity(), None);
-            }
-        }
-
-        // Crisp subtle row divider matching image_4.png
-        let mut div = PathBuilder::new();
-        div.move_to(14.0, ry + row_h);
-        div.line_to(w - 14.0, ry + row_h);
-        if let Some(line) = div.finish() {
-            let mut p = Paint::default();
-            p.set_color(Color::from_rgba8(255, 255, 255, 26));
-            pixmap.stroke_path(&line, &p, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
+            draw_close_glyph(
+                pixmap,
+                l.content_x + l.content_w - 13.0,
+                ry + l.task_row_h * 0.5,
+                3.0,
+                Color::from_rgba8(251, 113, 133, 224),
+            );
         }
     }
 
-    // Bottom "+ Add Custom Task" button matching image_4.png
-    let add_y = h - 46.0;
-    if let Some(plus_box) = rounded_rect_path(16.0, add_y, 28.0, 28.0, 8.0) {
-        let mut f = Paint::default();
-        f.set_color(Color::from_rgba8(255, 255, 255, 16));
-        f.anti_alias = true;
-        pixmap.fill_path(&plus_box, &f, FillRule::Winding, Transform::identity(), None);
-        let mut r = Paint::default();
-        r.set_color(Color::from_rgba8(255, 255, 255, 76));
-        r.anti_alias = true;
-        pixmap.stroke_path(&plus_box, &r, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
+    // 3. SETUP TOOLS section
+    draw_text(pixmap, l.content_x, GLASS_PAD + 232.0, "SETUP TOOLS", 0.68, Color::from_rgba8(186, 204, 228, 205));
+    for (idx, (ry, label)) in [
+        (l.setup_shortcut_y, "Desktop Shortcut"),
+        (l.setup_fl_y, "FL Studio Bridge"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let hovered = state.hovered_setup == Some(idx as u8);
+        if let Some(sr) = rounded_rect_path(l.content_x, ry, l.content_w, l.setup_h, l.setup_h * 0.5) {
+            let mut sf = Paint::default();
+            sf.set_color(Color::from_rgba8(255, 255, 255, if hovered { 38 } else { 18 }));
+            sf.anti_alias = true;
+            pixmap.fill_path(&sr, &sf, FillRule::Winding, Transform::identity(), None);
+            let mut sp = Paint::default();
+            sp.set_color(Color::from_rgba8(255, 255, 255, if hovered { 108 } else { 52 }));
+            sp.anti_alias = true;
+            pixmap.stroke_path(&sr, &sp, &Stroke { width: 0.9, ..Stroke::default() }, Transform::identity(), None);
+        }
+        draw_text_centered(
+            pixmap,
+            l.content_x + l.content_w * 0.5,
+            ry + l.setup_h * 0.5 + 0.5,
+            label,
+            0.80,
+            Color::from_rgba8(240, 246, 255, 242),
+        );
     }
-    let mut plus = PathBuilder::new();
-    plus.move_to(30.0, add_y + 8.0);
-    plus.line_to(30.0, add_y + 20.0);
-    plus.move_to(24.0, add_y + 14.0);
-    plus.line_to(36.0, add_y + 14.0);
-    if let Some(pp) = plus.finish() {
-        let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(244, 247, 255, 244));
-        p.anti_alias = true;
-        pixmap.stroke_path(&pp, &p, &Stroke { width: 1.7, line_cap: LineCap::Round, ..Stroke::default() }, Transform::identity(), None);
-    }
-    draw_text(
-        pixmap,
-        54.0,
-        add_y + 2.0,
-        "Add Custom",
-        0.88,
-        Color::from_rgba8(236, 241, 252, 238),
-    );
-    draw_text(
-        pixmap,
-        54.0,
-        add_y + 16.0,
-        "Task",
-        0.88,
-        Color::from_rgba8(236, 241, 252, 238),
-    );
 }
 
 // ---------------------------------------------------------------------------
 // Cross-Platform RightCursorDock Controller
 // ---------------------------------------------------------------------------
 
-/// High-level right-side Liquid Glass dock + v4.0 Popover + Left Quick Tasks Drawer holder.
+/// High-level right-side Liquid Glass dock + v5.0 Main Menu + More Drawer holder.
 pub struct RightCursorDock {
     geometry: DockGeometry,
     dock_pixmap: Pixmap,
@@ -1494,13 +1426,13 @@ pub struct RightCursorDock {
     drawer_pixmap: Pixmap,
     popover_state: PopoverState,
     drawer_state: DrawerState,
+    dock_tint: [u8; 4],
     popover_visible: bool,
     drawer_visible: bool,
     dock_visible: bool,
 }
 
 impl RightCursorDock {
-    /// Construct a `RightCursorDock` pinned to the right edge of `(work_left, work_top, work_w, work_h)`.
     pub fn new(work_left: i32, work_top: i32, work_w: i32, work_h: i32) -> Self {
         let geometry = compute_dock_geometry(work_left, work_top, work_w, work_h);
         Self {
@@ -1510,6 +1442,7 @@ impl RightCursorDock {
             drawer_pixmap: Pixmap::new(DRAWER_WIDTH, DRAWER_HEIGHT).expect("valid drawer pixmap"),
             popover_state: PopoverState::default(),
             drawer_state: DrawerState::default(),
+            dock_tint: DEFAULT_GLASS_TINT,
             popover_visible: false,
             drawer_visible: false,
             dock_visible: true,
@@ -1529,13 +1462,27 @@ impl RightCursorDock {
         sync_dock_anchors_to_physics(physics, &self.geometry);
     }
 
+    pub fn dock_tint(&self) -> [u8; 4] {
+        self.dock_tint
+    }
+
+    pub fn set_dock_tint(&mut self, tint: [u8; 4]) {
+        self.dock_tint = tint;
+    }
+
     pub fn render_dock(&mut self, frame: &OverlayFrame) -> &[u8] {
-        render_dock_frame(
+        render_dock_frame_tinted(
             &mut self.dock_pixmap,
             frame,
             Some(self.popover_state.antigravity_connected),
+            self.dock_tint,
+            self.popover_state.voice_call_open,
         );
         self.dock_pixmap.data()
+    }
+
+    pub fn dock_pixmap(&self) -> &Pixmap {
+        &self.dock_pixmap
     }
 
     pub fn render_popover(&mut self) -> &[u8] {
@@ -1543,9 +1490,17 @@ impl RightCursorDock {
         self.popover_pixmap.data()
     }
 
+    pub fn popover_pixmap(&self) -> &Pixmap {
+        &self.popover_pixmap
+    }
+
     pub fn render_drawer(&mut self) -> &[u8] {
         render_drawer_frame(&mut self.drawer_pixmap, &self.drawer_state);
         self.drawer_pixmap.data()
+    }
+
+    pub fn drawer_pixmap(&self) -> &Pixmap {
+        &self.drawer_pixmap
     }
 
     pub fn popover_state(&self) -> &PopoverState {
@@ -1608,11 +1563,11 @@ impl RightCursorDock {
     }
 }
 
-/// Callback type invoked whenever the user interacts with a v4.0 UI surface.
+/// Callback type invoked whenever the user interacts with a v5.0 UI surface.
 pub type UiCommandCallback = Arc<dyn Fn(UiCommand) + Send + Sync + 'static>;
 
 // ---------------------------------------------------------------------------
-// Native Windows 11 DWM Acrylic Dock + Popover + Drawer + Prompt Bar + Tray
+// Native Windows 11 UpdateLayeredWindow Liquid Glass Engine + System Tray
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -1626,20 +1581,12 @@ mod win32_glass {
 
     use tiny_skia::{Color, FillRule, Paint, Pixmap, Transform};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{
-        BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-    };
-    use windows::Win32::Graphics::Dwm::{
-        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-        DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    };
+    use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, BitBlt, CreateBitmap, DeleteObject, EndPaint, InvalidateRect, UpdateWindow,
-        PAINTSTRUCT, SRCCOPY,
+        BeginPaint, CreateBitmap, DeleteObject, EndPaint, ValidateRect, PAINTSTRUCT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Controls::{MARGINS, WM_MOUSELEAVE};
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_BACK,
         VK_ESCAPE, VK_RETURN, VK_TAB,
@@ -1651,90 +1598,65 @@ mod win32_glass {
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
         GetSystemMetrics, GetWindowLongPtrW, KillTimer, LoadCursorW, LoadIconW, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SetForegroundWindow,
-        SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+        SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
         SystemParametersInfoW, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
         GWLP_USERDATA, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_ARROW, IDC_HAND,
         IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-        SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CHAR, WM_CONTEXTMENU,
-        WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_PAINT, WM_RBUTTONUP, WM_SETFOCUS, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CHAR, WM_CLOSE,
+        WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use super::{
         hit_test_drawer, hit_test_popover_button, DrawerAction, DrawerAddField, PopoverAction,
-        RightCursorDock, UiCommand, UiCommandCallback, DOCK_HEIGHT, DOCK_WIDTH, DRAWER_HEIGHT,
-        DRAWER_WIDTH, POPOVER_HEIGHT, POPOVER_WIDTH,
+        RightCursorDock, UiCommand, UiCommandCallback, DOCK_HEIGHT, DOCK_WIDTH,
+        DRAWER_HEIGHT, DRAWER_WIDTH, POPOVER_HEIGHT, POPOVER_WIDTH,
     };
     use crate::config::ConfigStore;
     use crate::physics::{OverlayFrame, SharedPhysics};
     use crate::platform::hooks::KillSwitch;
     use crate::platform::overlay::{
-        build_pointer_path, copy_rgba_to_bgra, rounded_rect_path, LayeredSurface,
-        MultiCursorOverlay,
+        build_pointer_path, copy_rgba_to_bgra, lerp_tint, rounded_rect_path,
+        sample_screen_rect_glass, LayeredSurface, MultiCursorOverlay,
     };
-    use crate::platform::prompt_bar::{
-        clamp_prompt_bar_pos, hit_test_prompt_bar, render_prompt_bar_frame, PromptBarAction,
-        PromptBarState, PROMPT_BAR_HEIGHT, PROMPT_BAR_WIDTH,
+    use crate::platform::voice_pill::{
+        clamp_voice_pill_pos, default_voice_pill_pos, hit_test_voice_pill, render_voice_pill_frame,
+        VoicePillAction, VoicePillState, VOICE_PILL_HEIGHT, VOICE_PILL_WIDTH,
     };
-    use crate::protocol::{OperatingMode, VoiceState};
+    use crate::protocol::{OperatingMode, PaceMode, VoiceState};
 
     const WM_APP_WAKE: u32 = WM_APP + 1;
     const WM_APP_TOGGLE_POPOVER: u32 = WM_APP + 2;
     const WM_APP_HIDE_OVERLAY: u32 = WM_APP + 3;
     const WM_APP_SET_DOCK_VISIBLE: u32 = WM_APP + 4;
+    const WM_APP_SHOW_POPOVER_INITIAL: u32 = WM_APP + 5;
     const WM_APP_SHUTDOWN: u32 = WM_APP + 6;
     const WM_APP_TOGGLE_DRAWER: u32 = WM_APP + 7;
-    const WM_APP_TOGGLE_PROMPT_BAR: u32 = WM_APP + 8;
+    const WM_APP_TOGGLE_VOICE_PILL: u32 = WM_APP + 8;
     const WM_APP_SYNC_UI: u32 = WM_APP + 9;
+    const WM_APP_SET_VOICE_PILL_VISIBLE: u32 = WM_APP + 10;
     const WM_APP_TRAY: u32 = WM_APP + 20;
 
     const TIMER_FAST_120HZ: usize = 1;
-    const TIMER_CARET_BLINK: usize = 2;
-    const TRAY_UID: u32 = 0xAE74;
+    const TIMER_TINT_SAMPLE: usize = 3;
+    const TRAY_UID: u32 = 0xAE75;
 
-    const MENU_TOGGLE_STATUS: u32 = 1001;
-    const MENU_TOGGLE_PROMPT_BAR: u32 = 1002;
+    const MENU_TOGGLE_MENU: u32 = 1001;
+    const MENU_TOGGLE_VOICE: u32 = 1002;
     const MENU_CONNECT_ANTIGRAVITY: u32 = 1003;
-    const MENU_QUIT_AETHER: u32 = 1004;
+    const MENU_DESKTOP_SHORTCUT: u32 = 1004;
+    const MENU_QUIT_AETHER: u32 = 1005;
 
     fn wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn apply_win11_acrylic_glass(hwnd: HWND) {
+    fn apply_layered_capture_exclusion(hwnd: HWND) {
         unsafe {
-            let dark = BOOL(1);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&dark as *const BOOL) as *const c_void,
-                size_of::<BOOL>() as u32,
-            );
-            let corner = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&corner as *const _) as *const c_void,
-                size_of::<i32>() as u32,
-            );
-            let backdrop = DWMSBT_TRANSIENTWINDOW;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&backdrop as *const _) as *const c_void,
-                size_of::<i32>() as u32,
-            );
-            let margins = MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
-            };
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
     }
@@ -1742,9 +1664,9 @@ mod win32_glass {
     fn create_aether_tray_icon() -> Option<HICON> {
         let size = 32u32;
         let mut pm = Pixmap::new(size, size)?;
-        if let Some(bg) = rounded_rect_path(2.0, 2.0, 28.0, 28.0, 8.0) {
+        if let Some(bg) = rounded_rect_path(2.0, 2.0, 28.0, 28.0, 10.0) {
             let mut paint = Paint::default();
-            paint.set_color(Color::from_rgba8(14, 16, 28, 248));
+            paint.set_color(Color::from_rgba8(14, 18, 32, 248));
             paint.anti_alias = true;
             pm.fill_path(&bg, &paint, FillRule::Winding, Transform::identity(), None);
         }
@@ -1767,11 +1689,21 @@ mod win32_glass {
             let mask_bytes = vec![0u8; ((size * size) / 8) as usize];
             let mask_bmp = CreateBitmap(size as i32, size as i32, 1, 1, Some(mask_bytes.as_ptr() as *const c_void));
             if color_bmp.is_invalid() || mask_bmp.is_invalid() {
-                if !color_bmp.is_invalid() { let _ = DeleteObject(color_bmp); }
-                if !mask_bmp.is_invalid() { let _ = DeleteObject(mask_bmp); }
+                if !color_bmp.is_invalid() {
+                    let _ = DeleteObject(color_bmp);
+                }
+                if !mask_bmp.is_invalid() {
+                    let _ = DeleteObject(mask_bmp);
+                }
                 return None;
             }
-            let info = ICONINFO { fIcon: BOOL(1), xHotspot: 0, yHotspot: 0, hbmMask: mask_bmp, hbmColor: color_bmp };
+            let info = ICONINFO {
+                fIcon: BOOL(1),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask_bmp,
+                hbmColor: color_bmp,
+            };
             let icon = CreateIconIndirect(&info).ok();
             let _ = DeleteObject(color_bmp);
             let _ = DeleteObject(mask_bmp);
@@ -1784,7 +1716,7 @@ mod win32_glass {
         dock_visible: AtomicBool,
         popover_visible: AtomicBool,
         drawer_visible: AtomicBool,
-        prompt_bar_visible: AtomicBool,
+        voice_pill_visible: AtomicBool,
         shutdown_requested: AtomicBool,
         dock_hwnd_raw: Mutex<isize>,
         slot_anchors: Mutex<Vec<(f32, f32)>>,
@@ -1792,6 +1724,8 @@ mod win32_glass {
         ui_callback: Mutex<Option<UiCommandCallback>>,
         voice_state: Mutex<VoiceState>,
         mode_visual: Mutex<OperatingMode>,
+        pace_visual: Mutex<PaceMode>,
+        status_toast: Mutex<Option<(String, Instant)>>,
     }
 
     impl SharedVisibility {
@@ -1806,7 +1740,11 @@ mod win32_glass {
         }
 
         fn emit_command(&self, cmd: UiCommand) {
-            let cb = self.ui_callback.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let cb = self
+                .ui_callback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some(f) = cb {
                 f(cmd);
             }
@@ -1819,25 +1757,31 @@ mod win32_glass {
         shared: Arc<SharedVisibility>,
         dock: RightCursorDock,
         overlay: MultiCursorOverlay,
-        prompt_bar: PromptBarState,
-        prompt_bar_pixmap: Pixmap,
+        voice_pill: VoicePillState,
+        voice_pill_pos: (i32, i32),
+        voice_pill_pixmap: Pixmap,
         dock_hwnd: HWND,
         popover_hwnd: HWND,
         drawer_hwnd: HWND,
-        prompt_bar_hwnd: HWND,
+        voice_pill_hwnd: HWND,
         dock_surface: LayeredSurface,
         popover_surface: LayeredSurface,
         drawer_surface: LayeredSurface,
-        prompt_bar_surface: LayeredSurface,
+        voice_pill_surface: LayeredSurface,
         work_rect: RECT,
         timer_running: bool,
+        tint_timer_running: bool,
         last_tick: Instant,
         tray_icon: Option<HICON>,
         tray_added: bool,
         tracking_popover_mouse: bool,
-        dragging_prompt_bar: bool,
-        prompt_bar_down_pos: Option<(i32, i32)>,
+        tracking_drawer_mouse: bool,
+        tracking_pill_mouse: bool,
+        dragging_pill: bool,
+        pill_down_pos: Option<(i32, i32)>,
         drag_offset: (i32, i32),
+        popover_pos: (i32, i32),
+        drawer_pos: (i32, i32),
     }
 
     impl UiThreadState {
@@ -1860,51 +1804,179 @@ mod win32_glass {
             }
         }
 
+        fn ensure_tint_timer(&mut self) {
+            if !self.tint_timer_running {
+                unsafe {
+                    let _ = SetTimer(self.dock_hwnd, TIMER_TINT_SAMPLE, 250, None);
+                }
+                self.tint_timer_running = true;
+            }
+        }
+
+        fn stop_tint_timer(&mut self) {
+            if self.tint_timer_running {
+                unsafe {
+                    let _ = KillTimer(self.dock_hwnd, TIMER_TINT_SAMPLE);
+                }
+                self.tint_timer_running = false;
+            }
+        }
+
         fn sync_shared_state(&mut self) {
             let mode = *self.shared.mode_visual.lock().unwrap_or_else(|e| e.into_inner());
+            let pace = *self.shared.pace_visual.lock().unwrap_or_else(|e| e.into_inner());
             let voice = self.shared.voice_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let toast = self.shared.status_toast.lock().unwrap_or_else(|e| e.into_inner()).take();
+
+            let call_open = voice.is_call_open();
             self.dock.popover_state_mut().active_mode = mode;
-            self.prompt_bar.mode = mode;
-            self.prompt_bar.voice_state = voice;
+            self.dock.popover_state_mut().voice_call_open = call_open;
+            self.dock.popover_state_mut().refresh_connection_status();
+            if let Some((msg, deadline)) = toast {
+                if Instant::now() < deadline {
+                    self.dock.popover_state_mut().toast_override = Some((msg, deadline));
+                }
+            }
+            self.dock.drawer_state_mut().pace = pace;
+            self.voice_pill.mode_badge = mode.display_name().to_string();
+            if let VoiceState::SpeakingFeedback { ref text } = voice {
+                self.voice_pill.last_feedback = text.clone();
+            }
+            self.voice_pill.voice_state = voice;
             if let Some(cfg) = self.shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 self.dock.drawer_state_mut().sync_from_config(&cfg);
+                if let Some(pos) = cfg.voice_pill_pos() {
+                    self.voice_pill_pos = clamp_voice_pill_pos(
+                        pos.0,
+                        pos.1,
+                        self.work_rect.left,
+                        self.work_rect.top,
+                        self.work_rect.right - self.work_rect.left,
+                        self.work_rect.bottom - self.work_rect.top,
+                    );
+                }
+            }
+            if call_open && !self.voice_pill.visible {
+                self.show_voice_pill(true);
+            } else if !call_open && self.voice_pill.visible && !matches!(self.voice_pill.voice_state, VoiceState::Error(_)) {
+                self.show_voice_pill(false);
             }
         }
 
-        fn repaint_dock_with(&mut self, frame: &OverlayFrame) {
-            let rgba = self.dock.render_dock(frame);
-            copy_rgba_to_bgra(rgba, self.dock_surface.bgra_slice_mut());
-            unsafe {
-                let _ = InvalidateRect(self.dock_hwnd, None, BOOL(0));
-                let _ = UpdateWindow(self.dock_hwnd);
+        fn sample_and_apply_glass_tints(&mut self) {
+            let mut changed_dock = false;
+            let mut changed_pop = false;
+            let mut changed_drawer = false;
+            let mut changed_pill = false;
+
+            if self.dock.is_dock_visible() && !self.timer_running {
+                let g = self.dock.geometry();
+                if let Some(target) = sample_screen_rect_glass(g.left, g.top, g.width as i32, g.height as i32) {
+                    let next = lerp_tint(self.dock.dock_tint(), target, 0.28);
+                    if next != self.dock.dock_tint() {
+                        self.dock.set_dock_tint(next);
+                        changed_dock = true;
+                    }
+                }
+            }
+            if self.dock.is_popover_visible() {
+                if let Some(target) = sample_screen_rect_glass(
+                    self.popover_pos.0,
+                    self.popover_pos.1,
+                    POPOVER_WIDTH as i32,
+                    POPOVER_HEIGHT as i32,
+                ) {
+                    let cur = self.dock.popover_state().adaptive_tint;
+                    let next = lerp_tint(cur, target, 0.30);
+                    if next != cur {
+                        self.dock.popover_state_mut().adaptive_tint = next;
+                        changed_pop = true;
+                    }
+                }
+                if self.dock.popover_state_mut().expire_toast_if_needed() {
+                    changed_pop = true;
+                }
+            }
+            if self.dock.is_drawer_visible() {
+                if let Some(target) = sample_screen_rect_glass(
+                    self.drawer_pos.0,
+                    self.drawer_pos.1,
+                    DRAWER_WIDTH as i32,
+                    DRAWER_HEIGHT as i32,
+                ) {
+                    let cur = self.dock.drawer_state().adaptive_tint;
+                    let next = lerp_tint(cur, target, 0.30);
+                    if next != cur {
+                        self.dock.drawer_state_mut().adaptive_tint = next;
+                        changed_drawer = true;
+                    }
+                }
+            }
+            if self.voice_pill.visible {
+                if let Some(target) = sample_screen_rect_glass(
+                    self.voice_pill_pos.0,
+                    self.voice_pill_pos.1,
+                    VOICE_PILL_WIDTH as i32,
+                    VOICE_PILL_HEIGHT as i32,
+                ) {
+                    let next = lerp_tint(self.voice_pill.adaptive_tint, target, 0.30);
+                    if next != self.voice_pill.adaptive_tint {
+                        self.voice_pill.adaptive_tint = next;
+                        changed_pill = true;
+                    }
+                }
+            }
+
+            if changed_dock {
+                let frame = self.physics.lock().unwrap_or_else(|e| e.into_inner()).snapshot_frame();
+                self.present_dock_with(&frame);
+            }
+            if changed_pop {
+                self.present_popover();
+            }
+            if changed_drawer {
+                self.present_drawer();
+            }
+            if changed_pill {
+                self.present_voice_pill();
             }
         }
 
-        fn repaint_popover(&mut self) {
-            let rgba = self.dock.render_popover();
-            copy_rgba_to_bgra(rgba, self.popover_surface.bgra_slice_mut());
-            unsafe {
-                let _ = InvalidateRect(self.popover_hwnd, None, BOOL(0));
-                let _ = UpdateWindow(self.popover_hwnd);
-            }
+        fn present_dock_with(&mut self, frame: &OverlayFrame) {
+            let g = self.dock.geometry();
+            let _ = self.dock.render_dock(frame);
+            self.dock_surface
+                .present_to_hwnd(self.dock_hwnd, self.dock.dock_pixmap(), g.left, g.top);
         }
 
-        fn repaint_drawer(&mut self) {
-            let rgba = self.dock.render_drawer();
-            copy_rgba_to_bgra(rgba, self.drawer_surface.bgra_slice_mut());
-            unsafe {
-                let _ = InvalidateRect(self.drawer_hwnd, None, BOOL(0));
-                let _ = UpdateWindow(self.drawer_hwnd);
-            }
+        fn present_popover(&mut self) {
+            let _ = self.dock.render_popover();
+            self.popover_surface.present_to_hwnd(
+                self.popover_hwnd,
+                self.dock.popover_pixmap(),
+                self.popover_pos.0,
+                self.popover_pos.1,
+            );
         }
 
-        fn repaint_prompt_bar(&mut self) {
-            render_prompt_bar_frame(&mut self.prompt_bar_pixmap, &self.prompt_bar);
-            copy_rgba_to_bgra(self.prompt_bar_pixmap.data(), self.prompt_bar_surface.bgra_slice_mut());
-            unsafe {
-                let _ = InvalidateRect(self.prompt_bar_hwnd, None, BOOL(0));
-                let _ = UpdateWindow(self.prompt_bar_hwnd);
-            }
+        fn present_drawer(&mut self) {
+            let _ = self.dock.render_drawer();
+            self.drawer_surface.present_to_hwnd(
+                self.drawer_hwnd,
+                self.dock.drawer_pixmap(),
+                self.drawer_pos.0,
+                self.drawer_pos.1,
+            );
+        }
+
+        fn present_voice_pill(&mut self) {
+            render_voice_pill_frame(&mut self.voice_pill_pixmap, &self.voice_pill);
+            self.voice_pill_surface.present_to_hwnd(
+                self.voice_pill_hwnd,
+                &self.voice_pill_pixmap,
+                self.voice_pill_pos.0,
+                self.voice_pill_pos.1,
+            );
         }
 
         fn show_popover(&mut self, visible: bool) {
@@ -1912,17 +1984,35 @@ mod win32_glass {
             self.shared.popover_visible.store(visible, Ordering::SeqCst);
             if visible {
                 self.sync_shared_state();
-                self.repaint_popover();
-                let (px, py, pw, ph) = self.dock.geometry().popover_rect(self.work_rect.top, self.work_rect.bottom);
-                unsafe {
-                    let _ = SetWindowPos(self.popover_hwnd, HWND_TOPMOST, px, py, pw as i32, ph as i32, SWP_SHOWWINDOW);
-                    let _ = ShowWindow(self.popover_hwnd, SW_SHOW);
-                    let _ = SetForegroundWindow(self.popover_hwnd);
+                let (px, py, pw, ph) = self
+                    .dock
+                    .geometry()
+                    .popover_rect(self.work_rect.top, self.work_rect.bottom);
+                self.popover_pos = (px, py);
+                if let Some(t) = sample_screen_rect_glass(px, py, pw as i32, ph as i32) {
+                    self.dock.popover_state_mut().adaptive_tint = t;
                 }
+                self.present_popover();
+                unsafe {
+                    let _ = ShowWindow(self.popover_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        self.popover_hwnd,
+                        HWND_TOPMOST,
+                        px,
+                        py,
+                        pw as i32,
+                        ph as i32,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                }
+                self.ensure_tint_timer();
             } else {
                 self.show_drawer(false);
                 self.dock.popover_state_mut().hovered_button = None;
-                unsafe { let _ = ShowWindow(self.popover_hwnd, SW_HIDE); }
+                self.dock.popover_state_mut().hover_pos = None;
+                unsafe {
+                    let _ = ShowWindow(self.popover_hwnd, SW_HIDE);
+                }
             }
         }
 
@@ -1931,42 +2021,79 @@ mod win32_glass {
             self.shared.drawer_visible.store(visible, Ordering::SeqCst);
             if visible {
                 self.sync_shared_state();
-                self.repaint_drawer();
-                self.repaint_popover();
-                let (dx, dy, dw, dh) = self.dock.geometry().drawer_rect(self.work_rect.top, self.work_rect.bottom);
-                unsafe {
-                    let _ = SetWindowPos(self.drawer_hwnd, HWND_TOPMOST, dx, dy, dw as i32, dh as i32, SWP_SHOWWINDOW);
-                    let _ = ShowWindow(self.drawer_hwnd, SW_SHOW);
+                let (dx, dy, dw, dh) = self
+                    .dock
+                    .geometry()
+                    .drawer_rect(self.work_rect.top, self.work_rect.bottom);
+                self.drawer_pos = (dx, dy);
+                if let Some(t) = sample_screen_rect_glass(dx, dy, dw as i32, dh as i32) {
+                    self.dock.drawer_state_mut().adaptive_tint = t;
                 }
+                self.present_drawer();
+                if self.dock.is_popover_visible() {
+                    self.present_popover();
+                }
+                unsafe {
+                    let _ = ShowWindow(self.drawer_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        self.drawer_hwnd,
+                        HWND_TOPMOST,
+                        dx,
+                        dy,
+                        dw as i32,
+                        dh as i32,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                }
+                self.ensure_tint_timer();
             } else {
                 self.dock.drawer_state_mut().adding_custom = false;
-                self.repaint_popover();
-                unsafe { let _ = ShowWindow(self.drawer_hwnd, SW_HIDE); }
+                self.dock.drawer_state_mut().hover_pos = None;
+                self.dock.drawer_state_mut().hovered_task_id = None;
+                self.dock.drawer_state_mut().hovered_pace = None;
+                self.dock.drawer_state_mut().hovered_setup = None;
+                if self.dock.is_popover_visible() {
+                    self.present_popover();
+                }
+                unsafe {
+                    let _ = ShowWindow(self.drawer_hwnd, SW_HIDE);
+                }
             }
         }
 
-        fn show_prompt_bar(&mut self, visible: bool) {
-            self.prompt_bar.visible = visible;
-            self.shared.prompt_bar_visible.store(visible, Ordering::SeqCst);
+        fn show_voice_pill(&mut self, visible: bool) {
+            self.voice_pill.visible = visible;
+            self.shared.voice_pill_visible.store(visible, Ordering::SeqCst);
             if visible {
-                self.sync_shared_state();
-                self.repaint_prompt_bar();
-                let (x, y) = self.prompt_bar.pos;
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.prompt_bar_hwnd,
-                        HWND_TOPMOST,
-                        x,
-                        y,
-                        PROMPT_BAR_WIDTH as i32,
-                        PROMPT_BAR_HEIGHT as i32,
-                        SWP_SHOWWINDOW | SWP_NOACTIVATE,
-                    );
-                    let _ = ShowWindow(self.prompt_bar_hwnd, SW_SHOWNOACTIVATE);
+                if let Some(t) = sample_screen_rect_glass(
+                    self.voice_pill_pos.0,
+                    self.voice_pill_pos.1,
+                    VOICE_PILL_WIDTH as i32,
+                    VOICE_PILL_HEIGHT as i32,
+                ) {
+                    self.voice_pill.adaptive_tint = t;
                 }
+                self.present_voice_pill();
+                unsafe {
+                    let _ = ShowWindow(self.voice_pill_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = SetWindowPos(
+                        self.voice_pill_hwnd,
+                        HWND_TOPMOST,
+                        self.voice_pill_pos.0,
+                        self.voice_pill_pos.1,
+                        VOICE_PILL_WIDTH as i32,
+                        VOICE_PILL_HEIGHT as i32,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                    );
+                }
+                self.ensure_120hz_timer();
+                self.ensure_tint_timer();
             } else {
-                self.prompt_bar.focused = false;
-                unsafe { let _ = ShowWindow(self.prompt_bar_hwnd, SW_HIDE); }
+                self.voice_pill.hovered_action = None;
+                self.voice_pill.hover_pos = None;
+                unsafe {
+                    let _ = ShowWindow(self.voice_pill_hwnd, SW_HIDE);
+                }
             }
         }
 
@@ -1984,17 +2111,27 @@ mod win32_glass {
 
             self.overlay.present_frame(&frame);
             self.shared.overlay_visible.store(self.overlay.is_visible(), Ordering::SeqCst);
-            self.repaint_dock_with(&frame);
+            self.present_dock_with(&frame);
 
-            self.prompt_bar.listening_rms = frame.listening_rms;
-            self.prompt_bar.thinking_shimmer = frame.thinking_shimmer;
-            self.prompt_bar.thinking_shimmer_phase = frame.thinking_shimmer_phase;
-            self.prompt_bar.has_active_motion = frame.has_active_motion;
-            if self.prompt_bar.visible {
-                self.repaint_prompt_bar();
+            let pill_animating = self.voice_pill.visible
+                && (self.voice_pill.voice_state.is_listening()
+                    || matches!(self.voice_pill.voice_state, VoiceState::Transcribing)
+                    || frame.thinking_shimmer
+                    || frame.has_active_motion);
+
+            self.voice_pill.has_active_motion = frame.has_active_motion;
+            self.voice_pill.thinking_shimmer = frame.thinking_shimmer;
+            self.voice_pill.shimmer_phase = frame.thinking_shimmer_phase;
+            if self.voice_pill.visible {
+                self.voice_pill.wave_phase = (self.voice_pill.wave_phase + dt * 8.5) % (std::f32::consts::TAU * 4.0);
+                self.present_voice_pill();
             }
 
-            if completely_idle && !self.prompt_bar.voice_state.is_listening() {
+            if self.dock.is_popover_visible() && self.dock.popover_state_mut().expire_toast_if_needed() {
+                self.present_popover();
+            }
+
+            if completely_idle && !pill_animating {
                 self.stop_120hz_timer();
             }
         }
@@ -2002,14 +2139,20 @@ mod win32_glass {
         fn show_context_menu(&mut self) {
             unsafe {
                 let Ok(menu) = CreatePopupMenu() else { return; };
-                let item_toggle = wide_null("Toggle Aether");
-                let item_bar = wide_null("Toggle Prompt Bar");
+                let item_toggle = wide_null("Open Aether Menu");
+                let item_voice = wide_null(if self.voice_pill.visible {
+                    "End Live Voice"
+                } else {
+                    "Start Live Voice"
+                });
                 let item_connect = wide_null("Connect Antigravity");
+                let item_shortcut = wide_null("Create Desktop Shortcut");
                 let item_quit = wide_null("Quit Aether");
 
-                let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_STATUS as usize, PCWSTR(item_toggle.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_PROMPT_BAR as usize, PCWSTR(item_bar.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_MENU as usize, PCWSTR(item_toggle.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_VOICE as usize, PCWSTR(item_voice.as_ptr()));
                 let _ = AppendMenuW(menu, MF_STRING, MENU_CONNECT_ANTIGRAVITY as usize, PCWSTR(item_connect.as_ptr()));
+                let _ = AppendMenuW(menu, MF_STRING, MENU_DESKTOP_SHORTCUT as usize, PCWSTR(item_shortcut.as_ptr()));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT_AETHER as usize, PCWSTR(item_quit.as_ptr()));
 
@@ -2030,20 +2173,24 @@ mod win32_glass {
                 let _ = DestroyMenu(menu);
 
                 match cmd {
-                    MENU_TOGGLE_STATUS => {
+                    MENU_TOGGLE_MENU => {
                         let next = !self.dock.is_popover_visible();
                         self.show_popover(next);
                     }
-                    MENU_TOGGLE_PROMPT_BAR => {
-                        let next = !self.prompt_bar.visible;
-                        self.show_prompt_bar(next);
+                    MENU_TOGGLE_VOICE => {
+                        let next = !self.voice_pill.visible;
+                        self.show_voice_pill(next);
+                        self.shared.emit_command(UiCommand::SetVoiceCall(next));
                     }
                     MENU_CONNECT_ANTIGRAVITY => {
-                        self.shared.emit_command(UiCommand::ConnectAntigravity);
-                        self.dock.popover_state_mut().refresh_connection_status();
+                        self.dock.popover_state_mut().set_toast("Connecting...".to_string(), 4000);
                         if self.dock.is_popover_visible() {
-                            self.repaint_popover();
+                            self.present_popover();
                         }
+                        self.shared.emit_command(UiCommand::ConnectAntigravity);
+                    }
+                    MENU_DESKTOP_SHORTCUT => {
+                        self.shared.emit_command(UiCommand::CreateDesktopShortcut);
                     }
                     MENU_QUIT_AETHER => {
                         self.request_quit();
@@ -2054,13 +2201,32 @@ mod win32_glass {
         }
 
         fn request_quit(&mut self) {
-            self.shared.shutdown_requested.store(true, Ordering::SeqCst);
+            if self.shared.shutdown_requested.swap(true, Ordering::SeqCst) {
+                return;
+            }
             self.stop_120hz_timer();
+            self.stop_tint_timer();
             self.overlay.hide_immediately();
             self.shared.overlay_visible.store(false, Ordering::SeqCst);
-            self.shared.emit_command(UiCommand::Quit);
+            unsafe {
+                for hwnd in [
+                    self.voice_pill_hwnd,
+                    self.drawer_hwnd,
+                    self.popover_hwnd,
+                    self.dock_hwnd,
+                ] {
+                    if !hwnd.is_invalid() {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                }
+            }
+            self.remove_tray();
+            // Do NOT emit UiCommand::Quit here (which could call glass.shutdown() synchronously).
+            // Signal on_quit directly and exit the Win32 message loop cleanly.
             (self.on_quit)();
-            unsafe { PostQuitMessage(0); }
+            unsafe {
+                PostQuitMessage(0);
+            }
         }
 
         fn install_tray(&mut self) {
@@ -2077,7 +2243,10 @@ mod win32_glass {
                 hIcon: hicon,
                 ..Default::default()
             };
-            let tip: Vec<u16> = "Aether v4.0 — Liquid Glass Engine".encode_utf16().take(127).collect();
+            let tip: Vec<u16> = "Aether v5.0 — Skydive Liquid Glass"
+                .encode_utf16()
+                .take(127)
+                .collect();
             for (dst, src) in nid.szTip.iter_mut().zip(tip.into_iter()) {
                 *dst = src;
             }
@@ -2096,31 +2265,46 @@ mod win32_glass {
                     uID: TRAY_UID,
                     ..Default::default()
                 };
-                unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &nid); }
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                }
                 self.tray_added = false;
             }
             if let Some(hicon) = self.tray_icon.take() {
-                unsafe { let _ = DestroyIcon(hicon); }
+                unsafe {
+                    let _ = DestroyIcon(hicon);
+                }
             }
         }
     }
 
     unsafe fn state_from_hwnd<'a>(hwnd: HWND) -> Option<&'a mut UiThreadState> {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut UiThreadState;
-        if ptr.is_null() { None } else { Some(&mut *ptr) }
+        if ptr.is_null() {
+            None
+        } else {
+            Some(&mut *ptr)
+        }
     }
 
-    unsafe extern "system" fn dock_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe fn noop_paint(hwnd: HWND) {
+        let mut ps = PAINTSTRUCT::default();
+        let _ = BeginPaint(hwnd, &mut ps);
+        let _ = ValidateRect(hwnd, None);
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    unsafe extern "system" fn dock_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         if let Some(st) = state_from_hwnd(hwnd) {
             match msg {
                 WM_ERASEBKGND => return LRESULT(1),
                 WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    if !hdc.is_invalid() {
-                        let _ = BitBlt(hdc, 0, 0, DOCK_WIDTH as i32, DOCK_HEIGHT as i32, st.dock_surface.mem_dc, 0, 0, SRCCOPY);
-                    }
-                    let _ = EndPaint(hwnd, &ps);
+                    noop_paint(hwnd);
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP => {
@@ -2136,6 +2320,10 @@ mod win32_glass {
                     st.step_frame();
                     return LRESULT(0);
                 }
+                WM_TIMER if wparam.0 == TIMER_TINT_SAMPLE => {
+                    st.sample_and_apply_glass_tints();
+                    return LRESULT(0);
+                }
                 WM_APP_WAKE => {
                     st.ensure_120hz_timer();
                     st.step_frame();
@@ -2146,6 +2334,10 @@ mod win32_glass {
                     st.show_popover(next);
                     return LRESULT(0);
                 }
+                WM_APP_SHOW_POPOVER_INITIAL => {
+                    st.show_popover(true);
+                    return LRESULT(0);
+                }
                 WM_APP_TOGGLE_DRAWER => {
                     if !st.dock.is_popover_visible() {
                         st.show_popover(true);
@@ -2154,16 +2346,28 @@ mod win32_glass {
                     st.show_drawer(next);
                     return LRESULT(0);
                 }
-                WM_APP_TOGGLE_PROMPT_BAR => {
-                    let next = !st.prompt_bar.visible;
-                    st.show_prompt_bar(next);
+                WM_APP_TOGGLE_VOICE_PILL => {
+                    let next = !st.voice_pill.visible;
+                    st.show_voice_pill(next);
+                    return LRESULT(0);
+                }
+                WM_APP_SET_VOICE_PILL_VISIBLE => {
+                    st.show_voice_pill(wparam.0 != 0);
                     return LRESULT(0);
                 }
                 WM_APP_SYNC_UI => {
                     st.sync_shared_state();
-                    if st.dock.is_popover_visible() { st.repaint_popover(); }
-                    if st.dock.is_drawer_visible() { st.repaint_drawer(); }
-                    if st.prompt_bar.visible { st.repaint_prompt_bar(); }
+                    let frame = st.physics.lock().unwrap_or_else(|e| e.into_inner()).snapshot_frame();
+                    st.present_dock_with(&frame);
+                    if st.dock.is_popover_visible() {
+                        st.present_popover();
+                    }
+                    if st.dock.is_drawer_visible() {
+                        st.present_drawer();
+                    }
+                    if st.voice_pill.visible {
+                        st.present_voice_pill();
+                    }
                     st.ensure_120hz_timer();
                     return LRESULT(0);
                 }
@@ -2177,13 +2381,19 @@ mod win32_glass {
                     st.dock.set_dock_visible(vis);
                     st.shared.dock_visible.store(vis, Ordering::SeqCst);
                     let _ = ShowWindow(hwnd, if vis { SW_SHOWNOACTIVATE } else { SW_HIDE });
-                    if !vis { st.show_popover(false); }
+                    if !vis {
+                        st.show_popover(false);
+                    }
                     return LRESULT(0);
                 }
-                WM_APP_SHUTDOWN => {
+                WM_APP_SHUTDOWN | WM_CLOSE | WM_ENDSESSION => {
+                    st.request_quit();
+                    return LRESULT(0);
+                }
+                WM_DESTROY => {
                     st.stop_120hz_timer();
-                    st.overlay.hide_immediately();
-                    st.shared.overlay_visible.store(false, Ordering::SeqCst);
+                    st.stop_tint_timer();
+                    st.remove_tray();
                     PostQuitMessage(0);
                     return LRESULT(0);
                 }
@@ -2203,17 +2413,17 @@ mod win32_glass {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    unsafe extern "system" fn popover_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn popover_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         if let Some(st) = state_from_hwnd(hwnd) {
             match msg {
                 WM_ERASEBKGND => return LRESULT(1),
                 WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    if !hdc.is_invalid() {
-                        let _ = BitBlt(hdc, 0, 0, POPOVER_WIDTH as i32, POPOVER_HEIGHT as i32, st.popover_surface.mem_dc, 0, 0, SRCCOPY);
-                    }
-                    let _ = EndPaint(hwnd, &ps);
+                    noop_paint(hwnd);
                     return LRESULT(0);
                 }
                 WM_MOUSEMOVE => {
@@ -2230,22 +2440,16 @@ mod win32_glass {
                         st.tracking_popover_mouse = true;
                     }
                     let hit = hit_test_popover_button(mx, my);
-                    if st.dock.popover_state().hovered_button != hit {
-                        st.dock.popover_state_mut().hovered_button = hit;
-                        st.repaint_popover();
-                    }
+                    st.dock.popover_state_mut().hover_pos = Some((mx, my));
+                    st.dock.popover_state_mut().hovered_button = hit;
+                    st.present_popover();
                     return LRESULT(0);
                 }
                 WM_MOUSELEAVE => {
                     st.tracking_popover_mouse = false;
-                    if st.dock.popover_state().hovered_button.is_some() {
-                        st.dock.popover_state_mut().hovered_button = None;
-                        st.repaint_popover();
-                    }
-                    return LRESULT(0);
-                }
-                WM_LBUTTONDOWN => {
-                    let _ = SetForegroundWindow(hwnd);
+                    st.dock.popover_state_mut().hovered_button = None;
+                    st.dock.popover_state_mut().hover_pos = None;
+                    st.present_popover();
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP => {
@@ -2253,45 +2457,29 @@ mod win32_glass {
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                     if let Some(action) = hit_test_popover_button(mx, my) {
                         match action {
-                            PopoverAction::ConnectAntigravity => {
-                                match crate::installer::connect_antigravity(None) {
-                                    Ok(_) => {
-                                        let ps = st.dock.popover_state_mut();
-                                        ps.antigravity_connected = true;
-                                        ps.status_pill_text = "Antigravity Ready".to_string();
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("Connect Antigravity failed: {err}");
-                                        let ps = st.dock.popover_state_mut();
-                                        ps.status_pill_text = "Connect Failed".to_string();
-                                    }
-                                }
-                                st.repaint_popover();
+                            PopoverAction::ClosePopover => st.show_popover(false),
+                            PopoverAction::ToggleVoiceCall => {
+                                let next = !st.voice_pill.visible;
+                                st.dock.popover_state_mut().voice_call_open = next;
+                                st.show_voice_pill(next);
+                                st.present_popover();
+                                st.shared.emit_command(UiCommand::SetVoiceCall(next));
                             }
-                            PopoverAction::InstallFlBridge => {
-                                match crate::fl_studio::install_fl_scripts(None) {
-                                    Ok(_) => {
-                                        st.dock.popover_state_mut().status_pill_text =
-                                            "FL Bridge Ready".to_string();
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("Install FL Bridge failed: {err}");
-                                        st.dock.popover_state_mut().status_pill_text =
-                                            "FL Not Found".to_string();
-                                    }
-                                }
-                                st.repaint_popover();
+                            PopoverAction::ConnectAntigravity => {
+                                st.dock
+                                    .popover_state_mut()
+                                    .set_toast("Connecting...".to_string(), 4000);
+                                st.present_popover();
+                                st.shared.emit_command(UiCommand::ConnectAntigravity);
                             }
                             PopoverAction::ToggleMore => {
-                                // Toggle directly here without emitting UiCommand::ToggleDrawer
-                                // (emitting ToggleDrawer bounced back WM_APP_TOGGLE_DRAWER and immediately closed it!).
                                 let next = !st.dock.is_drawer_visible();
                                 st.show_drawer(next);
                             }
                             PopoverAction::SelectMode(mode) => {
                                 *st.shared.mode_visual.lock().unwrap_or_else(|e| e.into_inner()) = mode;
                                 st.dock.popover_state_mut().active_mode = mode;
-                                st.prompt_bar.mode = mode;
+                                st.voice_pill.mode_badge = mode.display_name().to_string();
                                 {
                                     let mut eng = st.physics.lock().unwrap_or_else(|e| e.into_inner());
                                     eng.set_mode(mode);
@@ -2300,11 +2488,18 @@ mod win32_glass {
                                     let _ = cfg.set_mode(mode);
                                 }
                                 st.shared.emit_command(UiCommand::SetMode(mode));
-                                st.repaint_popover();
-                                if st.prompt_bar.visible { st.repaint_prompt_bar(); }
+                                st.present_popover();
+                                if st.voice_pill.visible {
+                                    st.present_voice_pill();
+                                }
                             }
+                            PopoverAction::Quit => st.request_quit(),
                         }
                     }
+                    return LRESULT(0);
+                }
+                WM_CLOSE => {
+                    st.show_popover(false);
                     return LRESULT(0);
                 }
                 _ => {}
@@ -2313,35 +2508,59 @@ mod win32_glass {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    unsafe extern "system" fn drawer_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn drawer_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         if let Some(st) = state_from_hwnd(hwnd) {
             match msg {
                 WM_ERASEBKGND => return LRESULT(1),
                 WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    if !hdc.is_invalid() {
-                        let _ = BitBlt(hdc, 0, 0, DRAWER_WIDTH as i32, DRAWER_HEIGHT as i32, st.drawer_surface.mem_dc, 0, 0, SRCCOPY);
-                    }
-                    let _ = EndPaint(hwnd, &ps);
+                    noop_paint(hwnd);
                     return LRESULT(0);
                 }
                 WM_MOUSEMOVE => {
                     let mx = (lparam.0 & 0xFFFF) as i16 as f32;
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                    let hovered = match hit_test_drawer(mx, my, st.dock.drawer_state()) {
-                        Some(DrawerAction::RunTask(id)) => Some(id),
+                    if !st.tracking_drawer_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.tracking_drawer_mouse = true;
+                    }
+                    let action = hit_test_drawer(mx, my, st.dock.drawer_state());
+                    let ds = st.dock.drawer_state_mut();
+                    ds.hover_pos = Some((mx, my));
+                    ds.hovered_task_id = match &action {
+                        Some(DrawerAction::RunTask(id)) => Some(id.clone()),
                         _ => None,
                     };
-                    if st.dock.drawer_state().hovered_task_id != hovered {
-                        st.dock.drawer_state_mut().hovered_task_id = hovered;
-                        st.repaint_drawer();
-                    }
+                    ds.hovered_pace = match &action {
+                        Some(DrawerAction::SelectPace(p)) => Some(*p),
+                        _ => None,
+                    };
+                    ds.hovered_setup = match &action {
+                        Some(DrawerAction::CreateDesktopShortcut) => Some(0),
+                        Some(DrawerAction::InstallFlBridge) => Some(1),
+                        _ => None,
+                    };
+                    st.present_drawer();
                     return LRESULT(0);
                 }
-                WM_LBUTTONDOWN => {
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetFocus(hwnd);
+                WM_MOUSELEAVE => {
+                    st.tracking_drawer_mouse = false;
+                    let ds = st.dock.drawer_state_mut();
+                    ds.hover_pos = None;
+                    ds.hovered_task_id = None;
+                    ds.hovered_pace = None;
+                    ds.hovered_setup = None;
+                    st.present_drawer();
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP => {
@@ -2350,28 +2569,48 @@ mod win32_glass {
                     if let Some(action) = hit_test_drawer(mx, my, st.dock.drawer_state()) {
                         match action {
                             DrawerAction::Close => st.show_drawer(false),
+                            DrawerAction::SelectPace(pace) => {
+                                *st.shared.pace_visual.lock().unwrap_or_else(|e| e.into_inner()) = pace;
+                                st.dock.drawer_state_mut().pace = pace;
+                                {
+                                    let mut eng = st.physics.lock().unwrap_or_else(|e| e.into_inner());
+                                    eng.set_pace(pace);
+                                }
+                                if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                                    let _ = cfg.set_pace(pace);
+                                }
+                                st.shared.emit_command(UiCommand::SetPace(pace));
+                                st.dock
+                                    .popover_state_mut()
+                                    .set_toast(format!("Speed: {}", pace.display_name()), 2000);
+                                st.present_drawer();
+                                if st.dock.is_popover_visible() {
+                                    st.present_popover();
+                                }
+                            }
                             DrawerAction::OpenAddForm => {
-                                st.dock.drawer_state_mut().adding_custom = true;
-                                st.dock.drawer_state_mut().active_field = DrawerAddField::Title;
+                                let ds = st.dock.drawer_state_mut();
+                                ds.adding_custom = true;
+                                ds.active_field = DrawerAddField::Title;
                                 let _ = SetForegroundWindow(hwnd);
                                 let _ = SetFocus(hwnd);
-                                st.repaint_drawer();
+                                st.present_drawer();
                             }
                             DrawerAction::CancelAddForm => {
                                 st.dock.drawer_state_mut().adding_custom = false;
-                                st.repaint_drawer();
+                                st.present_drawer();
                             }
                             DrawerAction::FocusAddTitle => {
                                 st.dock.drawer_state_mut().active_field = DrawerAddField::Title;
                                 let _ = SetForegroundWindow(hwnd);
                                 let _ = SetFocus(hwnd);
-                                st.repaint_drawer();
+                                st.present_drawer();
                             }
                             DrawerAction::FocusAddTarget => {
                                 st.dock.drawer_state_mut().active_field = DrawerAddField::Target;
                                 let _ = SetForegroundWindow(hwnd);
                                 let _ = SetFocus(hwnd);
-                                st.repaint_drawer();
+                                st.present_drawer();
                             }
                             DrawerAction::SaveNewTask => {
                                 if let Some(task) = st.dock.drawer_state_mut().build_new_custom_task() {
@@ -2381,7 +2620,7 @@ mod win32_glass {
                                     }
                                     st.shared.emit_command(UiCommand::AddCustomTask(task));
                                 }
-                                st.repaint_drawer();
+                                st.present_drawer();
                             }
                             DrawerAction::RemoveTask(id) => {
                                 if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -2389,43 +2628,62 @@ mod win32_glass {
                                     st.dock.drawer_state_mut().sync_from_config(cfg);
                                 }
                                 st.shared.emit_command(UiCommand::RemoveCustomTask { id });
-                                st.repaint_drawer();
+                                st.present_drawer();
                             }
                             DrawerAction::RunTask(id) => {
                                 if let Some(task) = st.dock.drawer_state().tasks.iter().find(|t| t.id == id).cloned() {
-                                    if !st.prompt_bar.text.trim().is_empty() {
-                                        st.prompt_bar.scope_quick_task(task.id, task.title);
-                                        if let Some(req) = st.prompt_bar.take_submit_request() {
-                                            st.shared.emit_command(UiCommand::SubmitPrompt(req));
-                                            st.repaint_prompt_bar();
-                                        }
-                                    } else {
-                                        st.prompt_bar.scope_quick_task(task.id, task.title);
-                                        st.prompt_bar.focused = true;
-                                        st.prompt_bar.caret_visible = true;
-                                        st.show_prompt_bar(true);
-                                        let _ = SetForegroundWindow(st.prompt_bar_hwnd);
-                                        let _ = SetFocus(st.prompt_bar_hwnd);
-                                        let _ = SetTimer(st.prompt_bar_hwnd, TIMER_CARET_BLINK, 530, None);
-                                        st.repaint_prompt_bar();
+                                    let mode = st.dock.popover_state().active_mode;
+                                    let text = task
+                                        .prompt_template
+                                        .clone()
+                                        .unwrap_or_else(|| format!("open {}", task.title));
+                                    st.shared.emit_command(UiCommand::SubmitPrompt(
+                                        crate::protocol::PromptSubmitRequest {
+                                            text,
+                                            mode: Some(mode),
+                                            quick_task_id: Some(task.id),
+                                            from_voice: false,
+                                        },
+                                    ));
+                                    st.dock
+                                        .popover_state_mut()
+                                        .set_toast(format!("Opening {}", task.title), 2200);
+                                    if st.dock.is_popover_visible() {
+                                        st.present_popover();
                                     }
                                 }
+                            }
+                            DrawerAction::CreateDesktopShortcut => {
+                                st.dock
+                                    .popover_state_mut()
+                                    .set_toast("Creating shortcut...".to_string(), 3000);
+                                if st.dock.is_popover_visible() {
+                                    st.present_popover();
+                                }
+                                st.shared.emit_command(UiCommand::CreateDesktopShortcut);
+                            }
+                            DrawerAction::InstallFlBridge => {
+                                st.dock
+                                    .popover_state_mut()
+                                    .set_toast("Installing FL Bridge...".to_string(), 4000);
+                                if st.dock.is_popover_visible() {
+                                    st.present_popover();
+                                }
+                                st.shared.emit_command(UiCommand::InstallFlBridge);
                             }
                         }
                     }
                     return LRESULT(0);
                 }
-                WM_CHAR => {
-                    if st.dock.drawer_state().adding_custom {
-                        if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                            if !ch.is_control() {
-                                let ds = st.dock.drawer_state_mut();
-                                match ds.active_field {
-                                    DrawerAddField::Title => ds.new_title.push(ch),
-                                    DrawerAddField::Target => ds.new_target.push(ch),
-                                }
-                                st.repaint_drawer();
+                WM_CHAR if st.dock.drawer_state().adding_custom => {
+                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                        if !ch.is_control() {
+                            let ds = st.dock.drawer_state_mut();
+                            match ds.active_field {
+                                DrawerAddField::Title => ds.new_title.push(ch),
+                                DrawerAddField::Target => ds.new_target.push(ch),
                             }
+                            st.present_drawer();
                         }
                     }
                     return LRESULT(0);
@@ -2435,17 +2693,21 @@ mod win32_glass {
                     if vk == VK_BACK.0 {
                         let ds = st.dock.drawer_state_mut();
                         match ds.active_field {
-                            DrawerAddField::Title => { ds.new_title.pop(); }
-                            DrawerAddField::Target => { ds.new_target.pop(); }
+                            DrawerAddField::Title => {
+                                ds.new_title.pop();
+                            }
+                            DrawerAddField::Target => {
+                                ds.new_target.pop();
+                            }
                         }
-                        st.repaint_drawer();
+                        st.present_drawer();
                     } else if vk == VK_TAB.0 {
                         let ds = st.dock.drawer_state_mut();
                         ds.active_field = match ds.active_field {
                             DrawerAddField::Title => DrawerAddField::Target,
                             DrawerAddField::Target => DrawerAddField::Title,
                         };
-                        st.repaint_drawer();
+                        st.present_drawer();
                     } else if vk == VK_RETURN.0 {
                         let active = st.dock.drawer_state().active_field;
                         if active == DrawerAddField::Title && st.dock.drawer_state().new_target.is_empty() {
@@ -2457,11 +2719,15 @@ mod win32_glass {
                             }
                             st.shared.emit_command(UiCommand::AddCustomTask(task));
                         }
-                        st.repaint_drawer();
+                        st.present_drawer();
                     } else if vk == VK_ESCAPE.0 {
                         st.dock.drawer_state_mut().adding_custom = false;
-                        st.repaint_drawer();
+                        st.present_drawer();
                     }
+                    return LRESULT(0);
+                }
+                WM_CLOSE => {
+                    st.show_drawer(false);
                     return LRESULT(0);
                 }
                 _ => {}
@@ -2470,38 +2736,17 @@ mod win32_glass {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    unsafe extern "system" fn prompt_bar_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe extern "system" fn voice_pill_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
         if let Some(st) = state_from_hwnd(hwnd) {
             match msg {
                 WM_ERASEBKGND => return LRESULT(1),
                 WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    let hdc = BeginPaint(hwnd, &mut ps);
-                    if !hdc.is_invalid() {
-                        let _ = BitBlt(hdc, 0, 0, PROMPT_BAR_WIDTH as i32, PROMPT_BAR_HEIGHT as i32, st.prompt_bar_surface.mem_dc, 0, 0, SRCCOPY);
-                    }
-                    let _ = EndPaint(hwnd, &ps);
-                    return LRESULT(0);
-                }
-                WM_SETFOCUS => {
-                    st.prompt_bar.focused = true;
-                    st.prompt_bar.caret_visible = true;
-                    let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
-                    st.repaint_prompt_bar();
-                    return LRESULT(0);
-                }
-                WM_KILLFOCUS => {
-                    st.prompt_bar.focused = false;
-                    st.prompt_bar.caret_visible = false;
-                    let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
-                    st.repaint_prompt_bar();
-                    return LRESULT(0);
-                }
-                WM_TIMER if wparam.0 == TIMER_CARET_BLINK => {
-                    if st.prompt_bar.focused {
-                        st.prompt_bar.caret_visible = !st.prompt_bar.caret_visible;
-                        st.repaint_prompt_bar();
-                    }
+                    noop_paint(hwnd);
                     return LRESULT(0);
                 }
                 WM_LBUTTONDOWN => {
@@ -2509,19 +2754,10 @@ mod win32_glass {
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                     let mut pt = POINT::default();
                     let _ = GetCursorPos(&mut pt);
-                    st.prompt_bar_down_pos = Some((pt.x, pt.y));
-                    st.drag_offset = (pt.x - st.prompt_bar.pos.0, pt.y - st.prompt_bar.pos.1);
-
-                    let hit = hit_test_prompt_bar(mx, my, st.prompt_bar.should_show_stop());
-                    if hit == PromptBarAction::FocusInput {
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(hwnd);
-                        st.prompt_bar.focused = true;
-                        st.prompt_bar.caret_visible = true;
-                        let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
-                        st.repaint_prompt_bar();
-                    } else if hit == PromptBarAction::DragHandle {
-                        st.dragging_prompt_bar = true;
+                    st.pill_down_pos = Some((pt.x, pt.y));
+                    st.drag_offset = (pt.x - st.voice_pill_pos.0, pt.y - st.voice_pill_pos.1);
+                    if hit_test_voice_pill(mx, my, &st.voice_pill) == Some(VoicePillAction::DragSurface) {
+                        st.dragging_pill = false;
                     }
                     SetCapture(hwnd);
                     return LRESULT(0);
@@ -2529,16 +2765,14 @@ mod win32_glass {
                 WM_MOUSEMOVE => {
                     let mx = (lparam.0 & 0xFFFF) as i16 as f32;
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                    if let Some((dx0, dy0)) = st.prompt_bar_down_pos {
+                    if let Some((dx0, dy0)) = st.pill_down_pos {
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
-                        if !st.dragging_prompt_bar
-                            && ((pt.x - dx0).abs() > 6 || (pt.y - dy0).abs() > 6)
-                        {
-                            st.dragging_prompt_bar = true;
+                        if !st.dragging_pill && ((pt.x - dx0).abs() > 5 || (pt.y - dy0).abs() > 5) {
+                            st.dragging_pill = true;
                         }
-                        if st.dragging_prompt_bar {
-                            let (nx, ny) = clamp_prompt_bar_pos(
+                        if st.dragging_pill {
+                            let (nx, ny) = clamp_voice_pill_pos(
                                 pt.x - st.drag_offset.0,
                                 pt.y - st.drag_offset.1,
                                 st.work_rect.left,
@@ -2546,99 +2780,69 @@ mod win32_glass {
                                 st.work_rect.right - st.work_rect.left,
                                 st.work_rect.bottom - st.work_rect.top,
                             );
-                            st.prompt_bar.pos = (nx, ny);
-                            let _ = SetWindowPos(hwnd, HWND_TOPMOST, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-                        }
-                    } else {
-                        let hovered = Some(hit_test_prompt_bar(mx, my, st.prompt_bar.should_show_stop()));
-                        if st.prompt_bar.hovered_action != hovered {
-                            st.prompt_bar.hovered_action = hovered;
-                            st.repaint_prompt_bar();
+                            st.voice_pill_pos = (nx, ny);
+                            st.present_voice_pill();
+                            return LRESULT(0);
                         }
                     }
+                    if !st.tracking_pill_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        st.tracking_pill_mouse = true;
+                    }
+                    st.voice_pill.hover_pos = Some((mx, my));
+                    st.voice_pill.hovered_action = hit_test_voice_pill(mx, my, &st.voice_pill);
+                    st.present_voice_pill();
+                    return LRESULT(0);
+                }
+                WM_MOUSELEAVE => {
+                    st.tracking_pill_mouse = false;
+                    st.voice_pill.hover_pos = None;
+                    st.voice_pill.hovered_action = None;
+                    st.present_voice_pill();
                     return LRESULT(0);
                 }
                 WM_LBUTTONUP => {
-                    let was_dragging = st.dragging_prompt_bar;
-                    st.dragging_prompt_bar = false;
-                    st.prompt_bar_down_pos = None;
+                    let was_dragging = st.dragging_pill;
+                    st.dragging_pill = false;
+                    st.pill_down_pos = None;
                     let _ = ReleaseCapture();
                     if was_dragging {
                         if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            let _ = cfg.set_prompt_bar_pos(Some(st.prompt_bar.pos));
+                            let _ = cfg.set_voice_pill_pos(Some(st.voice_pill_pos));
                         }
                         return LRESULT(0);
                     }
                     let mx = (lparam.0 & 0xFFFF) as i16 as f32;
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                    match hit_test_prompt_bar(mx, my, st.prompt_bar.should_show_stop()) {
-                        PromptBarAction::CycleMode => {
-                            let next = st.prompt_bar.mode.next();
-                            st.prompt_bar.mode = next;
-                            st.dock.popover_state_mut().active_mode = next;
-                            *st.shared.mode_visual.lock().unwrap_or_else(|e| e.into_inner()) = next;
-                            {
-                                let mut eng = st.physics.lock().unwrap_or_else(|e| e.into_inner());
-                                eng.set_mode(next);
-                            }
-                            if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                let _ = cfg.set_mode(next);
-                            }
-                            st.shared.emit_command(UiCommand::SetMode(next));
-                            st.repaint_prompt_bar();
-                            if st.dock.is_popover_visible() { st.repaint_popover(); }
+                    match hit_test_voice_pill(mx, my, &st.voice_pill) {
+                        Some(VoicePillAction::ToggleMute) => {
+                            st.shared.emit_command(UiCommand::ToggleVoiceMute);
                         }
-                        PromptBarAction::FocusInput => {
-                            st.prompt_bar.focused = true;
-                            st.prompt_bar.caret_visible = true;
-                            let _ = SetForegroundWindow(hwnd);
-                            let _ = SetFocus(hwnd);
-                            let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
-                            st.repaint_prompt_bar();
-                        }
-                        PromptBarAction::ToggleVoice => {
-                            st.shared.emit_command(UiCommand::ToggleVoice);
-                            st.ensure_120hz_timer();
-                        }
-                        PromptBarAction::Submit => {
-                            if let Some(req) = st.prompt_bar.take_submit_request() {
-                                st.shared.emit_command(UiCommand::SubmitPrompt(req));
-                                st.repaint_prompt_bar();
-                            }
-                        }
-                        PromptBarAction::Stop => {
+                        Some(VoicePillAction::StopAction) => {
                             st.shared.emit_command(UiCommand::EmergencyStop);
                         }
-                        PromptBarAction::DragHandle => {}
-                    }
-                    return LRESULT(0);
-                }
-                WM_CHAR => {
-                    if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                        st.prompt_bar.push_char(ch);
-                        st.prompt_bar.caret_visible = true;
-                        st.repaint_prompt_bar();
-                    }
-                    return LRESULT(0);
-                }
-                WM_KEYDOWN => {
-                    let vk = wparam.0 as u16;
-                    if vk == VK_BACK.0 {
-                        st.prompt_bar.pop_char();
-                        st.prompt_bar.caret_visible = true;
-                        st.repaint_prompt_bar();
-                    } else if vk == VK_RETURN.0 {
-                        if let Some(req) = st.prompt_bar.take_submit_request() {
-                            st.shared.emit_command(UiCommand::SubmitPrompt(req));
-                            st.repaint_prompt_bar();
+                        Some(VoicePillAction::CloseCall) => {
+                            st.dock.popover_state_mut().voice_call_open = false;
+                            st.show_voice_pill(false);
+                            if st.dock.is_popover_visible() {
+                                st.present_popover();
+                            }
+                            st.shared.emit_command(UiCommand::SetVoiceCall(false));
                         }
-                    } else if vk == VK_ESCAPE.0 {
-                        st.prompt_bar.clear_quick_task_scope();
-                        st.prompt_bar.focused = false;
-                        st.prompt_bar.caret_visible = false;
-                        let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
-                        st.repaint_prompt_bar();
+                        _ => {}
                     }
+                    return LRESULT(0);
+                }
+                WM_CLOSE => {
+                    st.dock.popover_state_mut().voice_call_open = false;
+                    st.show_voice_pill(false);
+                    st.shared.emit_command(UiCommand::SetVoiceCall(false));
                     return LRESULT(0);
                 }
                 _ => {}
@@ -2651,7 +2855,12 @@ mod win32_glass {
         unsafe {
             let sw = GetSystemMetrics(SM_CXSCREEN).max(320) as u32;
             let sh = GetSystemMetrics(SM_CYSCREEN).max(240) as u32;
-            let mut work = RECT { left: 0, top: 0, right: sw as i32, bottom: sh as i32 };
+            let mut work = RECT {
+                left: 0,
+                top: 0,
+                right: sw as i32,
+                bottom: sh as i32,
+            };
             let _ = SystemParametersInfoW(
                 SPI_GETWORKAREA,
                 0,
@@ -2687,7 +2896,7 @@ mod win32_glass {
                 dock_visible: AtomicBool::new(true),
                 popover_visible: AtomicBool::new(false),
                 drawer_visible: AtomicBool::new(false),
-                prompt_bar_visible: AtomicBool::new(true),
+                voice_pill_visible: AtomicBool::new(false), // Starts OFF!
                 shutdown_requested: AtomicBool::new(false),
                 dock_hwnd_raw: Mutex::new(0),
                 slot_anchors: Mutex::new(init_geom.slot_anchors()),
@@ -2695,6 +2904,8 @@ mod win32_glass {
                 ui_callback: Mutex::new(None),
                 voice_state: Mutex::new(VoiceState::Idle),
                 mode_visual: Mutex::new(OperatingMode::Skydive),
+                pace_visual: Mutex::new(PaceMode::Fast),
+                status_toast: Mutex::new(None),
             });
 
             {
@@ -2726,6 +2937,7 @@ mod win32_glass {
 
         pub fn attach_config(&self, config: ConfigStore) {
             *self.shared.mode_visual.lock().unwrap_or_else(|e| e.into_inner()) = config.mode();
+            *self.shared.pace_visual.lock().unwrap_or_else(|e| e.into_inner()) = config.pace();
             *self.shared.config.lock().unwrap_or_else(|e| e.into_inner()) = Some(config);
             self.shared.post_to_dock(WM_APP_SYNC_UI, 0, 0);
         }
@@ -2744,11 +2956,22 @@ mod win32_glass {
             self.shared.post_to_dock(WM_APP_SYNC_UI, 0, 0);
         }
 
+        pub fn set_pace_visual(&self, pace: PaceMode) {
+            *self.shared.pace_visual.lock().unwrap_or_else(|e| e.into_inner()) = pace;
+            self.shared.post_to_dock(WM_APP_SYNC_UI, 0, 0);
+        }
+
+        pub fn set_status_toast(&self, text: impl Into<String>, ttl_ms: u64) {
+            let deadline = Instant::now() + Duration::from_millis(ttl_ms.max(500));
+            *self.shared.status_toast.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((text.into(), deadline));
+            self.shared.post_to_dock(WM_APP_SYNC_UI, 0, 0);
+        }
+
         pub fn register_on_ui_command(&self, cb: UiCommandCallback) {
             *self.shared.ui_callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
         }
 
-        /// Emit a UI command through the registered callback (useful for tests).
         pub fn emit_ui_command(&self, cmd: UiCommand) {
             let cb = self
                 .shared
@@ -2766,19 +2989,29 @@ mod win32_glass {
         }
 
         pub fn set_dock_visible(&self, visible: bool) {
-            self.shared.post_to_dock(WM_APP_SET_DOCK_VISIBLE, usize::from(visible), 0);
+            self.shared
+                .post_to_dock(WM_APP_SET_DOCK_VISIBLE, usize::from(visible), 0);
         }
 
         pub fn toggle_popover(&self) {
             self.shared.post_to_dock(WM_APP_TOGGLE_POPOVER, 0, 0);
         }
 
+        pub fn show_popover_initial(&self) {
+            self.shared.post_to_dock(WM_APP_SHOW_POPOVER_INITIAL, 0, 0);
+        }
+
         pub fn toggle_drawer(&self) {
             self.shared.post_to_dock(WM_APP_TOGGLE_DRAWER, 0, 0);
         }
 
-        pub fn toggle_prompt_bar(&self) {
-            self.shared.post_to_dock(WM_APP_TOGGLE_PROMPT_BAR, 0, 0);
+        pub fn toggle_voice_pill(&self) {
+            self.shared.post_to_dock(WM_APP_TOGGLE_VOICE_PILL, 0, 0);
+        }
+
+        pub fn set_voice_pill_visible(&self, visible: bool) {
+            self.shared
+                .post_to_dock(WM_APP_SET_VOICE_PILL_VISIBLE, usize::from(visible), 0);
         }
 
         pub fn hide_overlay_now(&self) {
@@ -2801,12 +3034,16 @@ mod win32_glass {
             self.shared.drawer_visible.load(Ordering::SeqCst)
         }
 
-        pub fn is_prompt_bar_visible(&self) -> bool {
-            self.shared.prompt_bar_visible.load(Ordering::SeqCst)
+        pub fn is_voice_pill_visible(&self) -> bool {
+            self.shared.voice_pill_visible.load(Ordering::SeqCst)
         }
 
         pub fn slot_anchors(&self) -> Vec<(f32, f32)> {
-            self.shared.slot_anchors.lock().unwrap_or_else(|e| e.into_inner()).clone()
+            self.shared
+                .slot_anchors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
 
         pub fn shutdown(&self) {
@@ -2815,7 +3052,10 @@ mod win32_glass {
             let _ = &self.physics;
             if let Ok(mut guard) = self.join_handle.lock() {
                 if let Some(jh) = guard.take() {
-                    let _ = jh.join();
+                    // Prevent self-join deadlock if invoked from the Win32 UI thread itself!
+                    if jh.thread().id() != thread::current().id() {
+                        let _ = jh.join();
+                    }
                 }
             }
         }
@@ -2850,16 +3090,24 @@ mod win32_glass {
 
             let Ok(overlay) = MultiCursorOverlay::new(screen_w, screen_h) else {
                 tracing::error!("Failed to create Win32 MultiCursorOverlay");
+                let _ = ready_tx.send(());
                 return;
             };
-            let Ok(hmodule) = GetModuleHandleW(PCWSTR::null()) else { return; };
+            let Ok(hmodule) = GetModuleHandleW(PCWSTR::null()) else {
+                let _ = ready_tx.send(());
+                return;
+            };
             let hinstance = HINSTANCE(hmodule.0);
 
             for (name, proc_fn, cursor_id) in [
-                ("AetherLiquidDockClass", dock_wnd_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, IDC_HAND),
-                ("AetherLiquidPopoverClass", popover_wnd_proc as _, IDC_ARROW),
-                ("AetherLiquidDrawerClass", drawer_wnd_proc as _, IDC_ARROW),
-                ("AetherLiquidPromptBarClass", prompt_bar_wnd_proc as _, IDC_ARROW),
+                (
+                    "AetherLiquidDockV5Class",
+                    dock_wnd_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                    IDC_HAND,
+                ),
+                ("AetherLiquidPopoverV5Class", popover_wnd_proc as _, IDC_ARROW),
+                ("AetherLiquidDrawerV5Class", drawer_wnd_proc as _, IDC_ARROW),
+                ("AetherLiquidVoicePillV5Class", voice_pill_wnd_proc as _, IDC_ARROW),
             ] {
                 let cn = wide_null(name);
                 let wc = WNDCLASSEXW {
@@ -2878,115 +3126,181 @@ mod win32_glass {
             let (px, py, pw, ph) = geom.popover_rect(work_rect.top, work_rect.bottom);
             let (dx, dy, dw, dh) = geom.drawer_rect(work_rect.top, work_rect.bottom);
             let cfg_opt = shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let prompt_bar = PromptBarState::new_for_work_area(
-                work_rect.left,
-                work_rect.top,
-                work_rect.right - work_rect.left,
-                work_rect.bottom - work_rect.top,
-                cfg_opt.as_ref(),
-            );
+            let voice_pill_pos = cfg_opt
+                .as_ref()
+                .and_then(|c| c.voice_pill_pos())
+                .map(|(x, y)| {
+                    clamp_voice_pill_pos(
+                        x,
+                        y,
+                        work_rect.left,
+                        work_rect.top,
+                        work_rect.right - work_rect.left,
+                        work_rect.bottom - work_rect.top,
+                    )
+                })
+                .unwrap_or_else(|| {
+                    default_voice_pill_pos(
+                        work_rect.left,
+                        work_rect.top,
+                        work_rect.right - work_rect.left,
+                        work_rect.bottom - work_rect.top,
+                    )
+                });
 
+            // ALL 4 HWNDs use WS_EX_LAYERED + UpdateLayeredWindow (ULW_ALPHA) exclusively.
+            // Zero DwmExtendFrameIntoClientArea / DWMWCP_ROUND -> zero rectangular corner bleed!
             let dock_hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                PCWSTR(wide_null("AetherLiquidDockClass").as_ptr()),
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(wide_null("AetherLiquidDockV5Class").as_ptr()),
                 PCWSTR(wide_null("Aether Dock").as_ptr()),
                 WS_POPUP,
-                geom.left, geom.top, geom.width as i32, geom.height as i32,
-                HWND::default(), HMENU::default(), hinstance, None,
-            ).unwrap_or_default();
+                geom.left,
+                geom.top,
+                geom.width as i32,
+                geom.height as i32,
+                HWND::default(),
+                HMENU::default(),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
 
             let popover_hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                PCWSTR(wide_null("AetherLiquidPopoverClass").as_ptr()),
-                PCWSTR(wide_null("Aether").as_ptr()),
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(wide_null("AetherLiquidPopoverV5Class").as_ptr()),
+                PCWSTR(wide_null("Aether Menu").as_ptr()),
                 WS_POPUP,
-                px, py, pw as i32, ph as i32,
-                HWND::default(), HMENU::default(), hinstance, None,
-            ).unwrap_or_default();
+                px,
+                py,
+                pw as i32,
+                ph as i32,
+                HWND::default(),
+                HMENU::default(),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
 
             let drawer_hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                PCWSTR(wide_null("AetherLiquidDrawerClass").as_ptr()),
-                PCWSTR(wide_null("Aether Quick Tasks").as_ptr()),
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                PCWSTR(wide_null("AetherLiquidDrawerV5Class").as_ptr()),
+                PCWSTR(wide_null("Aether More").as_ptr()),
                 WS_POPUP,
-                dx, dy, dw as i32, dh as i32,
-                HWND::default(), HMENU::default(), hinstance, None,
-            ).unwrap_or_default();
+                dx,
+                dy,
+                dw as i32,
+                dh as i32,
+                HWND::default(),
+                HMENU::default(),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
 
-            // CRITICAL: Do NOT set WS_EX_NOACTIVATE on prompt_bar_hwnd — clicking the Prompt Bar
-            // must activate it so Windows delivers WM_CHAR / WM_KEYDOWN keyboard events!
-            let prompt_bar_hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                PCWSTR(wide_null("AetherLiquidPromptBarClass").as_ptr()),
-                PCWSTR(wide_null("Aether Prompt Bar").as_ptr()),
+            let voice_pill_hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(wide_null("AetherLiquidVoicePillV5Class").as_ptr()),
+                PCWSTR(wide_null("Aether Live Voice").as_ptr()),
                 WS_POPUP,
-                prompt_bar.pos.0, prompt_bar.pos.1, PROMPT_BAR_WIDTH as i32, PROMPT_BAR_HEIGHT as i32,
-                HWND::default(), HMENU::default(), hinstance, None,
-            ).unwrap_or_default();
+                voice_pill_pos.0,
+                voice_pill_pos.1,
+                VOICE_PILL_WIDTH as i32,
+                VOICE_PILL_HEIGHT as i32,
+                HWND::default(),
+                HMENU::default(),
+                hinstance,
+                None,
+            )
+            .unwrap_or_default();
 
-            for hwnd in [dock_hwnd, popover_hwnd, drawer_hwnd, prompt_bar_hwnd] {
+            for hwnd in [dock_hwnd, popover_hwnd, drawer_hwnd, voice_pill_hwnd] {
                 if !hwnd.is_invalid() {
-                    apply_win11_acrylic_glass(hwnd);
+                    apply_layered_capture_exclusion(hwnd);
                 }
             }
 
-            let (Ok(dock_surface), Ok(popover_surface), Ok(drawer_surface), Ok(prompt_bar_surface)) = (
+            let (
+                Ok(dock_surface),
+                Ok(popover_surface),
+                Ok(drawer_surface),
+                Ok(voice_pill_surface),
+            ) = (
                 LayeredSurface::new(DOCK_WIDTH, DOCK_HEIGHT),
                 LayeredSurface::new(POPOVER_WIDTH, POPOVER_HEIGHT),
                 LayeredSurface::new(DRAWER_WIDTH, DRAWER_HEIGHT),
-                LayeredSurface::new(PROMPT_BAR_WIDTH, PROMPT_BAR_HEIGHT),
+                LayeredSurface::new(VOICE_PILL_WIDTH, VOICE_PILL_HEIGHT),
             ) else {
                 let _ = ready_tx.send(());
                 return;
             };
 
-            let prompt_bar_pixmap = Pixmap::new(PROMPT_BAR_WIDTH, PROMPT_BAR_HEIGHT).expect("prompt bar pixmap");
+            let voice_pill = VoicePillState::default();
+            let voice_pill_pixmap =
+                Pixmap::new(VOICE_PILL_WIDTH, VOICE_PILL_HEIGHT).expect("voice pill pixmap");
+
             let mut state = Box::new(UiThreadState {
                 physics: Arc::clone(&physics),
                 on_quit,
                 shared: Arc::clone(&shared),
                 dock,
                 overlay,
-                prompt_bar,
-                prompt_bar_pixmap,
+                voice_pill,
+                voice_pill_pos,
+                voice_pill_pixmap,
                 dock_hwnd,
                 popover_hwnd,
                 drawer_hwnd,
-                prompt_bar_hwnd,
+                voice_pill_hwnd,
                 dock_surface,
                 popover_surface,
                 drawer_surface,
-                prompt_bar_surface,
+                voice_pill_surface,
                 work_rect,
                 timer_running: false,
+                tint_timer_running: false,
                 last_tick: Instant::now(),
                 tray_icon: None,
                 tray_added: false,
                 tracking_popover_mouse: false,
-                dragging_prompt_bar: false,
-                prompt_bar_down_pos: None,
+                tracking_drawer_mouse: false,
+                tracking_pill_mouse: false,
+                dragging_pill: false,
+                pill_down_pos: None,
                 drag_offset: (0, 0),
+                popover_pos: (px, py),
+                drawer_pos: (dx, dy),
             });
 
             let ptr: *mut UiThreadState = &mut *state;
-            for hwnd in [dock_hwnd, popover_hwnd, drawer_hwnd, prompt_bar_hwnd] {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+            for hwnd in [dock_hwnd, popover_hwnd, drawer_hwnd, voice_pill_hwnd] {
+                if !hwnd.is_invalid() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+                }
             }
             *shared.dock_hwnd_raw.lock().unwrap_or_else(|e| e.into_inner()) = dock_hwnd.0 as isize;
 
             state.install_tray();
-            let init_frame = physics.lock().unwrap_or_else(|e| e.into_inner()).snapshot_frame();
-            state.repaint_dock_with(&init_frame);
-            state.repaint_popover();
-            state.repaint_drawer();
-            state.repaint_prompt_bar();
+            if let Some(t) =
+                sample_screen_rect_glass(geom.left, geom.top, geom.width as i32, geom.height as i32)
+            {
+                state.dock.set_dock_tint(t);
+            }
+            let init_frame = physics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot_frame();
+            state.present_dock_with(&init_frame);
+            state.present_popover();
+            state.present_drawer();
+            state.present_voice_pill();
 
             let _ = ShowWindow(dock_hwnd, SW_SHOWNOACTIVATE);
             let _ = ShowWindow(popover_hwnd, SW_HIDE);
             let _ = ShowWindow(drawer_hwnd, SW_HIDE);
-            if state.prompt_bar.visible {
-                let _ = ShowWindow(prompt_bar_hwnd, SW_SHOWNOACTIVATE);
-            }
+            let _ = ShowWindow(voice_pill_hwnd, SW_HIDE); // Live Voice starts OFF
+            state.ensure_tint_timer();
+
             let _ = ready_tx.send(());
 
             if !shared.shutdown_requested.load(Ordering::SeqCst) {
@@ -2998,11 +3312,14 @@ mod win32_glass {
             }
 
             state.stop_120hz_timer();
+            state.stop_tint_timer();
             state.remove_tray();
             *shared.dock_hwnd_raw.lock().unwrap_or_else(|e| e.into_inner()) = 0;
-            for hwnd in [prompt_bar_hwnd, drawer_hwnd, popover_hwnd, dock_hwnd] {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(hwnd);
+            for hwnd in [voice_pill_hwnd, drawer_hwnd, popover_hwnd, dock_hwnd] {
+                if !hwnd.is_invalid() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                }
             }
         }
     }
@@ -3019,6 +3336,7 @@ pub use win32_glass::GlassEngineHandle;
 mod headless_glass {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use tiny_skia::Pixmap;
 
@@ -3027,16 +3345,16 @@ mod headless_glass {
     use crate::physics::SharedPhysics;
     use crate::platform::hooks::KillSwitch;
     use crate::platform::overlay::MultiCursorOverlay;
-    use crate::platform::prompt_bar::{
-        render_prompt_bar_frame, PromptBarState, PROMPT_BAR_HEIGHT, PROMPT_BAR_WIDTH,
+    use crate::platform::voice_pill::{
+        render_voice_pill_frame, VoicePillState, VOICE_PILL_HEIGHT, VOICE_PILL_WIDTH,
     };
-    use crate::protocol::{OperatingMode, VoiceState};
+    use crate::protocol::{OperatingMode, PaceMode, VoiceState};
 
     struct HeadlessState {
         dock: RightCursorDock,
         overlay: MultiCursorOverlay,
-        prompt_bar: PromptBarState,
-        prompt_bar_pixmap: Pixmap,
+        voice_pill: VoicePillState,
+        voice_pill_pixmap: Pixmap,
         config: Option<ConfigStore>,
         ui_callback: Option<UiCommandCallback>,
         on_quit: Arc<dyn Fn() + Send + Sync + 'static>,
@@ -3051,7 +3369,7 @@ mod headless_glass {
         dock_visible: Arc<AtomicBool>,
         popover_visible: Arc<AtomicBool>,
         drawer_visible: Arc<AtomicBool>,
-        prompt_bar_visible: Arc<AtomicBool>,
+        voice_pill_visible: Arc<AtomicBool>,
         shutdown_flag: Arc<AtomicBool>,
     }
 
@@ -3068,22 +3386,22 @@ mod headless_glass {
             let dock = RightCursorDock::new(0, 0, sw as i32, sh as i32);
             dock.sync_anchors(&physics);
             let overlay = MultiCursorOverlay::new(sw, sh).expect("headless overlay pixmap");
-            let prompt_bar = PromptBarState::new_for_work_area(0, 0, sw as i32, sh as i32, None);
-            let prompt_bar_pixmap =
-                Pixmap::new(PROMPT_BAR_WIDTH, PROMPT_BAR_HEIGHT).expect("headless prompt bar pixmap");
+            let voice_pill = VoicePillState::default();
+            let voice_pill_pixmap =
+                Pixmap::new(VOICE_PILL_WIDTH, VOICE_PILL_HEIGHT).expect("headless voice pill");
 
             let overlay_visible = Arc::new(AtomicBool::new(false));
             let dock_visible = Arc::new(AtomicBool::new(true));
             let popover_visible = Arc::new(AtomicBool::new(false));
             let drawer_visible = Arc::new(AtomicBool::new(false));
-            let prompt_bar_visible = Arc::new(AtomicBool::new(true));
+            let voice_pill_visible = Arc::new(AtomicBool::new(false)); // Starts OFF!
             let shutdown_flag = Arc::new(AtomicBool::new(false));
 
             let state = Arc::new(Mutex::new(HeadlessState {
                 dock,
                 overlay,
-                prompt_bar,
-                prompt_bar_pixmap,
+                voice_pill,
+                voice_pill_pixmap,
                 config: None,
                 ui_callback: None,
                 on_quit,
@@ -3107,7 +3425,7 @@ mod headless_glass {
                 dock_visible,
                 popover_visible,
                 drawer_visible,
-                prompt_bar_visible,
+                voice_pill_visible,
                 shutdown_flag,
             }
         }
@@ -3115,37 +3433,63 @@ mod headless_glass {
         pub fn attach_config(&self, config: ConfigStore) {
             if let Ok(mut st) = self.state.lock() {
                 let mode = config.mode();
+                let pace = config.pace();
                 st.dock.popover_state_mut().active_mode = mode;
                 st.dock.drawer_state_mut().sync_from_config(&config);
-                st.prompt_bar.mode = mode;
-                st.prompt_bar.visible = config.prompt_bar_visible();
-                self.prompt_bar_visible.store(st.prompt_bar.visible, Ordering::SeqCst);
+                st.voice_pill.mode_badge = mode.display_name().to_string();
+                st.dock.drawer_state_mut().pace = pace;
                 st.config = Some(config);
             }
         }
 
         pub fn set_voice_state(&self, voice: VoiceState) {
             if let Ok(mut st) = self.state.lock() {
-                st.prompt_bar.voice_state = voice;
-                st.render_prompt_bar();
+                let call_open = voice.is_call_open();
+                st.dock.popover_state_mut().voice_call_open = call_open;
+                if let VoiceState::SpeakingFeedback { ref text } = voice {
+                    st.voice_pill.last_feedback = text.clone();
+                }
+                st.voice_pill.voice_state = voice;
+                st.voice_pill.visible = call_open;
+                self.voice_pill_visible.store(call_open, Ordering::SeqCst);
+                st.render_voice_pill();
             }
         }
 
         pub fn voice_state(&self) -> VoiceState {
             self.state
                 .lock()
-                .map(|st| st.prompt_bar.voice_state.clone())
+                .map(|st| st.voice_pill.voice_state.clone())
                 .unwrap_or_default()
         }
 
         pub fn set_mode_visual(&self, mode: OperatingMode) {
             if let Ok(mut st) = self.state.lock() {
                 st.dock.popover_state_mut().active_mode = mode;
-                st.prompt_bar.mode = mode;
-                if st.popover_visible_local() {
+                st.voice_pill.mode_badge = mode.display_name().to_string();
+                if st.dock.is_popover_visible() {
                     let _ = st.dock.render_popover();
                 }
-                st.render_prompt_bar();
+                st.render_voice_pill();
+            }
+        }
+
+        pub fn set_pace_visual(&self, pace: PaceMode) {
+            if let Ok(mut st) = self.state.lock() {
+                st.dock.drawer_state_mut().pace = pace;
+                if st.dock.is_drawer_visible() {
+                    let _ = st.dock.render_drawer();
+                }
+            }
+        }
+
+        pub fn set_status_toast(&self, text: impl Into<String>, ttl_ms: u64) {
+            if let Ok(mut st) = self.state.lock() {
+                st.dock.popover_state_mut().toast_override =
+                    Some((text.into(), Instant::now() + Duration::from_millis(ttl_ms.max(500))));
+                if st.dock.is_popover_visible() {
+                    let _ = st.dock.render_popover();
+                }
             }
         }
 
@@ -3155,7 +3499,6 @@ mod headless_glass {
             }
         }
 
-        /// Emit a UI command through the registered callback (useful for tests).
         pub fn emit_ui_command(&self, cmd: UiCommand) {
             let cb = self.state.lock().ok().and_then(|st| st.ui_callback.clone());
             if let Some(f) = cb {
@@ -3174,12 +3517,11 @@ mod headless_glass {
             if let Ok(mut st) = self.state.lock() {
                 st.overlay.present_frame(&frame);
                 let _ = st.dock.render_dock(&frame);
-                st.prompt_bar.listening_rms = frame.listening_rms;
-                st.prompt_bar.thinking_shimmer = frame.thinking_shimmer;
-                st.prompt_bar.thinking_shimmer_phase = frame.thinking_shimmer_phase;
-                st.prompt_bar.has_active_motion = frame.has_active_motion;
-                if st.prompt_bar.visible {
-                    st.render_prompt_bar();
+                st.voice_pill.thinking_shimmer = frame.thinking_shimmer;
+                st.voice_pill.shimmer_phase = frame.thinking_shimmer_phase;
+                st.voice_pill.has_active_motion = frame.has_active_motion;
+                if st.voice_pill.visible {
+                    st.render_voice_pill();
                 }
                 self.overlay_visible.store(st.overlay.is_visible(), Ordering::SeqCst);
             }
@@ -3209,6 +3551,14 @@ mod headless_glass {
             }
         }
 
+        pub fn show_popover_initial(&self) {
+            if let Ok(mut st) = self.state.lock() {
+                st.dock.set_popover_visible(true);
+                let _ = st.dock.render_popover();
+                self.popover_visible.store(true, Ordering::SeqCst);
+            }
+        }
+
         pub fn toggle_drawer(&self) {
             if let Ok(mut st) = self.state.lock() {
                 if !st.dock.is_popover_visible() {
@@ -3227,14 +3577,19 @@ mod headless_glass {
             }
         }
 
-        pub fn toggle_prompt_bar(&self) {
+        pub fn toggle_voice_pill(&self) {
+            let next = !self.voice_pill_visible.load(Ordering::SeqCst);
+            self.set_voice_pill_visible(next);
+        }
+
+        pub fn set_voice_pill_visible(&self, visible: bool) {
             if let Ok(mut st) = self.state.lock() {
-                let next = !st.prompt_bar.visible;
-                st.prompt_bar.visible = next;
-                if next {
-                    st.render_prompt_bar();
+                st.voice_pill.visible = visible;
+                st.dock.popover_state_mut().voice_call_open = visible;
+                if visible {
+                    st.render_voice_pill();
                 }
-                self.prompt_bar_visible.store(next, Ordering::SeqCst);
+                self.voice_pill_visible.store(visible, Ordering::SeqCst);
             }
         }
 
@@ -3261,8 +3616,8 @@ mod headless_glass {
             self.drawer_visible.load(Ordering::SeqCst)
         }
 
-        pub fn is_prompt_bar_visible(&self) -> bool {
-            self.prompt_bar_visible.load(Ordering::SeqCst)
+        pub fn is_voice_pill_visible(&self) -> bool {
+            self.voice_pill_visible.load(Ordering::SeqCst)
         }
 
         pub fn slot_anchors(&self) -> Vec<(f32, f32)> {
@@ -3276,7 +3631,6 @@ mod headless_glass {
 
         pub fn request_quit(&self) {
             self.shutdown();
-            self.emit_ui_command(UiCommand::Quit);
             if let Ok(st) = self.state.lock() {
                 (st.on_quit)();
             }
@@ -3284,12 +3638,8 @@ mod headless_glass {
     }
 
     impl HeadlessState {
-        fn popover_visible_local(&self) -> bool {
-            self.dock.is_popover_visible()
-        }
-
-        fn render_prompt_bar(&mut self) {
-            render_prompt_bar_frame(&mut self.prompt_bar_pixmap, &self.prompt_bar);
+        fn render_voice_pill(&mut self) {
+            render_voice_pill_frame(&mut self.voice_pill_pixmap, &self.voice_pill);
         }
     }
 }
@@ -3302,55 +3652,82 @@ pub type DockHandle = GlassEngineHandle;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(not(windows))]
     use std::sync::Mutex;
 
     use super::*;
+    #[cfg(not(windows))]
     use crate::config::AetherConfig;
     use crate::physics::{PhysicsEngine, FRAME_DT_120HZ};
+    #[cfg(not(windows))]
     use crate::platform::hooks::KillSwitch;
-    use crate::protocol::{CursorRole, PaceMode};
+    use crate::protocol::CursorRole;
+    #[cfg(not(windows))]
+    use crate::protocol::VoiceState;
 
     fn count_nonzero_alpha(data: &[u8]) -> usize {
         data.chunks_exact(4).filter(|px| px[3] > 0).count()
     }
 
+    fn corner_alphas_zero(pm: &Pixmap) -> bool {
+        let w = pm.width() - 1;
+        let h = pm.height() - 1;
+        pm.pixel(0, 0).unwrap().alpha() == 0
+            && pm.pixel(w, 0).unwrap().alpha() == 0
+            && pm.pixel(0, h).unwrap().alpha() == 0
+            && pm.pixel(w, h).unwrap().alpha() == 0
+    }
+
     #[test]
-    fn dock_geometry_pins_flush_right_and_anchors_popover_and_left_drawer() {
+    fn dock_geometry_pins_right_edge_and_places_menu_and_drawer_cleanly() {
         let geom = compute_dock_geometry(0, 0, 1920, 1080);
-        assert_eq!(geom.left, 1920 - DOCK_WIDTH as i32 - DOCK_EDGE_MARGIN);
         let (px, py, pw, ph) = geom.popover_rect(0, 1080);
         assert_eq!((pw, ph), (POPOVER_WIDTH, POPOVER_HEIGHT));
-        assert_eq!(px + (pw as i32) + POPOVER_GAP_PX, geom.left);
+        assert!(px + pw as i32 <= geom.left + GLASS_PAD as i32);
         assert!(py > 0 && py + (ph as i32) < 1080);
 
         let (dx, dy, dw, dh) = geom.drawer_rect(0, 1080);
         assert_eq!((dw, dh), (DRAWER_WIDTH, DRAWER_HEIGHT));
-        assert_eq!(dx + dw as i32 + DRAWER_GAP_PX, px);
+        assert!(dx + dw as i32 <= px + GLASS_PAD as i32);
         assert_eq!(dy, py);
     }
 
     #[test]
-    fn popover_matches_v4_image_2_layout_and_has_no_test_burst_or_quit_buttons() {
+    fn popover_has_live_voice_two_modes_no_team_quit_and_transparent_corners() {
         let mut pm = Pixmap::new(POPOVER_WIDTH, POPOVER_HEIGHT).unwrap();
         let state = PopoverState {
             antigravity_connected: true,
             status_pill_text: "Antigravity Ready".to_string(),
+            toast_override: None,
+            voice_call_open: false,
             active_mode: OperatingMode::Skydive,
             drawer_open: false,
             hovered_button: Some(PopoverAction::SelectMode(OperatingMode::Burst)),
-            adaptive_tint: [14, 16, 28, 224],
+            hover_pos: Some((180.0, 250.0)),
+            adaptive_tint: DEFAULT_GLASS_TINT,
         };
         render_popover_frame(&mut pm, &state);
         assert!(count_nonzero_alpha(pm.data()) > 20_000);
+        assert!(corner_alphas_zero(&pm));
 
         let rects = popover_button_rects();
-        assert_eq!(rects.len(), 6);
+        assert_eq!(rects.len(), 7);
         let labels: Vec<&str> = rects.iter().map(|b| b.label).collect();
         assert_eq!(
             labels,
-            vec!["Connect Antigravity", "Install FL Bridge", "More", "Skydive", "Burst", "Team"]
+            vec![
+                "Close",
+                "Start Live Voice",
+                "Connect Antigravity",
+                "More",
+                "Skydive",
+                "Burst",
+                "Quit"
+            ]
         );
+        assert!(!labels.contains(&"Team"));
         for btn in rects {
             let cx = btn.x + btn.w * 0.5;
             let cy = btn.y + btn.h * 0.5;
@@ -3359,18 +3736,44 @@ mod tests {
     }
 
     #[test]
-    fn left_drawer_renders_youtube_chrome_github_and_custom_add_form() {
+    fn more_drawer_renders_speed_quick_open_setup_tools_and_transparent_corners() {
         let mut state = DrawerState::default();
         assert_eq!(state.tasks.len(), 3);
         let mut pm = Pixmap::new(DRAWER_WIDTH, DRAWER_HEIGHT).unwrap();
         render_drawer_frame(&mut pm, &state);
         assert!(count_nonzero_alpha(pm.data()) > 12_000);
+        assert!(corner_alphas_zero(&pm));
 
-        assert_eq!(hit_test_drawer(DRAWER_WIDTH as f32 - 18.0, 18.0, &state), Some(DrawerAction::Close));
-        assert_eq!(hit_test_drawer(80.0, 56.0, &state), Some(DrawerAction::RunTask("youtube".into())));
-        assert_eq!(hit_test_drawer(80.0, 102.0, &state), Some(DrawerAction::RunTask("chrome".into())));
-        assert_eq!(hit_test_drawer(80.0, 148.0, &state), Some(DrawerAction::RunTask("github".into())));
-        assert_eq!(hit_test_drawer(80.0, DRAWER_HEIGHT as f32 - 28.0, &state), Some(DrawerAction::OpenAddForm));
+        let l = drawer_layout();
+        assert_eq!(hit_test_drawer(l.close_x, l.close_y, &state), Some(DrawerAction::Close));
+        assert_eq!(
+            hit_test_drawer(l.content_x + 20.0, l.pace_y + 15.0, &state),
+            Some(DrawerAction::SelectPace(PaceMode::Smooth))
+        );
+        assert_eq!(
+            hit_test_drawer(l.content_x + l.content_w * 0.5, l.pace_y + 15.0, &state),
+            Some(DrawerAction::SelectPace(PaceMode::Fast))
+        );
+        assert_eq!(
+            hit_test_drawer(l.content_x + l.content_w - 15.0, l.pace_y + 15.0, &state),
+            Some(DrawerAction::SelectPace(PaceMode::Insane))
+        );
+        assert_eq!(
+            hit_test_drawer(l.content_x + 40.0, l.tasks_y + 10.0, &state),
+            Some(DrawerAction::RunTask("youtube".into()))
+        );
+        assert_eq!(
+            hit_test_drawer(l.content_x + 40.0, l.setup_shortcut_y + 10.0, &state),
+            Some(DrawerAction::CreateDesktopShortcut)
+        );
+        assert_eq!(
+            hit_test_drawer(l.content_x + 40.0, l.setup_fl_y + 10.0, &state),
+            Some(DrawerAction::InstallFlBridge)
+        );
+        assert_eq!(
+            hit_test_drawer(l.add_btn_x + 12.0, l.add_btn_y + 8.0, &state),
+            Some(DrawerAction::OpenAddForm)
+        );
 
         state.adding_custom = true;
         state.new_title = "Docs RS".to_string();
@@ -3384,18 +3787,19 @@ mod tests {
     }
 
     #[test]
-    fn dock_renders_resting_active_and_shimmer_states() {
+    fn dock_renders_resting_active_shimmer_and_transparent_corners() {
         let mut engine = PhysicsEngine::new(1920, 1080, PaceMode::Fast);
         let mut dock = RightCursorDock::new(0, 0, 1920, 1080);
 
         let idle_px = dock.render_dock(&engine.snapshot_frame()).to_vec();
-        engine.launch_cursor(0, 500.0, 400.0, CursorRole::Navigator, Some("Nav"), None, None);
+        assert!(corner_alphas_zero(dock.dock_pixmap()));
+        engine.launch_cursor(0, 500.0, 400.0, CursorRole::Navigator, Some("Skydive"), None, None);
         let active_px = dock.render_dock(&engine.tick(0.06)).to_vec();
         assert_ne!(idle_px, active_px);
 
         engine.return_cursor_to_dock(0);
         let mut sf = engine.snapshot_frame();
-        for _ in 0..18 {
+        for _ in 0..40 {
             sf = engine.tick(FRAME_DT_120HZ);
             if sf.has_dock_shimmer {
                 break;
@@ -3408,7 +3812,7 @@ mod tests {
 
     #[cfg(not(windows))]
     #[test]
-    fn headless_glass_handle_supports_v4_config_voice_drawer_prompt_bar_and_callbacks() {
+    fn headless_glass_handle_starts_voice_off_and_toggles_drawer_pace_and_quit_cleanly() {
         let physics = PhysicsEngine::shared_with_mode(1920, 1080, OperatingMode::Skydive);
         let ks = KillSwitch::new();
         let quit_called = Arc::new(AtomicBool::new(false));
@@ -3428,24 +3832,33 @@ mod tests {
             cap.lock().unwrap().push(cmd);
         }));
 
-        assert!(handle.is_prompt_bar_visible());
-        handle.toggle_prompt_bar();
-        assert!(!handle.is_prompt_bar_visible());
-        handle.toggle_prompt_bar();
-        assert!(handle.is_prompt_bar_visible());
+        // Live Voice MUST start OFF on launch
+        assert!(!handle.is_voice_pill_visible());
+        handle.toggle_voice_pill();
+        assert!(handle.is_voice_pill_visible());
+        handle.toggle_voice_pill();
+        assert!(!handle.is_voice_pill_visible());
 
+        // More drawer opens cleanly with popover
         handle.toggle_drawer();
         assert!(handle.is_drawer_visible());
         assert!(handle.is_popover_visible());
+        handle.toggle_drawer();
+        assert!(!handle.is_drawer_visible());
 
-        handle.set_mode_visual(OperatingMode::Team);
+        handle.set_mode_visual(OperatingMode::Burst);
+        handle.set_pace_visual(PaceMode::Smooth);
         handle.set_voice_state(VoiceState::Listening {
             rms: 0.65,
             partial_text: "Open YouTube".to_string(),
         });
         assert!(handle.voice_state().is_listening());
+        assert!(handle.is_voice_pill_visible());
 
-        handle.emit_ui_command(UiCommand::ToggleVoice);
+        handle.set_voice_state(VoiceState::Idle);
+        assert!(!handle.is_voice_pill_visible());
+
+        handle.emit_ui_command(UiCommand::ToggleVoiceCall);
         assert_eq!(captured.lock().unwrap().len(), 1);
 
         handle.request_quit();

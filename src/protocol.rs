@@ -1,12 +1,12 @@
-//! Shared wire protocol, data models, and coordinate math for Aether v4.0.
+//! Shared wire protocol, data models, and coordinate math for Aether v5.0 (Skydive Edition).
 //!
 //! This module is the single source of truth shared across all Aether subsystems:
-//! - `physics`    (120fps Skydive / Burst / Team multi-cursor choreography engine)
-//! - `config`     (atomic v4.0 user preferences, movable Prompt Bar position & Quick Tasks)
+//! - `physics`    (120fps Skydive / Burst multi-cursor choreography engine)
+//! - `config`     (atomic v5.0 user preferences, Voice Pill position, Cursor Speed & Quick Tasks)
 //! - `instant`    (`<10ms`, 0-token local Instant Command Router)
 //! - `memory`     (cross-turn `SessionMemory` & app/window deduplication)
 //! - `win_input`  (Win32 `SendInput` arbiter, WGC/DXGI/GDI capture, cached UIA, `Esc×2` kill switch)
-//! - `win_glass`  (120fps `tiny-skia` + `UpdateLayeredWindow` overlay, Acrylic dock & Prompt Bar)
+//! - `win_glass`  (120fps `tiny-skia` + `UpdateLayeredWindow` translucent Liquid Glass UI)
 //! - `fl_studio`  (0-token music-theory MIDI/Piano Roll beat engine & `AetherBridge` RPC)
 //! - `mcp` / `ipc` (Antigravity MCP JSON-RPC 2.0 server & local IPC bridge)
 
@@ -14,20 +14,20 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Semantic version of the Aether v4.0 native Rust engine.
-pub const AETHER_VERSION: &str = "4.0.1";
+/// Semantic version of the Aether v5.0 native Rust engine.
+pub const AETHER_VERSION: &str = "5.0.0";
 
 /// Number of visual cursor slots rendered in the right-side Liquid Glass dock (`0..6`).
 pub const MAX_CURSORS: usize = 6;
 
-/// Maximum parallel rapid-fire lanes supported in `OperatingMode::Burst` (`2..=8`).
-pub const MAX_BURST_LANES: usize = 8;
+/// Maximum parallel rapid-fire lanes supported in `OperatingMode::Burst` (`2..=6`, matching dock slots).
+pub const MAX_BURST_LANES: usize = MAX_CURSORS;
 
 /// Maximum normalized coordinate on Aether's `0..=999` screen grid.
 pub const NORM_GRID_MAX: f32 = 999.0;
 
 /// Default localhost TCP IPC address linking `Aether.exe --mcp` to the GUI daemon.
-pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:49731";
+pub const DEFAULT_IPC_ADDR: &str = "127.0.0.1:47821";
 
 /// Obsidian-harmonious cursor accent palette (slots `0..8`).
 pub const CURSOR_PALETTE: [&str; 8] = [
@@ -144,23 +144,20 @@ pub fn parse_hex_rgba(hex: &str, default_alpha: u8) -> [u8; 4] {
 // Operating Modes, Core Cursor Enums & Pacing
 // ---------------------------------------------------------------------------
 
-/// Primary Aether v4.0 operating mode governing cursor concurrency, flight arc geometry,
-/// and actuation overlap.
+/// Primary Aether v5.0 operating mode governing cursor concurrency, flight arc geometry,
+/// and actuation cadence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OperatingMode {
-    /// **Default**: strictly 1 ultra-fast cursor on screen (`75ms` upward-arc launch,
-    /// overlapping actuation, `omega = 74.0`, `95ms` dock return — inspired by Freefall & ChatGPT Skydive).
+    /// **Default**: strictly 1 smooth, fast, clearly visible cursor modeled after OpenAI Skydive
+    /// (`190..350ms` distance-adaptive S-curve launch, `omega = 28.0`, `220ms` dock return).
     #[default]
     #[serde(alias = "single", alias = "freefall", alias = "solo")]
     Skydive,
-    /// Rapid-fire parallel execution (`2..=8` simultaneous cursors launching in staggered `65ms` waves).
-    #[serde(alias = "parallel", alias = "swarm", alias = "multi")]
+    /// Rapid-fire parallel execution (`2..=8` simultaneous cursors launching in staggered waves).
+    /// Also accepts legacy `"team"`/`"squad"`/`"crew"` config aliases cleanly.
+    #[serde(alias = "parallel", alias = "swarm", alias = "multi", alias = "team", alias = "squad", alias = "crew", alias = "coordinated")]
     Burst,
-    /// Coordinated specialist squad (`2..=6` role-differentiated cursors with `110ms` flights,
-    /// each owning an independent sub-task or target window).
-    #[serde(alias = "squad", alias = "crew", alias = "coordinated")]
-    Team,
 }
 
 impl OperatingMode {
@@ -170,46 +167,42 @@ impl OperatingMode {
         match self {
             OperatingMode::Skydive => "Skydive",
             OperatingMode::Burst => "Burst",
-            OperatingMode::Team => "Team",
         }
     }
 
-    /// Cycle cleanly through `Skydive -> Burst -> Team -> Skydive`.
+    /// Cycle cleanly through `Skydive <-> Burst`.
     #[inline]
     pub const fn next(self) -> Self {
         match self {
             OperatingMode::Skydive => OperatingMode::Burst,
-            OperatingMode::Burst => OperatingMode::Team,
-            OperatingMode::Team => OperatingMode::Skydive,
+            OperatingMode::Burst => OperatingMode::Skydive,
         }
     }
 
-    /// Minimum nominal cursor count for this mode (`1` for `Skydive`, `2` for `Burst`/`Team`).
+    /// Minimum nominal cursor count for this mode (`1` for `Skydive`, `2` for `Burst`).
     #[inline]
     pub const fn min_cursors(self) -> usize {
         match self {
             OperatingMode::Skydive => 1,
-            OperatingMode::Burst | OperatingMode::Team => 2,
+            OperatingMode::Burst => 2,
         }
     }
 
-    /// Maximum concurrent cursor lanes permitted in this mode (`1`, `8`, or `6`).
+    /// Maximum concurrent cursor lanes permitted in this mode (`1` or `8`).
     #[inline]
     pub const fn max_cursors(self) -> usize {
         match self {
             OperatingMode::Skydive => 1,
             OperatingMode::Burst => MAX_BURST_LANES,
-            OperatingMode::Team => MAX_CURSORS,
         }
     }
 
-    /// Launch flight duration (seconds) out of the right-side dock or prompt bar.
+    /// Nominal base launch flight duration (seconds) out of the right-side dock.
     #[inline]
     pub const fn launch_duration_s(self) -> f32 {
         match self {
-            OperatingMode::Skydive => 0.075,
-            OperatingMode::Burst => 0.065,
-            OperatingMode::Team => 0.110,
+            OperatingMode::Skydive => 0.240,
+            OperatingMode::Burst => 0.200,
         }
     }
 
@@ -217,9 +210,8 @@ impl OperatingMode {
     #[inline]
     pub const fn spring_omega(self) -> f32 {
         match self {
-            OperatingMode::Skydive => 74.0,
-            OperatingMode::Burst => 72.0,
-            OperatingMode::Team => 62.0,
+            OperatingMode::Skydive => 28.0,
+            OperatingMode::Burst => 32.0,
         }
     }
 
@@ -227,25 +219,24 @@ impl OperatingMode {
     #[inline]
     pub const fn return_duration_s(self) -> f32 {
         match self {
-            OperatingMode::Skydive => 0.095,
-            OperatingMode::Burst => 0.105,
-            OperatingMode::Team => 0.120,
+            OperatingMode::Skydive => 0.220,
+            OperatingMode::Burst => 0.210,
         }
     }
 
-    /// Per-slot launch stagger delay (seconds) used in `Burst` waves (`10ms` ripple per slot).
+    /// Per-slot launch stagger delay (seconds) used in `Burst` waves (`18ms` ripple per slot).
     #[inline]
     pub const fn slot_stagger_s(self) -> f32 {
         match self {
-            OperatingMode::Burst => 0.010,
-            OperatingMode::Skydive | OperatingMode::Team => 0.0,
+            OperatingMode::Burst => 0.018,
+            OperatingMode::Skydive => 0.0,
         }
     }
 
-    /// True when OS/UIA input dispatch overlaps the tail of the visual launch arc (`>= 58%` progress).
+    /// True when OS/UIA input dispatch should overlap only the final landing arrival (not skip flight!).
     #[inline]
     pub const fn overlaps_actuation(self) -> bool {
-        matches!(self, OperatingMode::Skydive | OperatingMode::Burst)
+        false
     }
 }
 
@@ -264,7 +255,7 @@ impl CursorRole {
     /// Human-readable default cursor name for a dock slot.
     pub fn default_name(self, slot: usize) -> String {
         match (self, slot) {
-            (CursorRole::Navigator, 0) => "Navigator".to_string(),
+            (CursorRole::Navigator, 0) => "Skydive".to_string(),
             (CursorRole::Navigator, s) => format!("Navigator {}", s + 1),
             (CursorRole::Worker, s) => format!("Worker {}", s + 1),
             (CursorRole::Specialist, s) => format!("Specialist {}", s + 1),
@@ -282,7 +273,7 @@ pub enum CursorState {
     Launching,
     Moving,
     Acting,
-    /// Freefall-inspired live voice push-to-talk state (renders concentric mic-RMS rings).
+    /// Live voice listening state (renders concentric mic-RMS liquid rings).
     Listening,
     /// Pre-action planning cue (renders `1.1s` diagonal glass thinking shimmer).
     Thinking,
@@ -301,30 +292,52 @@ impl CursorState {
     }
 }
 
-/// Higgsfield choreography & physical input cadence mode.
+/// OpenAI Skydive cursor speed presets (all 120fps and clearly watchable by humans!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PaceMode {
-    /// Watchable step-by-step demonstration (`0.24s` launch, `omega = 34.0`).
+    /// Deliberate slow demo speed (`0.38s` base glide, `omega = 18.0`, easy to follow step-by-step).
     #[serde(alias = "deliberate", alias = "coach", alias = "slow")]
     Smooth,
-    /// Crisp everyday multi-cursor speed (`0.15s` launch, `omega = 54.0`).
+    /// **Default Skydive speed** — crisp, responsive, smooth, and clearly visible (`0.24s` base glide, `omega = 28.0`).
     #[default]
-    #[serde(alias = "balanced", alias = "default", alias = "normal")]
+    #[serde(alias = "balanced", alias = "default", alias = "normal", alias = "skydive")]
     Fast,
-    /// Maximum Higgsfield batch velocity (`0.11s` launch, `omega = 68.0`).
+    /// Snappy high-speed glide that remains clearly trackable at 120fps (`0.15s` base glide, `omega = 42.0`).
     #[serde(alias = "turbo", alias = "hyper", alias = "instant")]
     Insane,
 }
 
 impl PaceMode {
-    /// Duration in seconds of the curved cubic Bézier launch out of the right-side dock.
+    /// Short user-facing label for the More Menu speed selector.
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            PaceMode::Smooth => "Slow",
+            PaceMode::Fast => "Skydive",
+            PaceMode::Insane => "Fast",
+        }
+    }
+
+    /// Base duration in seconds of the curved S-curve launch out of the right-side dock.
     #[inline]
     pub const fn launch_duration_s(self) -> f32 {
         match self {
-            PaceMode::Smooth => 0.24,
-            PaceMode::Fast => 0.15,
-            PaceMode::Insane => 0.11,
+            PaceMode::Smooth => 0.38,
+            PaceMode::Fast => 0.24,
+            PaceMode::Insane => 0.15,
+        }
+    }
+
+    /// Compute distance-adaptive Skydive flight duration (seconds) so short hops feel crisp
+    /// and cross-screen sweeps stay effortlessly watchable.
+    #[inline]
+    pub fn adaptive_flight_duration_s(self, dist_px: f32) -> f32 {
+        let d = dist_px.max(0.0);
+        match self {
+            PaceMode::Smooth => (0.32 + d / 2400.0).clamp(0.32, 0.54),
+            PaceMode::Fast => (0.19 + d / 3400.0).clamp(0.19, 0.35),
+            PaceMode::Insane => (0.12 + d / 4800.0).clamp(0.12, 0.22),
         }
     }
 
@@ -332,25 +345,29 @@ impl PaceMode {
     #[inline]
     pub const fn spring_omega(self) -> f32 {
         match self {
-            PaceMode::Smooth => 34.0,
-            PaceMode::Fast => 54.0,
-            PaceMode::Insane => 68.0,
+            PaceMode::Smooth => 18.0,
+            PaceMode::Fast => 28.0,
+            PaceMode::Insane => 42.0,
         }
     }
 
-    /// Duration in seconds of the rapid curved return-to-dock arc (`0.12s`).
+    /// Duration in seconds of the smooth curved return-to-dock arc.
     #[inline]
     pub const fn return_duration_s(self) -> f32 {
-        0.12
+        match self {
+            PaceMode::Smooth => 0.28,
+            PaceMode::Fast => 0.22,
+            PaceMode::Insane => 0.16,
+        }
     }
 
     /// Physical settle pause (ms) before firing `SendInput` after target lock.
     #[inline]
     pub const fn move_settle_ms(self) -> u64 {
         match self {
-            PaceMode::Smooth => 55,
-            PaceMode::Fast => 16,
-            PaceMode::Insane => 4,
+            PaceMode::Smooth => 240,
+            PaceMode::Fast => 165,
+            PaceMode::Insane => 95,
         }
     }
 
@@ -358,9 +375,9 @@ impl PaceMode {
     #[inline]
     pub const fn click_hold_ms(self) -> u64 {
         match self {
-            PaceMode::Smooth => 22,
-            PaceMode::Fast => 10,
-            PaceMode::Insane => 5,
+            PaceMode::Smooth => 32,
+            PaceMode::Fast => 22,
+            PaceMode::Insane => 12,
         }
     }
 
@@ -368,9 +385,9 @@ impl PaceMode {
     #[inline]
     pub const fn inter_action_delay_ms(self) -> u64 {
         match self {
-            PaceMode::Smooth => 65,
-            PaceMode::Fast => 14,
-            PaceMode::Insane => 2,
+            PaceMode::Smooth => 85,
+            PaceMode::Fast => 42,
+            PaceMode::Insane => 18,
         }
     }
 }
@@ -725,17 +742,18 @@ pub struct CursorLane {
 /// Request payload for `aether_swarm_run`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SwarmRunRequest {
-    /// Active v4.0 operating mode (`Skydive` 1-cursor default, `Burst` 2..=8, `Team` 2..=6).
-    #[serde(default)]
-    pub mode: OperatingMode,
-    /// Concurrent cursor lanes (`1..=8`).
+    /// Optional operating mode override (`Skydive` 1-cursor, `Burst` 2..=6); falls back to user's config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OperatingMode>,
+    /// Concurrent cursor lanes (`1..=6`).
     #[serde(default)]
     pub lanes: Vec<CursorLane>,
     /// Shorthand single-lane actions list (used automatically if `lanes` is empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<SwarmAction>,
-    #[serde(default)]
-    pub pace: PaceMode,
+    /// Optional speed preset override (`Smooth`/`Slow`, `Fast`/`Skydive`, `Insane`/`Fast`); falls back to user's config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace: Option<PaceMode>,
     #[serde(default = "default_true")]
     pub return_to_dock: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -746,14 +764,14 @@ pub struct SwarmRunRequest {
 
 impl SwarmRunRequest {
     /// Return normalized lanes (clamped to `MAX_CURSORS`), wrapping top-level `actions`
-    /// into a single `Navigator` lane when `lanes` was omitted.
+    /// into a single `Skydive` lane when `lanes` was omitted.
     pub fn resolved_lanes(&self) -> Vec<CursorLane> {
         if !self.lanes.is_empty() {
             self.lanes.iter().take(MAX_CURSORS).cloned().collect()
         } else if !self.actions.is_empty() {
             vec![CursorLane {
                 slot: Some(0),
-                name: Some("Navigator".to_string()),
+                name: Some("Skydive".to_string()),
                 role: CursorRole::Navigator,
                 color_hex: None,
                 actions: self.actions.clone(),
@@ -763,12 +781,11 @@ impl SwarmRunRequest {
         }
     }
 
-    /// Return normalized lanes enforcing `self.mode` concurrency invariants:
-    /// - `Skydive`: strictly 1 ultra-fast `Navigator` cursor on slot `0` (coalescing multi-lane actions).
-    /// - `Burst`: up to `MAX_BURST_LANES` (`8`) simultaneous rapid-fire lanes.
-    /// - `Team`: up to `MAX_CURSORS` (`6`) specialist lanes with distinct roles.
-    pub fn resolved_lanes_for_mode(&self) -> Vec<CursorLane> {
-        match self.mode {
+    /// Return normalized lanes enforcing `self.mode` concurrency invariants (or `default_mode` when omitted):
+    /// - `Skydive`: strictly 1 smooth `Skydive` cursor on slot `0` (coalescing multi-lane actions).
+    /// - `Burst`: up to `MAX_BURST_LANES` (`6`, matching dock slots) simultaneous rapid-fire lanes.
+    pub fn resolved_lanes_for_mode_with_default(&self, default_mode: OperatingMode) -> Vec<CursorLane> {
+        match self.mode.unwrap_or(default_mode) {
             OperatingMode::Skydive => {
                 let mut merged_actions = Vec::new();
                 let mut custom_name: Option<String> = None;
@@ -803,33 +820,12 @@ impl SwarmRunRequest {
                     self.resolved_lanes()
                 }
             }
-            OperatingMode::Team => {
-                if !self.lanes.is_empty() {
-                    let team_roles = [
-                        CursorRole::Navigator,
-                        CursorRole::Specialist,
-                        CursorRole::Worker,
-                        CursorRole::Auditor,
-                        CursorRole::Specialist,
-                        CursorRole::Worker,
-                    ];
-                    self.lanes
-                        .iter()
-                        .take(MAX_CURSORS)
-                        .enumerate()
-                        .map(|(i, lane)| {
-                            let mut out = lane.clone();
-                            if i > 0 && out.role == CursorRole::Navigator && out.name.is_none() {
-                                out.role = team_roles[i % team_roles.len()];
-                            }
-                            out
-                        })
-                        .collect()
-                } else {
-                    self.resolved_lanes()
-                }
-            }
         }
+    }
+
+    /// Return normalized lanes enforcing `self.mode` (defaulting to `Skydive` if omitted).
+    pub fn resolved_lanes_for_mode(&self) -> Vec<CursorLane> {
+        self.resolved_lanes_for_mode_with_default(OperatingMode::default())
     }
 }
 
@@ -1378,7 +1374,7 @@ pub fn builtin_quick_tasks() -> Vec<QuickTask> {
     ]
 }
 
-/// Live push-to-talk / streaming speech pipeline state for the movable Prompt Bar & cursor rings.
+/// Live continuous hands-free Voice Call state for the floating Liquid Glass Voice Pill & cursor rings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceState {
@@ -1389,14 +1385,29 @@ pub enum VoiceState {
         #[serde(default)]
         partial_text: String,
     },
+    Muted,
     Transcribing,
+    SpeakingFeedback {
+        text: String,
+    },
     Error(String),
 }
 
 impl VoiceState {
+    /// True when the Live Voice Call pill should remain open on screen.
+    #[inline]
+    pub fn is_call_open(&self) -> bool {
+        !matches!(self, VoiceState::Idle)
+    }
+
     #[inline]
     pub fn is_listening(&self) -> bool {
         matches!(self, VoiceState::Listening { .. })
+    }
+
+    #[inline]
+    pub fn is_muted(&self) -> bool {
+        matches!(self, VoiceState::Muted)
     }
 
     #[inline]
@@ -1413,25 +1424,40 @@ impl VoiceState {
             VoiceState::Listening { partial_text, .. } if !partial_text.is_empty() => {
                 Some(partial_text.as_str())
             }
+            VoiceState::SpeakingFeedback { text } if !text.is_empty() => Some(text.as_str()),
             _ => None,
+        }
+    }
+
+    /// Short caption rendered on the translucent Live Voice Pill when idle between utterances.
+    pub fn status_caption(&self) -> &'static str {
+        match self {
+            VoiceState::Idle => "Live Voice Off",
+            VoiceState::Listening { .. } => "Listening — speak any command…",
+            VoiceState::Muted => "Microphone muted",
+            VoiceState::Transcribing => "Understanding…",
+            VoiceState::SpeakingFeedback { .. } => "Working…",
+            VoiceState::Error(_) => "Voice error",
         }
     }
 }
 
-/// Execution path taken for a user Prompt Bar or Live Voice utterance.
+/// Execution path taken for a Live Voice or Quick Task utterance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptRouteKind {
-    /// Executed locally in `<10ms` with `0` LLM tokens via `crate::instant`.
+    /// Executed locally with `0` LLM tokens via `crate::instant`.
     #[default]
     InstantLocal,
+    /// On-screen Skydive annotation/pointer highlight drawn without touching the OS mouse.
+    Annotate,
     /// Multilingual emergency stop word intercepted locally in `<1ms`.
     EmergencyStop,
     /// Staged for Antigravity MCP brain execution (`thinking_shimmer = true`).
     QueuedForBrain,
 }
 
-/// Payload submitted from the movable Liquid Glass Prompt Bar, Quick Drawer, or Live Voice PTT.
+/// Payload submitted from Live Voice or Quick Tasks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptSubmitRequest {
     pub text: String,
@@ -1443,7 +1469,7 @@ pub struct PromptSubmitRequest {
     pub from_voice: bool,
 }
 
-/// Outcome returned immediately after submitting a prompt or voice transcript.
+/// Outcome returned immediately after submitting a voice or quick-task command.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PromptSubmitResult {
     pub ok: bool,
@@ -1486,7 +1512,7 @@ pub struct DaemonStatus {
     pub ipc_endpoint: String,
 }
 
-/// IPC command sent from `Aether.exe --mcp` (or Prompt Bar / Quick Drawer / Voice / Tray) to the GUI daemon.
+/// IPC command sent from `Aether.exe --mcp` (or Dock / More / Quick Tasks / Voice / Tray) to the GUI daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcCommand {
@@ -1525,7 +1551,12 @@ pub enum IpcCommand {
         mode: OperatingMode,
     },
     SubmitPrompt(PromptSubmitRequest),
-    TogglePromptBar,
+    #[serde(alias = "toggle_prompt_bar")]
+    ToggleVoiceCall,
+    SetVoiceCall {
+        active: bool,
+    },
+    ToggleVoiceMute,
     ToggleDrawer,
     AddCustomTask(QuickTask),
     RemoveCustomTask {
@@ -1557,6 +1588,9 @@ pub enum IpcResponse {
     Memory(SessionMemorySnapshot),
     ModeChanged {
         mode: OperatingMode,
+    },
+    PaceChanged {
+        pace: PaceMode,
     },
     PromptSubmitted(PromptSubmitResult),
     QuickTasks {
@@ -1612,42 +1646,57 @@ mod tests {
 
     #[test]
     fn pace_mode_constants_and_aliases_match_spec() {
-        assert_eq!(PaceMode::Insane.launch_duration_s(), 0.11);
-        assert_eq!(PaceMode::Fast.launch_duration_s(), 0.15);
-        assert_eq!(PaceMode::Smooth.launch_duration_s(), 0.24);
+        assert_eq!(PaceMode::Insane.launch_duration_s(), 0.15);
+        assert_eq!(PaceMode::Fast.launch_duration_s(), 0.24);
+        assert_eq!(PaceMode::Smooth.launch_duration_s(), 0.38);
 
-        assert_eq!(PaceMode::Insane.spring_omega(), 68.0);
-        assert_eq!(PaceMode::Fast.spring_omega(), 54.0);
-        assert_eq!(PaceMode::Smooth.spring_omega(), 34.0);
-        assert_eq!(PaceMode::Fast.return_duration_s(), 0.12);
+        assert_eq!(PaceMode::Insane.spring_omega(), 42.0);
+        assert_eq!(PaceMode::Fast.spring_omega(), 28.0);
+        assert_eq!(PaceMode::Smooth.spring_omega(), 18.0);
+        assert_eq!(PaceMode::Fast.return_duration_s(), 0.22);
+
+        assert_eq!(PaceMode::Smooth.display_name(), "Slow");
+        assert_eq!(PaceMode::Fast.display_name(), "Skydive");
+        assert_eq!(PaceMode::Insane.display_name(), "Fast");
+
+        // Distance-adaptive Skydive flight duration stays clearly watchable (0.19..0.35s)
+        assert!((PaceMode::Fast.adaptive_flight_duration_s(0.0) - 0.19).abs() < 1e-4);
+        assert!((PaceMode::Fast.adaptive_flight_duration_s(2000.0) - 0.35).abs() < 1e-4);
+        let mid = PaceMode::Fast.adaptive_flight_duration_s(340.0);
+        assert!(mid > 0.25 && mid < 0.35, "mid flight should be ~0.29s, got {mid}");
 
         let turbo: PaceMode = serde_json::from_str("\"turbo\"").unwrap();
         assert_eq!(turbo, PaceMode::Insane);
+        let skydive: PaceMode = serde_json::from_str("\"skydive\"").unwrap();
+        assert_eq!(skydive, PaceMode::Fast);
         let default_pace: PaceMode = PaceMode::default();
         assert_eq!(default_pace, PaceMode::Fast);
     }
 
     #[test]
-    fn operating_mode_defaults_to_skydive_and_enforces_timings_and_lanes() {
+    fn operating_mode_defaults_to_skydive_and_maps_legacy_team_to_burst() {
         assert_eq!(OperatingMode::default(), OperatingMode::Skydive);
-        assert_eq!(OperatingMode::Skydive.launch_duration_s(), 0.075);
-        assert_eq!(OperatingMode::Skydive.spring_omega(), 74.0);
-        assert_eq!(OperatingMode::Skydive.return_duration_s(), 0.095);
+        assert_eq!(OperatingMode::Skydive.launch_duration_s(), 0.240);
+        assert_eq!(OperatingMode::Skydive.spring_omega(), 28.0);
+        assert_eq!(OperatingMode::Skydive.return_duration_s(), 0.220);
         assert_eq!(OperatingMode::Skydive.max_cursors(), 1);
-        assert!(OperatingMode::Skydive.overlaps_actuation());
+        assert!(!OperatingMode::Skydive.overlaps_actuation());
 
-        assert_eq!(OperatingMode::Burst.launch_duration_s(), 0.065);
-        assert_eq!(OperatingMode::Burst.max_cursors(), 8);
-        assert_eq!(OperatingMode::Team.launch_duration_s(), 0.110);
-        assert_eq!(OperatingMode::Team.min_cursors(), 2);
+        assert_eq!(OperatingMode::Burst.launch_duration_s(), 0.200);
+        assert_eq!(OperatingMode::Burst.max_cursors(), 6);
+        assert_eq!(OperatingMode::Burst.min_cursors(), 2);
 
+        // Clean 2-mode cycle (no Team mode)
         assert_eq!(OperatingMode::Skydive.next(), OperatingMode::Burst);
-        assert_eq!(OperatingMode::Burst.next(), OperatingMode::Team);
-        assert_eq!(OperatingMode::Team.next(), OperatingMode::Skydive);
+        assert_eq!(OperatingMode::Burst.next(), OperatingMode::Skydive);
+
+        // Legacy config files containing "team" deserialize safely to Burst
+        let legacy: OperatingMode = serde_json::from_str("\"team\"").unwrap();
+        assert_eq!(legacy, OperatingMode::Burst);
 
         // Skydive coalesces multi-lane requests onto 1 primary cursor
         let multi_req = SwarmRunRequest {
-            mode: OperatingMode::Skydive,
+            mode: Some(OperatingMode::Skydive),
             lanes: vec![
                 CursorLane {
                     slot: Some(0),
@@ -1679,7 +1728,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_quick_tasks_and_v4_ipc_contracts_round_trip() {
+    fn builtin_quick_tasks_and_v5_ipc_contracts_round_trip() {
         let builtins = builtin_quick_tasks();
         assert_eq!(builtins.len(), 3);
         assert_eq!(builtins[0].title, "YouTube");
@@ -1707,10 +1756,13 @@ mod tests {
             Some("https://github.com/search?q=rust+mcp")
         );
 
-        // Verify all 8 new v4.0 IpcCommand variants serialize & deserialize cleanly
+        // Verify v5.0 IpcCommand variants serialize & deserialize cleanly
         let commands = vec![
             IpcCommand::SetMode {
                 mode: OperatingMode::Burst,
+            },
+            IpcCommand::SetPace {
+                pace: PaceMode::Smooth,
             },
             IpcCommand::SubmitPrompt(PromptSubmitRequest {
                 text: "search youtube for synthwave".to_string(),
@@ -1718,7 +1770,9 @@ mod tests {
                 quick_task_id: Some("youtube".to_string()),
                 from_voice: true,
             }),
-            IpcCommand::TogglePromptBar,
+            IpcCommand::ToggleVoiceCall,
+            IpcCommand::SetVoiceCall { active: true },
+            IpcCommand::ToggleVoiceMute,
             IpcCommand::ToggleDrawer,
             IpcCommand::AddCustomTask(QuickTask {
                 id: "hn".to_string(),
@@ -1737,11 +1791,16 @@ mod tests {
             IpcCommand::ToggleVoice,
         ];
         for cmd in commands {
-            let encoded = serde_json::to_string(&cmd).expect("serialize v4 IpcCommand");
+            let encoded = serde_json::to_string(&cmd).expect("serialize v5 IpcCommand");
             let decoded: IpcCommand =
-                serde_json::from_str(&encoded).expect("deserialize v4 IpcCommand");
+                serde_json::from_str(&encoded).expect("deserialize v5 IpcCommand");
             assert_eq!(decoded, cmd);
         }
+
+        // Legacy toggle_prompt_bar maps to ToggleVoiceCall
+        let legacy_cmd: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"toggle_prompt_bar"}"#).unwrap();
+        assert_eq!(legacy_cmd, IpcCommand::ToggleVoiceCall);
 
         // Verify all VoiceState variants round-trip
         let states = vec![
@@ -1750,7 +1809,11 @@ mod tests {
                 rms: 0.64,
                 partial_text: "scroll down".to_string(),
             },
+            VoiceState::Muted,
             VoiceState::Transcribing,
+            VoiceState::SpeakingFeedback {
+                text: "Clicked Settings".to_string(),
+            },
             VoiceState::Error("No microphone detected".to_string()),
         ];
         for st in states {
@@ -1758,6 +1821,9 @@ mod tests {
             let parsed: VoiceState = serde_json::from_str(&js).unwrap();
             assert_eq!(parsed, st);
         }
+        assert!(!VoiceState::Idle.is_call_open());
+        assert!(VoiceState::Muted.is_call_open());
+        assert!(VoiceState::Muted.is_muted());
     }
 
     #[test]
@@ -1786,8 +1852,8 @@ mod tests {
             ]
         }"#;
         let req: SwarmRunRequest = serde_json::from_str(json).expect("valid SwarmRunRequest");
-        assert_eq!(req.mode, OperatingMode::Skydive);
-        assert_eq!(req.pace, PaceMode::Insane);
+        assert_eq!(req.mode.unwrap_or_default(), OperatingMode::Skydive);
+        assert_eq!(req.pace, Some(PaceMode::Insane));
         let lanes = req.resolved_lanes();
         assert_eq!(lanes.len(), 1);
         assert_eq!(lanes[0].actions.len(), 13);

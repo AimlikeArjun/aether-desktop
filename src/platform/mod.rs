@@ -1,4 +1,4 @@
-//! Native Windows 11 platform layer (`capture`, `uia`, `input`, `hooks`, `text`, `overlay`, `dock`, `prompt_bar`)
+//! Native Windows 11 platform layer (`capture`, `uia`, `input`, `hooks`, `text`, `overlay`, `dock`, `voice_pill`)
 //! with deterministic cross-platform fallbacks so `cargo test` passes on both Linux and Windows CI.
 
 pub mod capture;
@@ -6,9 +6,9 @@ pub mod dock;
 pub mod hooks;
 pub mod input;
 pub mod overlay;
-pub mod prompt_bar;
 pub mod text;
 pub mod uia;
+pub mod voice_pill;
 
 // Screen capture & DPI metrics
 pub use capture::{
@@ -32,17 +32,17 @@ pub use hooks::{
     KillSwitch, SafetyHooks, AETHER_EXTRA_INFO, DOUBLE_ESC_WINDOW_MS, PHYSICAL_MOUSE_YIELD_PX,
 };
 
-// 120fps Adaptive Liquid Glass renderer, overlay, right-side dock, drawer, prompt bar & text
+// 120fps Adaptive Liquid Glass renderer, overlay, right-side dock, drawer, voice pill & text
 pub use dock::{
     render_dock_frame, render_drawer_frame, render_popover_frame, DockHandle, GlassEngineHandle,
     RightCursorDock, UiCommand, UiCommandCallback,
 };
 pub use overlay::{
-    render_overlay_frame, rgba_to_bgra_in_place, sample_background_tint, GlassRenderer,
-    MultiCursorOverlay,
-};
-pub use prompt_bar::{
-    clamp_prompt_bar_pos, default_prompt_bar_pos, render_prompt_bar_frame, PromptBarAction,
-    PromptBarState, PROMPT_BAR_HEIGHT, PROMPT_BAR_WIDTH,
+    lerp_tint, render_overlay_frame, rgba_to_bgra_in_place, sample_background_tint,
+    sample_screen_rect_glass, GlassRenderer, LiquidGlassStyle, MultiCursorOverlay, GLASS_PAD,
 };
 pub use text::{draw_text, measure_text};
+pub use voice_pill::{
+    clamp_voice_pill_pos, default_voice_pill_pos, hit_test_voice_pill, render_voice_pill_frame,
+    VoicePillAction, VoicePillState, VOICE_PILL_HEIGHT, VOICE_PILL_WIDTH,
+};

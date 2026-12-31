@@ -678,7 +678,7 @@ pub fn frames_meaningfully_differ(
 
 /// Wait for an initial visual reaction followed by `quiet_ms` of quiet frames
 /// (capped at `max_wait_ms`), optionally scoped to `target_rect` so concurrent
-/// windows in `Team` mode never delay each other. Returns elapsed milliseconds.
+/// windows in `Burst` mode never delay each other. Returns elapsed milliseconds.
 pub async fn smart_settle(
     _observer: &DesktopObserver,
     target_rect: Option<ScreenRect>,

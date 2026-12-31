@@ -15,8 +15,8 @@
 //!   physically impossible to block a click or scroll wheel event!
 
 use tiny_skia::{
-    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, Path, PathBuilder,
-    Pixmap, Point, SpreadMode, Stroke, Transform,
+    Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint, Path,
+    PathBuilder, Pixmap, Point, RadialGradient, SpreadMode, Stroke, Transform,
 };
 
 use crate::physics::{OverlayFrame, SharedPhysics};
@@ -145,13 +145,42 @@ fn rgba_alpha(rgb: [u8; 4], alpha: f32) -> Color {
     Color::from_rgba8(rgb[0], rgb[1], rgb[2], (alpha.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
-/// Sample a raw RGBA pixel buffer to compute a lightweight adaptive Liquid Glass tint `[r, g, b, a]`.
-///
-/// Smoothly shifts frosting opacity and subtle hue bias so panels stay legible and luminous
-/// over both dark wallpapers and bright daytime windows.
+/// Shared transparent outer margin (px) around every layered glass window so soft drop shadows
+/// and super-curved `tiny-skia` corners never suffer rectangular Win32 / DWM clipping.
+pub const GLASS_PAD: f32 = 8.0;
+
+/// Adaptive optical parameters controlling a translucent Liquid Glass surface.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiquidGlassStyle {
+    /// Adaptive base tint `[r, g, b, a]` where `a` sits in `98..=142` for true translucency.
+    pub tint: [u8; 4],
+    /// Specular white edge highlight alpha (`0.0..=1.0`).
+    pub border_alpha: f32,
+    /// Top-left caustic arc intensity (`0.0..=1.0`).
+    pub caustic_alpha: f32,
+    /// Ambient outer drop shadow opacity (`0.0..=1.0`).
+    pub shadow_alpha: f32,
+    /// Optional local surface pointer position for clipped radial liquid hover sheen.
+    pub hover_pos: Option<(f32, f32)>,
+}
+
+impl Default for LiquidGlassStyle {
+    fn default() -> Self {
+        Self {
+            tint: [18, 22, 34, 118],
+            border_alpha: 0.40,
+            caustic_alpha: 0.56,
+            shadow_alpha: 0.24,
+            hover_pos: None,
+        }
+    }
+}
+
+/// Sample a raw RGBA pixel buffer to compute a genuinely translucent adaptive Liquid Glass tint
+/// `[r, g, b, a]` with `a ∈ 98..=142` and a 28% environmental RGB hue bounce.
 pub fn sample_background_tint(rgba_px: &[u8]) -> [u8; 4] {
     if rgba_px.len() < 4 {
-        return [14, 16, 28, 214];
+        return [18, 22, 34, 118];
     }
 
     let pixel_count = rgba_px.len() / 4;
@@ -174,21 +203,407 @@ pub fn sample_background_tint(rgba_px: &[u8]) -> [u8; 4] {
     let avg_r = sum_r / count;
     let avg_g = sum_g / count;
     let avg_b = sum_b / count;
-    // Perceptual relative luminance in 0.0..=1.0
     let luma = (0.2126 * avg_r + 0.7152 * avg_g + 0.0722 * avg_b) / 255.0;
 
-    // Anchor on deep obsidian glass (#0E101C), blending a gentle 14% environmental hue bounce.
-    // Over bright backgrounds, slightly increase frosting alpha so white typography stays razor crisp.
-    let base_r = 12.0 + 18.0 * luma;
-    let base_g = 14.0 + 18.0 * luma;
-    let base_b = 26.0 + 20.0 * luma;
+    // Anchor on crystal smoked glass and bounce 28% of the live wallpaper/window color through it.
+    let base_r = 12.0 + 36.0 * luma;
+    let base_g = 16.0 + 38.0 * luma;
+    let base_b = 26.0 + 44.0 * luma;
 
-    let r = (base_r * 0.86 + avg_r * 0.14).round().clamp(8.0, 64.0) as u8;
-    let g = (base_g * 0.86 + avg_g * 0.14).round().clamp(10.0, 68.0) as u8;
-    let b = (base_b * 0.86 + avg_b * 0.14).round().clamp(18.0, 84.0) as u8;
-    let a = (204.0 + 30.0 * luma).round().clamp(198.0, 236.0) as u8;
+    let r = (base_r * 0.72 + avg_r * 0.28).round().clamp(10.0, 128.0) as u8;
+    let g = (base_g * 0.72 + avg_g * 0.28).round().clamp(12.0, 132.0) as u8;
+    let b = (base_b * 0.72 + avg_b * 0.28).round().clamp(18.0, 148.0) as u8;
+    // Truly translucent frosting alpha so backgrounds visibly breathe through the liquid glass.
+    let a = (102.0 + 38.0 * luma).round().clamp(98.0, 142.0) as u8;
 
     [r, g, b, a]
+}
+
+/// Smoothly interpolate between two adaptive glass tint values (`t ∈ 0.0..=1.0`).
+#[inline]
+pub fn lerp_tint(current: [u8; 4], target: [u8; 4], t: f32) -> [u8; 4] {
+    let k = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| -> u8 {
+        (a as f32 + (b as f32 - a as f32) * k)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [
+        mix(current[0], target[0]),
+        mix(current[1], target[1]),
+        mix(current[2], target[2]),
+        mix(current[3], target[3]),
+    ]
+}
+
+/// Sample the desktop region behind `(x, y, w, h)` (plus an 8px outer perimeter ring) on Windows
+/// using a fast `48×48` `StretchBlt` capture to drive live adaptive Liquid Glass color shifts.
+///
+/// Aether's own windows carry `WDA_EXCLUDEFROMCAPTURE`, so this naturally reads the underlying
+/// wallpaper or app window rather than self-feedbacking.
+#[cfg(windows)]
+pub fn sample_screen_rect_glass(x: i32, y: i32, w: i32, h: i32) -> Option<[u8; 4]> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+        SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        COLORONCOLOR, DIB_RGB_COLORS, SRCCOPY,
+    };
+
+    const SAMPLE_DIM: i32 = 48;
+    let src_x = x;
+    let src_y = y;
+    let src_w = w.max(1);
+    let src_h = h.max(1);
+
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(HWND::default(), screen_dc);
+            return None;
+        }
+
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SAMPLE_DIM,
+            biHeight: -SAMPLE_DIM,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: (SAMPLE_DIM * SAMPLE_DIM * 4) as u32,
+            ..Default::default()
+        };
+
+        let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+        let hbmp = match CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            HANDLE::default(),
+            0,
+        ) {
+            Ok(b) if !bits_ptr.is_null() => b,
+            Ok(b) => {
+                let _ = DeleteObject(b);
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(HWND::default(), screen_dc);
+                return None;
+            }
+            Err(_) => {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(HWND::default(), screen_dc);
+                return None;
+            }
+        };
+
+        let old_obj = SelectObject(mem_dc, hbmp);
+        let _ = SetStretchBltMode(mem_dc, COLORONCOLOR);
+        let ok = StretchBlt(
+            mem_dc,
+            0,
+            0,
+            SAMPLE_DIM,
+            SAMPLE_DIM,
+            screen_dc,
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            SRCCOPY,
+        )
+        .as_bool();
+
+        let result = if ok {
+            let len = (SAMPLE_DIM * SAMPLE_DIM * 4) as usize;
+            let bgra = std::slice::from_raw_parts(bits_ptr as *const u8, len);
+            let mut rgba = vec![0u8; len];
+            copy_rgba_to_bgra(bgra, &mut rgba);
+            Some(sample_background_tint(&rgba))
+        } else {
+            None
+        };
+
+        if !old_obj.is_invalid() {
+            let _ = SelectObject(mem_dc, old_obj);
+        }
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+        ReleaseDC(HWND::default(), screen_dc);
+        result
+    }
+}
+
+/// Non-Windows fallback returning `None` (callers retain the current adaptive tint).
+#[cfg(not(windows))]
+pub fn sample_screen_rect_glass(_x: i32, _y: i32, _w: i32, _h: i32) -> Option<[u8; 4]> {
+    None
+}
+
+/// Paint a genuinely translucent, curved Apple/Skydive-grade Liquid Glass panel inside `pixmap`,
+/// leaving a transparent `pad`-pixel perimeter so outer corners stay strictly `alpha == 0`
+/// (zero rectangular DWM border bleed) while housing a soft multi-ring drop shadow.
+pub(crate) fn draw_translucent_liquid_glass(
+    pixmap: &mut Pixmap,
+    pad: f32,
+    radius: f32,
+    tint: [u8; 4],
+    hover_pos: Option<(f32, f32)>,
+) {
+    let style = LiquidGlassStyle {
+        tint,
+        hover_pos,
+        ..LiquidGlassStyle::default()
+    };
+    draw_translucent_liquid_glass_styled(pixmap, pad, radius, &style);
+}
+
+/// Paint a translucent adaptive Liquid Glass surface with explicit optical style settings.
+pub(crate) fn draw_translucent_liquid_glass_styled(
+    pixmap: &mut Pixmap,
+    pad: f32,
+    radius: f32,
+    style: &LiquidGlassStyle,
+) {
+    let pw = pixmap.width() as f32;
+    let ph = pixmap.height() as f32;
+    let p = pad.max(0.0);
+    let x = p;
+    let y = p;
+    let w = (pw - p * 2.0).max(2.0);
+    let h = (ph - p * 2.0).max(2.0);
+    let r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
+
+    let Some(body_path) = rounded_rect_path(x, y, w, h, r) else {
+        return;
+    };
+
+    // Build inner mask first so drop shadows are clipped strictly outside the translucent body.
+    let inner_mask = Mask::new(pixmap.width(), pixmap.height()).map(|mut mask| {
+        mask.fill_path(&body_path, FillRule::Winding, true, Transform::identity());
+        mask
+    });
+
+    // 1. Soft multi-ring drop shadow nested inside the transparent outer margin and masked outside body_path
+    if p >= 2.0 && style.shadow_alpha > 0.005 {
+        let outer_mask = inner_mask.as_ref().and_then(|inn| {
+            let mut out = Mask::new(pixmap.width(), pixmap.height())?;
+            for (o, &i) in out.data_mut().iter_mut().zip(inn.data().iter()) {
+                *o = 255 - i;
+            }
+            Some(out)
+        });
+        for (spread, y_off, alpha_f) in [
+            ((p - 1.5).min(5.5), 2.5, 0.08 * style.shadow_alpha / 0.24),
+            ((p - 3.5).min(3.2), 1.8, 0.14 * style.shadow_alpha / 0.24),
+            ((p - 5.2).min(1.4), 1.0, 0.20 * style.shadow_alpha / 0.24),
+        ] {
+            if spread < 0.2 {
+                continue;
+            }
+            if let Some(sh) = rounded_rect_path(
+                x - spread,
+                y - spread * 0.55 + y_off,
+                w + spread * 2.0,
+                h + spread * 1.4,
+                (r + spread).min((w + spread * 2.0) * 0.5),
+            ) {
+                let mut sp = Paint::default();
+                sp.set_color(Color::from_rgba8(0, 0, 0, (alpha_f.clamp(0.0, 0.45) * 255.0) as u8));
+                sp.anti_alias = true;
+                pixmap.fill_path(
+                    &sh,
+                    &sp,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    outer_mask.as_ref(),
+                );
+            }
+        }
+    }
+
+    // 2. Translucent adaptive Fresnel glass body (top luminous, bottom subtly deeper)
+    let [tr, tg, tb, ta] = style.tint;
+    let base_a = ta.clamp(90, 152);
+    let top_r = tr.saturating_add(24);
+    let top_g = tg.saturating_add(28);
+    let top_b = tb.saturating_add(36);
+    let top_a = base_a.saturating_add(16).min(156);
+    let mid_a = base_a.saturating_sub(14).max(82);
+    let bot_r = tr.saturating_sub(6);
+    let bot_g = tg.saturating_sub(5);
+    let bot_b = tb.saturating_add(4);
+    let bot_a = base_a.saturating_add(8).min(150);
+
+    let mut body_paint = Paint::default();
+    if let Some(grad) = LinearGradient::new(
+        Point::from_xy(x, y),
+        Point::from_xy(x + w * 0.45, y + h),
+        vec![
+            GradientStop::new(0.0, Color::from_rgba8(top_r, top_g, top_b, top_a)),
+            GradientStop::new(0.42, Color::from_rgba8(tr, tg, tb, mid_a)),
+            GradientStop::new(1.0, Color::from_rgba8(bot_r, bot_g, bot_b, bot_a)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        body_paint.shader = grad;
+    } else {
+        body_paint.set_color(Color::from_rgba8(tr, tg, tb, base_a));
+    }
+    body_paint.anti_alias = true;
+    pixmap.fill_path(&body_path, &body_paint, FillRule::Winding, Transform::identity(), None);
+
+    // 3. Soft internal mask for top specular wash & optional liquid hover sheen
+    if let Some(mask) = inner_mask.as_ref() {
+        // Subtle refractive top-left liquid wash
+        if let Some(wash) = LinearGradient::new(
+            Point::from_xy(x, y),
+            Point::from_xy(x + w * 0.65, y + h * 0.55),
+            vec![
+                GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 42)),
+                GradientStop::new(0.35, Color::from_rgba8(224, 242, 254, 16)),
+                GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
+            ],
+            SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let mut wp = Paint::default();
+            wp.shader = wash;
+            wp.anti_alias = true;
+            pixmap.fill_path(&body_path, &wp, FillRule::Winding, Transform::identity(), Some(mask));
+        }
+
+        // Clipped radial cursor-reactive hover sheen
+        if let Some((hx, hy)) = style.hover_pos {
+            let glow_r = (w.max(h) * 0.55).clamp(48.0, 180.0);
+            if let Some(rg) = RadialGradient::new(
+                Point::from_xy(hx, hy),
+                Point::from_xy(hx, hy),
+                glow_r,
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, 48)),
+                    GradientStop::new(0.45, Color::from_rgba8(186, 230, 253, 20)),
+                    GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                let mut hp = Paint::default();
+                hp.shader = rg;
+                hp.anti_alias = true;
+                pixmap.fill_path(&body_path, &hp, FillRule::Winding, Transform::identity(), Some(mask));
+            }
+        }
+    }
+
+    // 4. Outer prismatic specular rim (top-left bright crystal, bottom-right subtle cyan/violet dispersion)
+    let mut outer_rim = Paint::default();
+    if let Some(grad) = LinearGradient::new(
+        Point::from_xy(x, y),
+        Point::from_xy(x + w, y + h),
+        vec![
+            GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, ((0.58 * style.border_alpha / 0.40).clamp(0.0, 0.90) * 255.0) as u8)),
+            GradientStop::new(0.32, Color::from_rgba8(240, 248, 255, ((0.22 * style.border_alpha / 0.40).clamp(0.0, 0.70) * 255.0) as u8)),
+            GradientStop::new(0.68, Color::from_rgba8(125, 211, 252, ((0.20 * style.border_alpha / 0.40).clamp(0.0, 0.65) * 255.0) as u8)),
+            GradientStop::new(1.0, Color::from_rgba8(196, 181, 253, ((0.30 * style.border_alpha / 0.40).clamp(0.0, 0.75) * 255.0) as u8)),
+        ],
+        SpreadMode::Pad,
+        Transform::identity(),
+    ) {
+        outer_rim.shader = grad;
+    } else {
+        outer_rim.set_color(Color::from_rgba8(255, 255, 255, (style.border_alpha.clamp(0.0, 1.0) * 255.0) as u8));
+    }
+    outer_rim.anti_alias = true;
+    pixmap.stroke_path(
+        &body_path,
+        &outer_rim,
+        &Stroke {
+            width: 1.25,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        },
+        Transform::identity(),
+        None,
+    );
+
+    // 5. 1.5px inset liquid counter-rim for physical lens thickness
+    if w > 8.0 && h > 8.0 {
+        if let Some(inner_path) = rounded_rect_path(x + 1.5, y + 1.5, w - 3.0, h - 3.0, (r - 1.5).max(0.0)) {
+            let mut inner_rim = Paint::default();
+            if let Some(igrad) = LinearGradient::new(
+                Point::from_xy(x, y),
+                Point::from_xy(x, y + h),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, ((0.24 * style.caustic_alpha / 0.56).clamp(0.0, 0.60) * 255.0) as u8)),
+                    GradientStop::new(0.5, Color::from_rgba8(255, 255, 255, 10)),
+                    GradientStop::new(1.0, Color::from_rgba8(56, 189, 248, 22)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                inner_rim.shader = igrad;
+            } else {
+                inner_rim.set_color(Color::from_rgba8(255, 255, 255, 32));
+            }
+            inner_rim.anti_alias = true;
+            pixmap.stroke_path(
+                &inner_path,
+                &inner_rim,
+                &Stroke {
+                    width: 1.0,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // 6. Top-left white caustic highlight arc tracing curved liquid top edge
+    if w > r * 2.0 + 6.0 && style.caustic_alpha > 0.01 {
+        let mut pb = PathBuilder::new();
+        pb.move_to(x + r.max(8.0) * 0.72, y + 1.2);
+        pb.line_to(x + w - r.max(8.0) * 0.85, y + 1.2);
+        if let Some(arc) = pb.finish() {
+            let mut cp = Paint::default();
+            if let Some(cgrad) = LinearGradient::new(
+                Point::from_xy(x, y),
+                Point::from_xy(x + w, y),
+                vec![
+                    GradientStop::new(0.0, Color::from_rgba8(255, 255, 255, (style.caustic_alpha * 0.90 * 255.0) as u8)),
+                    GradientStop::new(0.55, Color::from_rgba8(255, 255, 255, (style.caustic_alpha * 0.36 * 255.0) as u8)),
+                    GradientStop::new(1.0, Color::from_rgba8(255, 255, 255, 0)),
+                ],
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                cp.shader = cgrad;
+            } else {
+                cp.set_color(Color::from_rgba8(255, 255, 255, 96));
+            }
+            cp.anti_alias = true;
+            pixmap.stroke_path(
+                &arc,
+                &cp,
+                &Stroke {
+                    width: 1.1,
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                },
+                Transform::identity(),
+                None,
+            );
+        }
+    }
 }
 
 /// Draw a sleek diagonal specular glass shimmer band sweeping across a rounded rectangle.
@@ -261,30 +676,47 @@ fn draw_obsidian_glass_pill(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32,
         return;
     }
 
-    // Soft ambient shadow under pill
+    let Some(body_path) = rounded_rect_path(x, y, w, h, radius) else {
+        return;
+    };
+
+    // Soft ambient shadow strictly outside pill body so translucent interior stays clean
     if let Some(shadow_path) = rounded_rect_path(x, y + 2.0, w, h, radius) {
+        let outer_mask = Mask::new(pixmap.width(), pixmap.height()).map(|mut m| {
+            m.fill_path(&body_path, FillRule::Winding, true, Transform::identity());
+            for px in m.data_mut() {
+                *px = 255 - *px;
+            }
+            m
+        });
         let mut sp = Paint::default();
         sp.set_color(Color::from_rgba8(0, 0, 0, (92.0 * a) as u8));
         sp.anti_alias = true;
-        pixmap.fill_path(&shadow_path, &sp, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &shadow_path,
+            &sp,
+            FillRule::Winding,
+            Transform::identity(),
+            outer_mask.as_ref(),
+        );
     }
 
-    // Frosted dark obsidian capsule body: rgba(14, 16, 22, 215)
-    if let Some(body_path) = rounded_rect_path(x, y, w, h, radius) {
+    // Translucent frosted liquid-glass capsule body: rgba(16, 20, 32, 118..136)
+    {
         let mut fill = Paint::default();
         if let Some(grad) = LinearGradient::new(
             Point::from_xy(x, y),
             Point::from_xy(x, y + h),
             vec![
-                GradientStop::new(0.0, Color::from_rgba8(20, 24, 34, (224.0 * a) as u8)),
-                GradientStop::new(1.0, Color::from_rgba8(14, 16, 22, (215.0 * a) as u8)),
+                GradientStop::new(0.0, Color::from_rgba8(24, 30, 44, (136.0 * a) as u8)),
+                GradientStop::new(1.0, Color::from_rgba8(14, 18, 28, (118.0 * a) as u8)),
             ],
             SpreadMode::Pad,
             Transform::identity(),
         ) {
             fill.shader = grad;
         } else {
-            fill.set_color(Color::from_rgba8(14, 16, 22, (215.0 * a) as u8));
+            fill.set_color(Color::from_rgba8(16, 20, 32, (124.0 * a) as u8));
         }
         fill.anti_alias = true;
         pixmap.fill_path(&body_path, &fill, FillRule::Winding, Transform::identity(), None);
@@ -861,7 +1293,7 @@ fn render_top_center_pill(pixmap: &mut Pixmap, active_count: usize, accent_rgba:
     let ph = (th + 10.0).max(23.0);
 
     let px = ((pixmap.width() as f32) - pw) * 0.5;
-    let py = 14.0_f32;
+    let py = (pixmap.height() as f32 - ph - 22.0).max(14.0);
 
     draw_obsidian_glass_pill(pixmap, px, py, pw, ph, 0.96);
 
@@ -1545,9 +1977,9 @@ mod tests {
             "Expected trails, cursors, pills, shockwave, and annotation pixels; got {active_pixels}"
         );
 
-        // Recall all cursors to dock -> after 0.12s return arc, overlay MUST immediately auto-hide!
+        // Recall all cursors to dock -> after 0.22s return arc, overlay MUST immediately auto-hide!
         engine.recall_all_to_dock();
-        for _ in 0..24 {
+        for _ in 0..30 {
             frame = engine.tick(FRAME_DT_120HZ);
             overlay.present_frame(&frame);
         }
@@ -1581,20 +2013,48 @@ mod tests {
     fn sample_background_tint_adapts_between_dark_and_bright_surfaces() {
         let dark_bg = vec![10u8, 12, 24, 255].repeat(64);
         let bright_bg = vec![240u8, 244, 250, 255].repeat(64);
+        let blue_bg = vec![12u8, 60, 235, 255].repeat(64);
+        let warm_bg = vec![235u8, 80, 28, 255].repeat(64);
 
         let dark_tint = sample_background_tint(&dark_bg);
         let bright_tint = sample_background_tint(&bright_bg);
+        let blue_tint = sample_background_tint(&blue_bg);
+        let warm_tint = sample_background_tint(&warm_bg);
 
         assert!(
             bright_tint[3] > dark_tint[3],
             "Bright backgrounds should increase frosting alpha for readability ({bright_tint:?} vs {dark_tint:?})"
         );
+        // Truly translucent glass alpha range
+        for tint in [dark_tint, bright_tint, blue_tint, warm_tint] {
+            assert!(
+                tint[3] >= 96 && tint[3] <= 145,
+                "Expected translucent glass alpha 96..=145, got {tint:?}"
+            );
+        }
         assert!(bright_tint[0] > dark_tint[0]);
         assert!(bright_tint[2] > dark_tint[2]);
+        // Environmental hue adaptation: blue wallpaper pulls B > R; warm wallpaper pulls R > B
+        assert!(blue_tint[2] > blue_tint[0] + 30, "Expected blue hue bounce: {blue_tint:?}");
+        assert!(warm_tint[0] > warm_tint[2] + 20, "Expected warm hue bounce: {warm_tint:?}");
+
+        let mid = lerp_tint(dark_tint, bright_tint, 0.5);
+        assert!(mid[3] >= dark_tint[3] && mid[3] <= bright_tint[3]);
 
         // Empty slice falls back safely without panicking
         let fallback = sample_background_tint(&[]);
         assert_eq!(fallback.len(), 4);
+        assert!(fallback[3] >= 96 && fallback[3] <= 145);
+
+        // Transparent outer corners guarantee zero rectangular DWM border bleed
+        let mut pm = Pixmap::new(160, 90).unwrap();
+        draw_translucent_liquid_glass(&mut pm, GLASS_PAD, 28.0, blue_tint, Some((60.0, 30.0)));
+        assert_eq!(pm.pixel(0, 0).unwrap().alpha(), 0);
+        assert_eq!(pm.pixel(159, 0).unwrap().alpha(), 0);
+        assert_eq!(pm.pixel(0, 89).unwrap().alpha(), 0);
+        assert_eq!(pm.pixel(159, 89).unwrap().alpha(), 0);
+        let center_a = pm.pixel(80, 45).unwrap().alpha();
+        assert!(center_a >= 80 && center_a <= 175, "Expected translucent center, got {center_a}");
     }
 
     #[test]

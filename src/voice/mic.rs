@@ -207,7 +207,7 @@ mod win_mic {
                 return Err(format!("waveInOpen failed with MMRESULT={mm}"));
             }
 
-            let mut headers = Vec::with_capacity(BUFFER_COUNT);
+            let mut headers = Vec::<Box<WAVEHDR>>::with_capacity(BUFFER_COUNT);
             let mut buffers = Vec::with_capacity(BUFFER_COUNT);
 
             for _ in 0..BUFFER_COUNT {
@@ -229,6 +229,13 @@ mod win_mic {
                 if prep != MMSYSERR_NOERROR {
                     unsafe {
                         let _ = waveInReset(hwi);
+                        for prev in &mut headers {
+                            let _ = waveInUnprepareHeader(
+                                hwi,
+                                &mut **prev as *mut WAVEHDR,
+                                size_of::<WAVEHDR>() as u32,
+                            );
+                        }
                         let _ = waveInClose(hwi);
                         let _ = CloseHandle(event);
                     }
@@ -240,12 +247,19 @@ mod win_mic {
                 };
                 if add != MMSYSERR_NOERROR {
                     unsafe {
+                        let _ = waveInReset(hwi);
                         let _ = waveInUnprepareHeader(
                             hwi,
                             &mut *hdr as *mut WAVEHDR,
                             size_of::<WAVEHDR>() as u32,
                         );
-                        let _ = waveInReset(hwi);
+                        for prev in &mut headers {
+                            let _ = waveInUnprepareHeader(
+                                hwi,
+                                &mut **prev as *mut WAVEHDR,
+                                size_of::<WAVEHDR>() as u32,
+                            );
+                        }
                         let _ = waveInClose(hwi);
                         let _ = CloseHandle(event);
                     }

@@ -238,7 +238,7 @@ impl DesktopObserver {
     /// Hit-test the cached non-password actionable UIA controls near `(norm_x, norm_y)`
     /// and invoke the closest match directly without stealing the OS mouse cursor.
     ///
-    /// Ideal for zero-contention parallel actuation in `Burst` and `Team` modes.
+    /// Ideal for zero-contention parallel actuation in `Burst` mode.
     pub fn try_uia_invoke_at_norm(&self, norm_x: u16, norm_y: u16) -> Result<bool, String> {
         let candidate_id = {
             let guard = self.cached_targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -857,6 +857,7 @@ mod win_uia {
         out
     }
 
+    #[allow(non_upper_case_globals)]
     fn control_type_info(ct: UIA_CONTROLTYPE_ID) -> (&'static str, bool) {
         match ct {
             UIA_ButtonControlTypeId => ("Button", true),
@@ -1017,6 +1018,7 @@ mod win_uia {
                                     let is_password =
                                         el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
 
+                                    #[allow(non_upper_case_globals)]
                                     let value = if !is_password
                                         && matches!(
                                             ct,
@@ -1168,6 +1170,7 @@ mod win_uia {
                     if let Ok(unk) = el.GetCurrentPattern(UIA_ExpandCollapsePatternId) {
                         if let Ok(pat) = unk.cast::<IUIAutomationExpandCollapsePattern>() {
                             let state = pat.CurrentExpandCollapseState();
+                            #[allow(non_upper_case_globals)]
                             let res = if matches!(state, Ok(ExpandCollapseState_Expanded)) {
                                 pat.Collapse()
                             } else {

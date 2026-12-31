@@ -566,6 +566,8 @@ mod win_hooks {
     use std::sync::atomic::Ordering;
     use std::sync::{mpsc, Arc, Mutex, OnceLock, Weak};
     use std::thread;
+    use std::time::Duration;
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_NOREMOVE};
 
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -691,12 +693,18 @@ mod win_hooks {
             *guard = notify_handle;
         }
 
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let ks_hook = Arc::clone(ks);
         let handle = thread::Builder::new()
             .name("aether-win32-hooks".to_string())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
                 ks_hook.hook_thread_id.store(tid, Ordering::Release);
+
+                // Force message queue creation before signaling readiness so PostThreadMessageW succeeds.
+                let mut init_msg = MSG::default();
+                let _ = PeekMessageW(&mut init_msg, HWND::default(), 0, 0, PM_NOREMOVE);
+                let _ = ready_tx.send(());
 
                 let hinst = GetModuleHandleW(None)
                     .map(|m| HINSTANCE(m.0))
@@ -753,6 +761,7 @@ mod win_hooks {
 
         match handle {
             Ok(h) => {
+                let _ = ready_rx.recv_timeout(Duration::from_millis(500));
                 let mut guard = ks.hook_thread.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(h);
             }

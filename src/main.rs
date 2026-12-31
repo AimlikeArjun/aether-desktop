@@ -1,18 +1,18 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! Aether v4.0 — Antigravity-Powered 120fps Liquid Glass Multi-Cursor Engine for Windows 11.
+//! Aether v5.0 — Antigravity-Powered Translucent Liquid Glass Skydive & Burst Engine for Windows 11.
 //!
 //! Single standalone native Rust binary (`Aether.exe`) supporting:
-//! - Default (no args / double-click / `--daemon`): Single-instance 120fps Obsidian Liquid Glass
-//!   right-side cursor dock + movable Prompt Bar + Quick Tasks Drawer + live Voice (`Ctrl+Space` PTT) +
-//!   click-through multi-cursor overlay + `<1ms` `Esc × 2` kill hook + loopback HTTP/1.1 IPC &
-//!   Streamable HTTP MCP server (`http://127.0.0.1:47821`).
-//! - `--mcp`: 100% spec-compliant Stdio JSON-RPC 2.0 MCP server for Antigravity IDE (auto-wakes
-//!   the GUI daemon silently if not already running).
+//! - Default (no args / double-click / `--daemon`): Single-instance Liquid Glass right-side capsule +
+//!   Main Menu (Live Voice Call toggle, Connect Antigravity, More, Skydive | Burst, Quit) +
+//!   hands-free Live Voice (starts **OFF** on boot) + click-through overlay + `<1ms` `Esc × 2` kill hook +
+//!   loopback HTTP/1.1 IPC & Streamable HTTP MCP server (`http://127.0.0.1:47821`).
+//! - `--mcp`: Spec-compliant Stdio JSON-RPC 2.0 MCP server for Antigravity IDE (never respawns
+//!   the GUI daemon when closed unless `auto_wake_daemon` is explicitly enabled in config).
 //! - `--connect-antigravity` (alias `--install-skill`): 1-click Antigravity `mcp_config.json`
 //!   registration + embedded `aether-desktop/SKILL.md` installation.
 //! - `--install-fl-bridge`: 1-click embedded FL Studio MIDI bridge + Piano Roll script installer.
-//! - `--version`: Prints `Aether 4.0.0`.
+//! - `--version`: Prints `Aether 5.0.0`.
 
 pub mod config;
 pub mod fl_studio;
@@ -33,7 +33,7 @@ pub use platform as win_input;
 use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -62,15 +62,51 @@ fn init_tracing() {
 
 fn print_usage() {
     println!(
-        "Aether {AETHER_VERSION} — 120fps Liquid Glass Multi-Cursor Engine for Windows 11\n\
+        "Aether {AETHER_VERSION} — Translucent Liquid Glass Skydive Engine for Windows 11\n\
          \n\
          USAGE:\n\
-         \x20 Aether.exe                         Launch native Liquid Glass Dock & Daemon (single-instance)\n\
+         \x20 Aether.exe                         Launch Liquid Glass Dock & Daemon (single-instance)\n\
          \x20 Aether.exe --mcp                   Run Stdio JSON-RPC 2.0 MCP Server for Antigravity\n\
          \x20 Aether.exe --connect-antigravity   Register Aether MCP + SKILL.md in Antigravity\n\
          \x20 Aether.exe --install-fl-bridge     Install embedded FL Studio Bridge & Piano Roll scripts\n\
          \x20 Aether.exe --version               Print version string\n"
     );
+}
+
+#[cfg(windows)]
+struct SingleInstanceMutex {
+    handle: windows::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl SingleInstanceMutex {
+    fn acquire(name: &str) -> Result<Option<Self>, String> {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = CreateMutexW(None, false, PCWSTR(wide.as_ptr()))
+                .map_err(|e| format!("CreateMutexW failed: {e}"))?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+                return Ok(None);
+            }
+            Ok(Some(Self { handle }))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceMutex {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_invalid() {
+                let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+            }
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -150,6 +186,26 @@ fn run_gui_daemon_mode() -> ExitCode {
     // Enable Per-Monitor-V2 DPI awareness before querying monitor metrics or creating Win32 HWNDs.
     PhysicalInputArbiter::init_dpi_awareness();
 
+    #[cfg(windows)]
+    let _instance_guard = match SingleInstanceMutex::acquire("Local\\AetherDesktopGuiMutex_v5") {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            if let Ok(rt) = build_tokio_runtime() {
+                let _ = rt.block_on(ipc::ipc_client_toggle_popover());
+            }
+            tracing::info!("Aether already running; toggled Main Menu and exiting.");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            tracing::warn!("Single-instance mutex check skipped: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Ensure Aether never auto-starts on Windows boot and heal moved exe paths if already connected.
+    let _ = installer::ensure_no_windows_autostart();
+    let _ = installer::auto_heal_antigravity_if_registered();
+
     let rt = match build_tokio_runtime() {
         Ok(rt) => rt,
         Err(err) => {
@@ -158,8 +214,7 @@ fn run_gui_daemon_mode() -> ExitCode {
         }
     };
 
-    // Single-instance check: if an Aether daemon is already listening on 127.0.0.1:47821,
-    // toggle its right-side Liquid Glass status popover and exit cleanly!
+    // Secondary loopback IPC single-instance check (cross-platform + handles legacy instance).
     let already_running = rt.block_on(async {
         if ipc::ipc_client_health().await.is_ok() {
             let _ = ipc::ipc_client_toggle_popover().await;
@@ -169,7 +224,7 @@ fn run_gui_daemon_mode() -> ExitCode {
         }
     });
     if already_running {
-        tracing::info!("Aether daemon already running; toggled status popover and exiting.");
+        tracing::info!("Aether daemon already running; toggled Main Menu and exiting.");
         return ExitCode::SUCCESS;
     }
 
@@ -185,10 +240,14 @@ fn run_gui_daemon_mode() -> ExitCode {
 
     let (screen_w, screen_h, _dpi) = arbiter.screen_metrics();
     let physics = PhysicsEngine::shared_with_mode(screen_w, screen_h, config.mode());
+    {
+        let mut eng = physics.lock().unwrap_or_else(|e| e.into_inner());
+        eng.set_pace(config.pace());
+    }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-    // Spawn the native Win32 120fps Liquid Glass Dock + Popover + Drawer + Prompt Bar + Overlay + Tray.
+    // Spawn the native Win32 Liquid Glass Dock + Main Menu + More Drawer + Voice Pill + Overlay + Tray.
     let quit_tx = shutdown_tx.clone();
     let on_quit: Arc<dyn Fn() + Send + Sync + 'static> = Arc::new(move || {
         let _ = quit_tx.send(true);
@@ -196,6 +255,12 @@ fn run_gui_daemon_mode() -> ExitCode {
     let glass = GlassEngineHandle::spawn(Arc::clone(&physics), Arc::clone(&kill_switch), on_quit);
     glass.attach_config(config.clone());
     glass.set_mode_visual(config.mode());
+    glass.set_pace_visual(config.pace());
+
+    // Open Main Menu on launch when Antigravity isn't connected yet for smooth 1-click onboarding.
+    if !installer::is_antigravity_connected() {
+        glass.show_popover_initial();
+    }
 
     // Late-bound Arc<AppState> slot so VoiceEngine & UI callbacks dispatch straight into `ipc::dispatch_ipc_command`.
     let state_slot: Arc<Mutex<Option<Arc<AppState>>>> = Arc::new(Mutex::new(None));
@@ -217,6 +282,13 @@ fn run_gui_daemon_mode() -> ExitCode {
             }
         });
     let voice = VoiceEngine::new(config.clone(), Arc::clone(&physics), on_voice_transcript);
+    {
+        let cb_glass = glass.clone();
+        voice.set_state_callback(Arc::new(move |st| {
+            cb_glass.set_voice_state(st);
+            cb_glass.wake();
+        }));
+    }
 
     let state = Arc::new(AppState {
         started_at: Instant::now(),
@@ -225,6 +297,7 @@ fn run_gui_daemon_mode() -> ExitCode {
         voice: voice.clone(),
         pending_prompts: Arc::new(Mutex::new(VecDeque::new())),
         cached_uia: Arc::new(Mutex::new(Vec::new())),
+        cached_uia_meta: Arc::new(Mutex::new(None)),
         physics: Arc::clone(&physics),
         memory,
         kill_switch: Arc::clone(&kill_switch),
@@ -239,7 +312,7 @@ fn run_gui_daemon_mode() -> ExitCode {
         *slot = Some(Arc::clone(&state));
     }
 
-    // Wire Dock, Popover, Left Quick Tasks Drawer, and Movable Prompt Bar commands straight to IPC dispatcher.
+    // Wire all UI commands asynchronously so the Win32 UI thread NEVER blocks on disk/installer I/O.
     {
         let ui_rt = rt.handle().clone();
         let ui_state = Arc::clone(&state);
@@ -251,15 +324,32 @@ fn run_gui_daemon_mode() -> ExitCode {
                         let _ = ipc::dispatch_ipc_command(&st, IpcCommand::SetMode { mode }).await;
                     });
                 }
+                UiCommand::SetPace(pace) => {
+                    ui_rt.spawn(async move {
+                        let _ = ipc::dispatch_ipc_command(&st, IpcCommand::SetPace { pace }).await;
+                    });
+                }
                 UiCommand::SubmitPrompt(req) => {
                     ui_rt.spawn(async move {
                         let _ =
                             ipc::dispatch_ipc_command(&st, IpcCommand::SubmitPrompt(req)).await;
                     });
                 }
-                UiCommand::TogglePromptBar => {
+                UiCommand::ToggleVoiceCall => {
                     ui_rt.spawn(async move {
-                        let _ = ipc::dispatch_ipc_command(&st, IpcCommand::TogglePromptBar).await;
+                        let _ = ipc::dispatch_ipc_command(&st, IpcCommand::ToggleVoiceCall).await;
+                    });
+                }
+                UiCommand::SetVoiceCall(active) => {
+                    ui_rt.spawn(async move {
+                        let _ =
+                            ipc::dispatch_ipc_command(&st, IpcCommand::SetVoiceCall { active })
+                                .await;
+                    });
+                }
+                UiCommand::ToggleVoiceMute => {
+                    ui_rt.spawn(async move {
+                        let _ = ipc::dispatch_ipc_command(&st, IpcCommand::ToggleVoiceMute).await;
                     });
                 }
                 UiCommand::ToggleDrawer => {
@@ -289,14 +379,34 @@ fn run_gui_daemon_mode() -> ExitCode {
                     st.emergency_stop("ui_stop");
                 }
                 UiCommand::ConnectAntigravity => {
-                    if let Err(err) = installer::connect_antigravity(None) {
-                        tracing::warn!("Connect Antigravity failed: {err}");
-                    }
+                    let g = st.glass.clone();
+                    ui_rt.spawn_blocking(move || match installer::connect_antigravity(None) {
+                        Ok(_) => g.set_status_toast("Antigravity Ready", 3000),
+                        Err(err) => {
+                            tracing::warn!("Connect Antigravity failed: {err}");
+                            g.set_status_toast("Connect Failed", 3000);
+                        }
+                    });
                 }
                 UiCommand::InstallFlBridge => {
-                    if let Err(err) = fl_studio::install_fl_scripts(None) {
-                        tracing::warn!("Install FL Bridge failed: {err}");
-                    }
+                    let g = st.glass.clone();
+                    ui_rt.spawn_blocking(move || match fl_studio::install_fl_scripts(None) {
+                        Ok(_) => g.set_status_toast("FL Bridge Ready", 3000),
+                        Err(err) => {
+                            tracing::warn!("Install FL Bridge failed: {err}");
+                            g.set_status_toast("FL Not Found", 3000);
+                        }
+                    });
+                }
+                UiCommand::CreateDesktopShortcut => {
+                    let g = st.glass.clone();
+                    ui_rt.spawn_blocking(move || match installer::create_desktop_shortcut() {
+                        Ok(_) => g.set_status_toast("Shortcut Created", 3000),
+                        Err(err) => {
+                            tracing::warn!("Create desktop shortcut failed: {err}");
+                            g.set_status_toast("Shortcut Failed", 3000);
+                        }
+                    });
                 }
                 UiCommand::Quit => {
                     st.request_shutdown();
@@ -305,7 +415,7 @@ fn run_gui_daemon_mode() -> ExitCode {
         }));
     }
 
-    // Wire Push-to-Talk hotkey (default `Ctrl+Space`) to VoiceEngine + Prompt Bar visual ring state.
+    // Wire Push-to-Talk hotkey (default `Ctrl+Space`) to VoiceEngine + Voice Pill visual state.
     kill_switch.set_ptt_hotkey(&config.ptt_hotkey());
     {
         let press_voice = voice.clone();
@@ -345,7 +455,7 @@ fn run_gui_daemon_mode() -> ExitCode {
     }
     kill_switch.start_global_hook();
 
-    // Listen for Ctrl+C / SIGINT for clean CLI/dev shutdown alongside tray `Quit Aether`.
+    // Listen for Ctrl+C / SIGINT for clean CLI/dev shutdown alongside tray/menu `Quit`.
     let sig_tx = shutdown_tx.clone();
     rt.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -355,7 +465,15 @@ fn run_gui_daemon_mode() -> ExitCode {
 
     let server_res = rt.block_on(ipc::run_http_server(Arc::clone(&state), shutdown_rx));
 
-    // Clean teardown: stop voice, unhook WH_KEYBOARD_LL / WH_MOUSE_LL, destroy overlay/dock/tray HWNDs.
+    // Detached 600ms failsafe watchdog ensures exiting from Task Manager / Tray / Menu NEVER hangs.
+    let _ = std::thread::Builder::new()
+        .name("aether-exit-watchdog".to_string())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_millis(600));
+            std::process::exit(0);
+        });
+
+    // Deterministic teardown: stop voice & mic, unhook LL hooks, destroy HWNDs & tray icon.
     voice.shutdown();
     kill_switch.shutdown();
     glass.shutdown();

@@ -1,17 +1,15 @@
-//! 120fps Higgsfield & Skydive-grade multi-cursor choreography & Liquid Glass physics engine.
+//! 120fps OpenAI Skydive-grade multi-cursor choreography & Liquid Glass physics engine.
 //!
-//! Engineered for zero-allocation 120Hz frame stepping and instant idle sleep across v4.0's 3 modes:
-//! - **`OperatingMode::Skydive` (Default — 1 Ultra-Fast Cursor)**: Crisp `0.075s` (`75ms`)
-//!   Freefall-inspired upward-arc Bézier launch with overlapping actuation (`>= 58%` progress),
-//!   `omega = 74.0` critically damped spring, and `0.095s` (`95ms`) dock return.
-//! - **`OperatingMode::Burst` (`2..=8` Parallel Cursors)**: Ultra-rapid `0.065s` (`65ms`)
-//!   staggered multi-cursor launches (`10ms` ripple per slot) with `omega = 72.0`.
-//! - **`OperatingMode::Team` (`2..=6` Specialist Cursors)**: Clean `0.110s` (`110ms`)
-//!   role-differentiated flight corridors (`Navigator`, `Specialist`, `Worker`, `Auditor`).
+//! Engineered for zero-allocation 120Hz frame stepping and instant idle sleep across v5.0's 2 modes:
+//! - **`OperatingMode::Skydive` (Default — 1 Watchable Cursor)**: Distance-adaptive `0.19s..0.35s`
+//!   (`PaceMode::Fast` default) smooth S-curve Bézier glide (`smooth_skydive_curve`), landing cleanly
+//!   before clicking (`100%` arrival), `omega = 28.0` critically damped spring, and `0.22s` dock return.
+//! - **`OperatingMode::Burst` (`2..=8` Parallel Cursors)**: Staggered rapid-fire multi-cursor
+//!   launches (`18ms` ripple per slot) with distance-adaptive arcs (`0.84x` duration).
 //! - **Live Voice & Thinking Cues**: `listening_rms` (`0.0..=1.0`) for concentric mic-level glass
 //!   rings and `thinking_shimmer` (`1.10s` diagonal shimmer sweep) while planning.
 //! - **Silky Tapered Motion Trail**: Fixed 14-point ring buffer with smooth alpha & width decay.
-//! - **Dual-Ring Liquid Click Shockwave**: Crisp `180ms` dual-wave pulse + pointer micro-compress.
+//! - **Dual-Ring Liquid Click Shockwave**: Crisp `240ms` dual-wave pulse + pointer micro-compress.
 //! - **Instant Idle Sleep (`has_active_motion()`)**: Signals the Win32 fullscreen overlay to call
 //!   `SW_HIDE` immediately when idle (`0%` CPU, `100%` native click/scroll pass-through).
 
@@ -33,7 +31,7 @@ pub const FRAME_DT_120HZ: f32 = 1.0 / 120.0;
 pub const TRAIL_CAPACITY: usize = 14;
 
 /// Maximum lifetime (seconds) of a trail point before fading completely when stationary.
-pub const TRAIL_MAX_AGE_S: f32 = 0.140;
+pub const TRAIL_MAX_AGE_S: f32 = 0.180;
 
 /// Minimum Euclidean displacement (px) required to push a new sample into the trail ring.
 pub const TRAIL_MIN_SAMPLE_DIST_PX: f32 = 1.75;
@@ -44,51 +42,73 @@ pub const TRAIL_HEAD_WIDTH_PX: f32 = 5.6;
 /// Tail stroke width (px) at the oldest tip of the tapered glowing trail.
 pub const TRAIL_TAIL_WIDTH_PX: f32 = 0.75;
 
-/// Duration (`180ms`) of the dual-ring liquid click shockwave.
-pub const CLICK_SHOCKWAVE_DURATION_S: f32 = 0.180;
+/// Duration (`240ms`) of the dual-ring liquid click shockwave.
+pub const CLICK_SHOCKWAVE_DURATION_S: f32 = 0.240;
 
-/// Duration (`130ms`) of the tactile pointer click squish & rebound.
-pub const CLICK_PULSE_DURATION_S: f32 = 0.130;
+/// Duration (`160ms`) of the tactile pointer click squish & rebound.
+pub const CLICK_PULSE_DURATION_S: f32 = 0.160;
 
-/// Default v3.0 duration (`0.12s`) of the rapid return-to-dock cubic Bézier arc.
-pub const RETURN_ARC_DURATION_S: f32 = 0.120;
+/// Default duration (`0.22s`) of the smooth return-to-dock cubic Bézier arc.
+pub const RETURN_ARC_DURATION_S: f32 = 0.220;
 
-/// Duration (`240ms`) of the dock slot glass landing shimmer after a cursor docks.
-pub const DOCK_SHIMMER_DURATION_S: f32 = 0.240;
+/// Duration (`260ms`) of the dock slot glass landing shimmer after a cursor docks.
+pub const DOCK_SHIMMER_DURATION_S: f32 = 0.260;
 
 /// Maximum subtle velocity-driven banking angle in degrees.
-pub const MAX_VELOCITY_TILT_DEG: f32 = 14.5;
+pub const MAX_VELOCITY_TILT_DEG: f32 = 13.5;
 
-/// `Skydive` 1-cursor upward-arc Bézier launch duration (`75ms`).
-pub const SKYDIVE_LAUNCH_DURATION_S: f32 = 0.075;
+/// Default `Skydive` 1-cursor base launch duration (`240ms`).
+pub const SKYDIVE_LAUNCH_DURATION_S: f32 = 0.240;
 
-/// `Skydive` 1-cursor critically damped spring frequency (`74.0 rad/s`).
-pub const SKYDIVE_SPRING_OMEGA: f32 = 74.0;
+/// Default `Skydive` 1-cursor critically damped spring frequency (`28.0 rad/s`).
+pub const SKYDIVE_SPRING_OMEGA: f32 = 28.0;
 
-/// `Skydive` 1-cursor return-to-dock duration (`95ms`).
-pub const SKYDIVE_RETURN_DURATION_S: f32 = 0.095;
+/// Default `Skydive` 1-cursor return-to-dock duration (`220ms`).
+pub const SKYDIVE_RETURN_DURATION_S: f32 = 0.220;
 
-/// Normalized launch fraction (`58%`) at which `Skydive`/`Burst` overlapping actuation fires.
-pub const SKYDIVE_ACTUATION_OVERLAP_RATIO: f32 = 0.58;
+/// Normalized arrival fraction (`100%`) — cursor visibly completes flight before clicking.
+pub const SKYDIVE_ACTUATION_OVERLAP_RATIO: f32 = 1.00;
 
-/// `Burst` multi-cursor ultra-rapid launch duration (`65ms`).
-pub const BURST_LAUNCH_DURATION_S: f32 = 0.065;
+/// `Burst` multi-cursor base launch duration (`200ms`).
+pub const BURST_LAUNCH_DURATION_S: f32 = 0.200;
 
-/// `Burst` per-slot launch ripple stagger (`10ms` per slot).
-pub const BURST_SLOT_STAGGER_S: f32 = 0.010;
-
-/// `Team` coordinated specialist launch duration (`110ms`).
-pub const TEAM_LAUNCH_DURATION_S: f32 = 0.110;
+/// `Burst` per-slot launch ripple stagger (`18ms` per slot).
+pub const BURST_SLOT_STAGGER_S: f32 = 0.018;
 
 /// Freefall-inspired `1.10s` cycle period for the diagonal glass thinking shimmer band.
 pub const THINKING_SHIMMER_PERIOD_S: f32 = 1.100;
 
-/// Alternating perpendicular curvature coefficients so 6 parallel cursors fan cleanly.
+/// Alternating perpendicular curvature coefficients so parallel cursors fan cleanly.
 const LANE_CURVATURES: [f32; MAX_CURSORS] = [0.16, -0.16, 0.22, -0.22, 0.11, -0.11];
 
 // ---------------------------------------------------------------------------
 // Mathematical Curves & Closed-Form Spring Solver
 // ---------------------------------------------------------------------------
+
+/// Human-watchable OpenAI Skydive S-curve easing on `[0.0, 1.0]`.
+///
+/// Blends smoothstep (`3u² - 2u³`, gentle acceleration ramp) with cubic ease-out
+/// (`1 - (1-u)³`, crisp precision deceleration) so the cursor accelerates naturally,
+/// glides clearly across the middle of the screen (~47% at u=0.35, ~84% at u=0.70),
+/// and lands softly on the target with zero teleporting!
+#[inline]
+pub fn smooth_skydive_curve(u: f32) -> f32 {
+    let t = u.clamp(0.0, 1.0);
+    let smoothstep = t * t * (3.0 - 2.0 * t);
+    let inv = 1.0 - t;
+    let ease_out_cubic = 1.0 - inv * inv * inv;
+    0.35 * smoothstep + 0.65 * ease_out_cubic
+}
+
+/// Exact derivative `ds/du` of [`smooth_skydive_curve`] for continuous velocity handoff.
+#[inline]
+fn smooth_skydive_curve_deriv(u: f32) -> f32 {
+    let t = u.clamp(0.0, 1.0);
+    let d_smoothstep = 6.0 * t * (1.0 - t);
+    let inv = 1.0 - t;
+    let d_cubic = 3.0 * inv * inv;
+    0.35 * d_smoothstep + 0.65 * d_cubic
+}
 
 /// Normalized exponential ease-out on `[0.0, 1.0]` (`f(0.0) == 0.0`, `f(1.0) == 1.0`).
 #[inline]
@@ -102,14 +122,6 @@ pub fn ease_out_expo(u: f32) -> f32 {
         let denom = 1.0 - 2.0_f32.powf(-10.0);
         (1.0 - 2.0_f32.powf(-10.0 * t)) / denom
     }
-}
-
-/// Time-derivative `ds/du` of `ease_out_expo(u)` for continuous Bézier velocity handoff.
-#[inline]
-fn ease_out_expo_deriv(u: f32) -> f32 {
-    let t = u.clamp(0.0, 1.0);
-    let denom = 1.0 - 2.0_f32.powf(-10.0);
-    (10.0 * std::f32::consts::LN_2 * 2.0_f32.powf(-10.0 * t)) / denom
 }
 
 /// Fast quartic deceleration ease-out (`1 - (1 - u)^4`) used for crisp dock snap-in.
@@ -335,7 +347,7 @@ enum FlightArc {
 #[derive(Debug, Clone, Copy)]
 struct LaunchProfile {
     mode: Option<OperatingMode>,
-    duration_s: f32,
+    pace: PaceMode,
     stagger_delay_s: f32,
 }
 
@@ -367,9 +379,9 @@ struct CursorSlotPhysics {
     breath_phase: f32,
 
     flight: FlightArc,
-    /// `Some(elapsed_s)` during `130ms` click micro-pulse.
+    /// `Some(elapsed_s)` during `160ms` click micro-pulse.
     click_pulse_elapsed_s: Option<f32>,
-    /// `Some(elapsed_s)` during `240ms` dock glass landing shimmer.
+    /// `Some(elapsed_s)` during `260ms` dock glass landing shimmer.
     shimmer_elapsed_s: Option<f32>,
 
     trail: TrailRingBuffer,
@@ -419,30 +431,22 @@ impl CursorSlotPhysics {
     }
 
     #[inline]
-    fn is_actuation_ready(&self, mode_physics_active: bool, mode: OperatingMode) -> bool {
+    fn is_actuation_ready(&self, _mode_physics_active: bool, _mode: OperatingMode) -> bool {
         if matches!(self.state, CursorState::Docked | CursorState::Returning) {
             return false;
         }
-        match self.flight {
-            FlightArc::Launch {
-                elapsed_s,
-                stagger_delay_s,
-                duration_s,
-                ..
-            } => {
-                if mode_physics_active && mode.overlaps_actuation() {
-                    let active_elapsed = (elapsed_s - stagger_delay_s).max(0.0);
-                    (active_elapsed / duration_s.max(1e-4)) >= SKYDIVE_ACTUATION_OVERLAP_RATIO
-                } else {
-                    false
-                }
-            }
-            FlightArc::Return { .. } => false,
-            FlightArc::None => true,
+        matches!(self.flight, FlightArc::None)
+    }
+
+    fn effective_duration_for_distance(profile: LaunchProfile, dist: f32) -> f32 {
+        let base = profile.pace.adaptive_flight_duration_s(dist);
+        match profile.mode {
+            Some(OperatingMode::Burst) => (base * 0.84).max(0.11),
+            _ => base,
         }
     }
 
-    fn begin_launch_with_profile(&mut self, tx: f32, ty: f32, profile: LaunchProfile) {
+    fn begin_launch_with_profile(&mut self, tx: f32, ty: f32, profile: LaunchProfile) -> f32 {
         let sx = self.dock_x;
         let sy = self.dock_y;
         self.x = sx;
@@ -461,32 +465,25 @@ impl CursorSlotPhysics {
         let dx = tx - sx;
         let dy = ty - sy;
         let dist = dx.hypot(dy);
-        let duration_s = profile.duration_s;
+        let duration_s = Self::effective_duration_for_distance(profile, dist);
 
         if dist < 2.0 {
             self.x = tx;
             self.y = ty;
             self.state = CursorState::Moving;
             self.flight = FlightArc::None;
-            return;
+            return 0.0;
         }
 
         let p0 = (sx, sy);
         let p3 = (tx, ty);
         let (p1, p2) = match profile.mode {
-            Some(OperatingMode::Skydive) => {
-                // Freefall-inspired upward-arcing Skydive swoop (screen -Y is upward lift!)
-                let lift = (dist * 0.20).clamp(22.0, 92.0);
-                let c1 = (sx + dx * 0.28, sy + dy * 0.28 - lift);
-                let c2 = (sx + dx * 0.72, sy + dy * 0.72 - lift * 0.82);
-                (c1, c2)
-            }
             Some(OperatingMode::Burst) => {
                 // Wide alternating multi-cursor burst wave fan-out
                 let (nx, ny) = (-dy / dist, dx / dist);
-                let bow = self.lane_curvature * 1.18 * dist.min(640.0);
+                let bow = self.lane_curvature * 1.15 * dist.min(640.0);
                 let c1 = (
-                    sx - (dist * 0.26).clamp(22.0, 155.0) + nx * bow * 0.52,
+                    sx - (dist * 0.24).clamp(22.0, 150.0) + nx * bow * 0.52,
                     sy + ny * bow * 0.62,
                 );
                 let c2 = (
@@ -495,50 +492,11 @@ impl CursorSlotPhysics {
                 );
                 (c1, c2)
             }
-            Some(OperatingMode::Team) => {
-                // Role-differentiated specialist flight corridors for 2+ independent cursors
-                let (nx, ny) = (-dy / dist, dx / dist);
-                let role_coeff = match self.role {
-                    CursorRole::Navigator => 0.20,
-                    CursorRole::Specialist => -0.24,
-                    CursorRole::Worker => {
-                        if self.slot % 2 == 0 {
-                            0.17
-                        } else {
-                            -0.17
-                        }
-                    }
-                    CursorRole::Auditor => -0.13,
-                };
-                let vertical_bias = match self.role {
-                    CursorRole::Navigator => -34.0,
-                    CursorRole::Specialist => 32.0,
-                    CursorRole::Worker => 18.0,
-                    CursorRole::Auditor => -22.0,
-                };
-                let bow = role_coeff * dist.min(620.0);
-                let c1 = (
-                    sx - (dist * 0.27).clamp(24.0, 160.0) + nx * bow * 0.48,
-                    sy + ny * bow * 0.54 + vertical_bias,
-                );
-                let c2 = (
-                    sx + dx * 0.73 + nx * bow * 0.64,
-                    sy + dy * 0.73 + ny * bow * 0.64 + vertical_bias * 0.55,
-                );
-                (c1, c2)
-            }
-            None => {
-                // Classic v3.0 Higgsfield westward perpendicular bow
-                let (nx, ny) = (-dy / dist, dx / dist);
-                let bow = self.lane_curvature * dist.min(620.0);
-                let c1 = (
-                    sx - (dist * 0.28).clamp(24.0, 165.0) + nx * bow * 0.46,
-                    sy + ny * bow * 0.56,
-                );
-                let c2 = (
-                    sx + dx * 0.74 + nx * bow * 0.62,
-                    sy + dy * 0.74 + ny * bow * 0.62,
-                );
+            Some(OperatingMode::Skydive) | None => {
+                // Smooth OpenAI Skydive upward-arcing swoop (screen -Y is upward lift!)
+                let lift = (dist * 0.16).clamp(20.0, 86.0);
+                let c1 = (sx + dx * 0.28, sy + dy * 0.28 - lift);
+                let c2 = (sx + dx * 0.72, sy + dy * 0.72 - lift * 0.74);
                 (c1, c2)
             }
         };
@@ -553,6 +511,50 @@ impl CursorSlotPhysics {
             stagger_delay_s: profile.stagger_delay_s.max(0.0),
             duration_s,
         };
+        profile.stagger_delay_s.max(0.0) + duration_s
+    }
+
+    /// Start a silky point-to-point curved Skydive glide from the cursor's current screen position.
+    fn begin_arc_move(&mut self, tx: f32, ty: f32, pace: PaceMode) -> f32 {
+        let sx = self.x;
+        let sy = self.y;
+        self.target_x = tx;
+        self.target_y = ty;
+        self.opacity = 1.0;
+
+        let dx = tx - sx;
+        let dy = ty - sy;
+        let dist = dx.hypot(dy);
+        if dist < 2.0 {
+            self.x = tx;
+            self.y = ty;
+            self.vx = 0.0;
+            self.vy = 0.0;
+            self.flight = FlightArc::None;
+            if !matches!(self.state, CursorState::Acting) {
+                self.state = CursorState::Moving;
+            }
+            return 0.0;
+        }
+
+        let duration_s = (pace.adaptive_flight_duration_s(dist) * 0.90).clamp(0.11, 0.48);
+        let lift = (dist * 0.12).clamp(10.0, 56.0);
+        let p0 = (sx, sy);
+        let p1 = (sx + dx * 0.30, sy + dy * 0.30 - lift);
+        let p2 = (sx + dx * 0.72, sy + dy * 0.72 - lift * 0.65);
+        let p3 = (tx, ty);
+
+        self.state = CursorState::Moving;
+        self.flight = FlightArc::Launch {
+            p0,
+            p1,
+            p2,
+            p3,
+            elapsed_s: 0.0,
+            stagger_delay_s: 0.0,
+            duration_s,
+        };
+        duration_s
     }
 
     fn begin_return_to_dock(&mut self, return_duration_s: f32) {
@@ -688,10 +690,10 @@ impl CursorSlotPhysics {
 
                 let active_elapsed = next_elapsed - stagger_delay_s;
                 let u = (active_elapsed / duration_s.max(1e-4)).clamp(0.0, 1.0);
-                let s = ease_out_expo(u);
+                let s = smooth_skydive_curve(u);
                 let (bx, by) = eval_cubic_bezier(p0, p1, p2, p3, s);
                 let (tx_ds, ty_ds) = eval_cubic_bezier_tangent(p0, p1, p2, p3, s);
-                let ds_dt = ease_out_expo_deriv(u) / duration_s.max(1e-4);
+                let ds_dt = smooth_skydive_curve_deriv(u) / duration_s.max(1e-4);
 
                 self.x = bx;
                 self.y = by;
@@ -918,7 +920,7 @@ pub struct OverlayFrame {
     pub cursors: Vec<CursorVisual>,
     pub ripples: Vec<RippleVisual>,
     pub annotations: Vec<AnnotationMark>,
-    /// Active v4.0 operating mode (`Skydive`, `Burst`, or `Team`).
+    /// Active v5.0 operating mode (`Skydive` or `Burst`).
     pub mode: OperatingMode,
     /// Normalized `0.0..=1.0` microphone RMS level for live voice listening rings.
     pub listening_rms: f32,
@@ -928,21 +930,20 @@ pub struct OverlayFrame {
     pub thinking_shimmer_phase: f32,
     /// When `false`, the Win32 fullscreen overlay calls `ShowWindow(hwnd, SW_HIDE)` immediately.
     pub has_active_motion: bool,
-    /// When `true`, at least one docked slot is playing its `240ms` glass landing shimmer.
+    /// When `true`, at least one docked slot is playing its `260ms` glass landing shimmer.
     pub has_dock_shimmer: bool,
 }
 
 /// Thread-safe handle to the shared 120fps `PhysicsEngine`.
 pub type SharedPhysics = Arc<Mutex<PhysicsEngine>>;
 
-/// 120fps Higgsfield & Skydive multi-cursor choreography engine.
+/// 120fps OpenAI Skydive & Burst multi-cursor choreography engine.
 #[derive(Debug, Clone)]
 pub struct PhysicsEngine {
     screen_width: u32,
     screen_height: u32,
     mode: OperatingMode,
-    /// True when `OperatingMode` physics (`Skydive` 75ms / `Burst` 65ms / `Team` 110ms) govern flights;
-    /// false when explicit v3.0 `PaceMode` (`new` / `set_pace`) was selected.
+    /// True when `OperatingMode` corridor geometry (`Skydive` upward swoop / `Burst` fan-out) is active.
     mode_physics_active: bool,
     pace: PaceMode,
     listening_rms: f32,
@@ -987,10 +988,10 @@ impl PhysicsEngine {
         }
     }
 
-    /// Construct a v4.0 `PhysicsEngine` driven directly by [`OperatingMode`]
-    /// (`Skydive` `75ms` default, `Burst` `65ms` staggered, `Team` `110ms` role-differentiated).
+    /// Construct a v5.0 `PhysicsEngine` driven by [`OperatingMode`] (`Skydive` default, `Burst` parallel)
+    /// at the default watchable Skydive speed (`PaceMode::Fast`).
     pub fn new_with_mode(screen_width: u32, screen_height: u32, mode: OperatingMode) -> Self {
-        let mut eng = Self::new(screen_width, screen_height, PaceMode::Insane);
+        let mut eng = Self::new(screen_width, screen_height, PaceMode::Fast);
         eng.set_mode(mode);
         eng
     }
@@ -1000,7 +1001,7 @@ impl PhysicsEngine {
         Arc::new(Mutex::new(Self::new(screen_width, screen_height, pace)))
     }
 
-    /// Wrap a v4.0 mode-driven `PhysicsEngine` inside `Arc<Mutex<...>>`.
+    /// Wrap a v5.0 mode-driven `PhysicsEngine` inside `Arc<Mutex<...>>`.
     pub fn shared_with_mode(
         screen_width: u32,
         screen_height: u32,
@@ -1031,14 +1032,13 @@ impl PhysicsEngine {
         self.mode
     }
 
-    /// Activate v4.0 [`OperatingMode`] flight physics (`Skydive` `75ms`, `Burst` `65ms` staggered,
-    /// `Team` `110ms` role-differentiated). When switching into 1-cursor `Skydive` mode, any extra
-    /// secondary cursors (`1..MAX_CURSORS`) smoothly return to the dock.
+    /// Activate v5.0 [`OperatingMode`] flight geometry (`Skydive` 1-cursor swoop or `Burst` multi-cursor fan-out).
+    /// Preserves the user's selected Cursor Speed (`self.pace`).
     pub fn set_mode(&mut self, mode: OperatingMode) {
         self.mode = mode;
         self.mode_physics_active = true;
         if mode == OperatingMode::Skydive {
-            let ret_dur = mode.return_duration_s();
+            let ret_dur = self.effective_return_duration_s();
             for c in self.slots.iter_mut().skip(1) {
                 c.begin_return_to_dock(ret_dur);
             }
@@ -1050,9 +1050,10 @@ impl PhysicsEngine {
         self.pace
     }
 
+    /// Set the user's OpenAI Skydive Cursor Speed (`Smooth`="Slow", `Fast`="Skydive", `Insane`="Fast").
+    /// Preserves active `OperatingMode` corridor geometry.
     pub fn set_pace(&mut self, pace: PaceMode) {
         self.pace = pace;
-        self.mode_physics_active = false;
     }
 
     /// Current live microphone RMS level in `0.0..=1.0` used to render concentric voice rings.
@@ -1071,13 +1072,13 @@ impl PhysicsEngine {
         self.listening_rms = clamped;
     }
 
-    /// True when the Freefall-inspired `1.1s` diagonal glass thinking shimmer is active.
+    /// True when the `1.1s` diagonal glass thinking shimmer is active.
     #[inline]
     pub fn thinking_shimmer(&self) -> bool {
         self.thinking_shimmer
     }
 
-    /// Enable or disable the `1.1s` diagonal glass thinking shimmer while Antigravity plans.
+    /// Enable or disable the `1.1s` diagonal glass thinking shimmer while planning.
     pub fn set_thinking_shimmer(&mut self, active: bool) {
         if active && !self.thinking_shimmer {
             self.thinking_shimmer_elapsed_s = 0.0;
@@ -1098,7 +1099,7 @@ impl PhysicsEngine {
         }
     }
 
-    /// True when live voice listening rings or thinking shimmer require UI repainting on the Dock/Prompt Bar.
+    /// True when live voice listening rings or thinking shimmer require UI repainting.
     #[inline]
     pub fn has_voice_or_thinking_cue(&self) -> bool {
         self.thinking_shimmer || self.listening_rms > 0.005
@@ -1106,20 +1107,12 @@ impl PhysicsEngine {
 
     #[inline]
     fn effective_spring_omega(&self) -> f32 {
-        if self.mode_physics_active {
-            self.mode.spring_omega()
-        } else {
-            self.pace.spring_omega()
-        }
+        self.pace.spring_omega()
     }
 
     #[inline]
     fn effective_return_duration_s(&self) -> f32 {
-        if self.mode_physics_active {
-            self.mode.return_duration_s()
-        } else {
-            RETURN_ARC_DURATION_S
-        }
+        self.pace.return_duration_s()
     }
 
     #[inline]
@@ -1127,31 +1120,39 @@ impl PhysicsEngine {
         if self.mode_physics_active {
             LaunchProfile {
                 mode: Some(self.mode),
-                duration_s: self.mode.launch_duration_s(),
+                pace: self.pace,
                 stagger_delay_s: (slot as f32) * self.mode.slot_stagger_s(),
             }
         } else {
             LaunchProfile {
                 mode: None,
-                duration_s: self.pace.launch_duration_s(),
+                pace: self.pace,
                 stagger_delay_s: 0.0,
             }
         }
     }
 
-    /// Recommended pre-actuation wait (ms) for `slot`'s launch flight, accounting for `Skydive`
-    /// and `Burst` overlapping actuation (`~44ms` in `Skydive` vs full launch wait in legacy pace).
+    /// Recommended full flight wait (ms) for `slot`'s currently active launch/arc flight
+    /// so OS input fires right when the visible cursor tip lands smoothly on target!
     pub fn recommended_launch_wait_ms(&self, slot: usize) -> u64 {
+        if let Some(c) = self.slots.get(slot) {
+            if let FlightArc::Launch {
+                elapsed_s,
+                stagger_delay_s,
+                duration_s,
+                ..
+            } = c.flight
+            {
+                let rem = (stagger_delay_s + duration_s - elapsed_s).max(0.0);
+                return (rem * 1000.0).round() as u64;
+            }
+        }
         let profile = self.launch_profile_for_slot(slot);
-        let ratio = if self.mode_physics_active && self.mode.overlaps_actuation() {
-            SKYDIVE_ACTUATION_OVERLAP_RATIO
-        } else {
-            1.0
-        };
-        ((profile.stagger_delay_s + profile.duration_s * ratio) * 1000.0).round() as u64
+        let fallback_s = profile.stagger_delay_s + self.pace.launch_duration_s();
+        (fallback_s * 1000.0).round() as u64
     }
 
-    /// True once `slot` has reached its overlapping actuation window (or completed launch).
+    /// True once `slot` has visually completed its flight and arrived on target.
     pub fn is_slot_actuation_ready(&self, slot: usize) -> bool {
         self.slots
             .get(slot)
@@ -1181,7 +1182,7 @@ impl PhysicsEngine {
         }
     }
 
-    /// Sync exact dock slot center coordinates reported by `v3-win-glass`'s right-side Acrylic dock HWND.
+    /// Sync exact dock slot center coordinates reported by `win_glass`'s right-side Liquid Glass dock HWND.
     pub fn set_dock_slot_position(&mut self, slot: usize, dock_x: f32, dock_y: f32) {
         if let Some(c) = self.slots.get_mut(slot) {
             c.dock_x = dock_x;
@@ -1197,9 +1198,6 @@ impl PhysicsEngine {
 
     /// True whenever ANY cursor, click shockwave, or visual annotation requires the fullscreen
     /// Win32 overlay to remain visible.
-    ///
-    /// As soon as `has_active_motion()` returns `false`, `win_glass` calls `ShowWindow(hwnd, SW_HIDE)`
-    /// for guaranteed `0%` idle overlay CPU and `100%` native click/scroll pass-through.
     #[inline]
     pub fn has_active_motion(&self) -> bool {
         self.slots.iter().any(CursorSlotPhysics::is_active_on_overlay)
@@ -1207,7 +1205,7 @@ impl PhysicsEngine {
             || !self.annotations.is_empty()
     }
 
-    /// True while any docked slot is playing its `240ms` glass landing shimmer in the right-side dock.
+    /// True while any docked slot is playing its `260ms` glass landing shimmer in the right-side dock.
     #[inline]
     pub fn has_dock_shimmer(&self) -> bool {
         self.slots.iter().any(|c| c.shimmer_elapsed_s.is_some())
@@ -1229,10 +1227,10 @@ impl PhysicsEngine {
             .count()
     }
 
-    /// Launch cursor `slot` out of the right-side dock along a curved Bézier arc toward `(target_x, target_y)`.
+    /// Launch cursor `slot` out of the right-side dock along a smooth curved S-curve arc toward `(target_x, target_y)`.
     ///
-    /// In v4.0 `OperatingMode::Skydive`, requests for secondary slots are automatically routed to
-    /// primary slot `0` so strictly 1 ultra-fast cursor appears on screen.
+    /// In `OperatingMode::Skydive`, requests for secondary slots are routed to primary slot `0`
+    /// so strictly 1 smooth cursor appears on screen.
     pub fn launch_cursor(
         &mut self,
         slot: usize,
@@ -1265,7 +1263,38 @@ impl PhysicsEngine {
             if let Some(lbl) = label {
                 c.label = lbl.to_string();
             }
-            c.begin_launch_with_profile(target_x, target_y, profile);
+            let _ = c.begin_launch_with_profile(target_x, target_y, profile);
+        }
+    }
+
+    /// Smoothly glide cursor `slot` to `(target_x, target_y)` along a distance-adaptive Skydive arc
+    /// and return the flight duration in milliseconds so callers can wait cleanly for arrival.
+    pub fn move_cursor_arc_to(
+        &mut self,
+        slot: usize,
+        target_x: f32,
+        target_y: f32,
+        label: Option<&str>,
+    ) -> u64 {
+        let effective_slot = if self.mode_physics_active && self.mode == OperatingMode::Skydive {
+            0
+        } else {
+            slot
+        };
+        let profile = self.launch_profile_for_slot(effective_slot);
+        let pace = self.pace;
+        if let Some(c) = self.slots.get_mut(effective_slot) {
+            if let Some(lbl) = label {
+                c.label = lbl.to_string();
+            }
+            let dur_s = if matches!(c.state, CursorState::Docked | CursorState::Returning) {
+                c.begin_launch_with_profile(target_x, target_y, profile)
+            } else {
+                c.begin_arc_move(target_x, target_y, pace)
+            };
+            (dur_s * 1000.0).round() as u64
+        } else {
+            0
         }
     }
 
@@ -1290,7 +1319,7 @@ impl PhysicsEngine {
                 c.label = lbl.to_string();
             }
             if matches!(c.state, CursorState::Docked | CursorState::Returning) {
-                c.begin_launch_with_profile(target_x, target_y, profile);
+                let _ = c.begin_launch_with_profile(target_x, target_y, profile);
             } else {
                 c.target_x = target_x;
                 c.target_y = target_y;
@@ -1426,34 +1455,44 @@ impl PhysicsEngine {
 
     /// Advance the 120fps physics engine by `dt_s` seconds and return the render-ready `OverlayFrame`.
     pub fn tick(&mut self, dt_s: f32) -> OverlayFrame {
-        // Clamp large frame stalls (e.g. debugger pause) while remaining exact for any positive dt
-        let dt = dt_s.clamp(0.0, 0.25);
+        // Sub-step large jumps (up to 2.0s) in <=50ms chunks so long Skydive/Smooth flights
+        // complete faithfully while keeping 120Hz ticks a single fast iteration.
+        let mut remaining = dt_s.clamp(0.0, 2.0);
         let omega = self.effective_spring_omega();
 
-        if self.thinking_shimmer
-            || self
-                .slots
-                .iter()
-                .any(|c| matches!(c.state, CursorState::Thinking))
-        {
-            self.thinking_shimmer_elapsed_s =
-                (self.thinking_shimmer_elapsed_s + dt) % THINKING_SHIMMER_PERIOD_S;
-        }
+        loop {
+            let dt = remaining.min(0.05);
 
-        for slot in &mut self.slots {
-            slot.step(dt, omega);
-        }
+            if self.thinking_shimmer
+                || self
+                    .slots
+                    .iter()
+                    .any(|c| matches!(c.state, CursorState::Thinking))
+            {
+                self.thinking_shimmer_elapsed_s =
+                    (self.thinking_shimmer_elapsed_s + dt) % THINKING_SHIMMER_PERIOD_S;
+            }
 
-        for ripple in &mut self.ripples {
-            ripple.elapsed_s += dt;
-        }
-        self.ripples
-            .retain(|r| r.elapsed_s < CLICK_SHOCKWAVE_DURATION_S);
+            for slot in &mut self.slots {
+                slot.step(dt, omega);
+            }
 
-        for ann in &mut self.annotations {
-            ann.remaining_s -= dt;
+            for ripple in &mut self.ripples {
+                ripple.elapsed_s += dt;
+            }
+            self.ripples
+                .retain(|r| r.elapsed_s < CLICK_SHOCKWAVE_DURATION_S);
+
+            for ann in &mut self.annotations {
+                ann.remaining_s -= dt;
+            }
+            self.annotations.retain(|a| a.remaining_s > 0.0);
+
+            remaining -= dt;
+            if remaining <= 1e-6 {
+                break;
+            }
         }
-        self.annotations.retain(|a| a.remaining_s > 0.0);
 
         self.snapshot_frame()
     }
@@ -1481,40 +1520,43 @@ mod tests {
     }
 
     #[test]
-    fn curved_bezier_launch_respects_exact_pace_timings() {
-        for (pace, expected_dur) in [
-            (PaceMode::Insane, 0.11_f32),
-            (PaceMode::Fast, 0.15_f32),
-            (PaceMode::Smooth, 0.24_f32),
-        ] {
+    fn curved_bezier_launch_respects_distance_adaptive_skydive_timings() {
+        // Non-teleporting S-curve check: smooth ramp in early frames, ~57% at u=0.35
+        assert!(smooth_skydive_curve(0.15) < 0.28);
+        let s35 = smooth_skydive_curve(0.35);
+        assert!(s35 > 0.50 && s35 < 0.62, "Expected smooth mid-arc at u=0.35, got {s35}");
+
+        let mut durs = Vec::new();
+        for pace in [PaceMode::Insane, PaceMode::Fast, PaceMode::Smooth] {
             let mut engine = PhysicsEngine::new(1920, 1080, pace);
             let start_dock = (
                 engine.snapshot_cursors()[0].dock_x,
                 engine.snapshot_cursors()[0].dock_y,
             );
             let target = (640.0_f32, 420.0_f32);
+            let chord_dx = target.0 - start_dock.0;
+            let chord_dy = target.1 - start_dock.1;
+            let chord_len = chord_dx.hypot(chord_dy);
+            let expected_dur = pace.adaptive_flight_duration_s(chord_len);
+            durs.push(expected_dur);
 
             engine.launch_cursor(
                 0,
                 target.0,
                 target.1,
                 CursorRole::Navigator,
-                Some("Navigator"),
+                Some("Skydive"),
                 None,
                 Some("Click"),
             );
             assert!(engine.has_active_motion());
 
-            // At 20% duration (s = ease_out_expo(0.2) ≈ 0.75, mid-spatial arc):
-            // cursor is actively Launching and visibly curved off the straight chord!
+            // At 20% duration: actively Launching and visibly curved off the straight chord
             let arc_frame = engine.tick(expected_dur * 0.20);
             let c_arc = &arc_frame.cursors[0];
             assert_eq!(c_arc.state, CursorState::Launching);
             assert!(c_arc.visible_on_overlay);
 
-            let chord_dx = target.0 - start_dock.0;
-            let chord_dy = target.1 - start_dock.1;
-            let chord_len = chord_dx.hypot(chord_dy);
             let cross = ((c_arc.x - start_dock.0) * chord_dy
                 - (c_arc.y - start_dock.1) * chord_dx)
                 .abs()
@@ -1529,21 +1571,24 @@ mod tests {
             assert_eq!(late_frame.cursors[0].state, CursorState::Launching);
 
             // Finish final 20% (+ tiny epsilon): arrives cleanly at target & hands off to Moving
-            let end_frame = engine.tick(expected_dur * 0.20 + 0.001);
+            let end_frame = engine.tick(expected_dur * 0.20 + 0.002);
             let c_end = &end_frame.cursors[0];
             assert_eq!(c_end.state, CursorState::Moving);
             assert!((c_end.x - target.0).abs() < 0.5);
             assert!((c_end.y - target.1).abs() < 0.5);
         }
+        // Strictly Insane ("Fast") < Fast ("Skydive") < Smooth ("Slow")
+        assert!(durs[0] < durs[1] && durs[1] < durs[2], "Expected ordered durations: {durs:?}");
     }
 
     #[test]
     fn critically_damped_spring_converges_without_overshoot_and_tilts_with_velocity() {
         fn measure_settle_frames(pace: PaceMode) -> (usize, f32, f32) {
             let mut engine = PhysicsEngine::new(1920, 1080, pace);
-            // Launch to (900, 500) and complete launch
+            // Launch to (900, 500) and wait the full adaptive launch duration
             engine.launch_cursor(0, 900.0, 500.0, CursorRole::Navigator, None, None, None);
-            engine.tick(pace.launch_duration_s() + 0.01);
+            let wait_s = (engine.recommended_launch_wait_ms(0) as f32) / 1000.0 + 0.01;
+            engine.tick(wait_s);
 
             // Now command a pure horizontal spring move from 900 -> 300 (leftward, dx = -600)
             engine.move_cursor_to(0, 300.0, 500.0, Some("Sweep"));
@@ -1551,7 +1596,7 @@ mod tests {
             let mut peak_tilt = 0.0_f32;
             let mut settle_frame = 0_usize;
 
-            for step in 1..=120 {
+            for step in 1..=240 {
                 let frame = engine.tick(FRAME_DT_120HZ);
                 let c = &frame.cursors[0];
                 min_x = min_x.min(c.x);
@@ -1575,7 +1620,7 @@ mod tests {
         assert!(min_fast >= 299.99, "Overshoot in Fast: {min_fast}");
         assert!(min_smooth >= 299.99, "Overshoot in Smooth: {min_smooth}");
 
-        // Higher omega settles strictly faster: Insane (68) < Fast (54) < Smooth (34)
+        // Higher omega settles strictly faster: Insane (42) < Fast (28) < Smooth (18)
         assert!(frames_insane > 0 && frames_insane < frames_fast);
         assert!(frames_fast < frames_smooth);
 
@@ -1590,7 +1635,7 @@ mod tests {
         let mut engine = PhysicsEngine::new(1920, 1080, PaceMode::Fast);
         engine.launch_cursor(0, 200.0, 200.0, CursorRole::Navigator, None, None, None);
 
-        // Step 30 frames at 120Hz (~250ms total: launch + spring glide across screen)
+        // Step 30 frames at 120Hz (~250ms total: launch + retarget glide across screen)
         for i in 0..30 {
             if i == 18 {
                 engine.move_cursor_to(0, 1200.0, 750.0, None);
@@ -1625,36 +1670,37 @@ mod tests {
             );
         }
 
-        // Let spring finish converging and hold stationary past TRAIL_MAX_AGE_S -> trail fades to empty
-        for _ in 0..36 {
+        // Wait for remaining launch & hold stationary past TRAIL_MAX_AGE_S -> trail fades to empty
+        for _ in 0..60 {
             engine.tick(FRAME_DT_120HZ);
         }
         assert!(engine.snapshot_cursors()[0].trail.is_empty());
     }
 
     #[test]
-    fn dual_ring_click_shockwave_lasts_180ms() {
+    fn dual_ring_click_shockwave_lasts_240ms() {
         let mut engine = PhysicsEngine::new(1920, 1080, PaceMode::Fast);
         engine.launch_cursor(0, 500.0, 500.0, CursorRole::Navigator, None, None, None);
-        engine.tick(0.16);
+        let wait_s = (engine.recommended_launch_wait_ms(0) as f32) / 1000.0 + 0.01;
+        engine.tick(wait_s);
 
         engine.trigger_click(0, Some((500.0, 500.0)), Some("Click Play"));
-        let f1 = engine.tick(0.05); // 50ms into 180ms shockwave (~27.7% progress)
+        let f1 = engine.tick(0.06); // 60ms into 240ms shockwave (25% progress)
         assert_eq!(f1.ripples.len(), 1);
         let r = &f1.ripples[0];
         assert!(r.outer_radius > r.inner_radius);
         assert!(r.outer_alpha > 0.0);
-        assert!(r.inner_alpha > 0.0); // > 14% progress, so second ring is active!
+        assert!(r.inner_alpha > 0.0);
         assert!(f1.cursors[0].scale < 1.0); // tactile click compression active
 
-        // Advance past 180ms total -> shockwave cleanly expires
-        let f2 = engine.tick(0.14);
+        // Advance past 240ms total -> shockwave cleanly expires
+        let f2 = engine.tick(0.19);
         assert!(f2.ripples.is_empty());
         assert_eq!(f2.cursors[0].scale, 1.0);
     }
 
     #[test]
-    fn return_to_dock_takes_120ms_triggers_240ms_shimmer_and_drops_active_motion() {
+    fn return_to_dock_takes_220ms_triggers_260ms_shimmer_and_drops_active_motion() {
         let mut engine = PhysicsEngine::new(1920, 1080, PaceMode::Fast);
         let (dock_x, dock_y) = (
             engine.snapshot_cursors()[1].dock_x,
@@ -1662,19 +1708,20 @@ mod tests {
         );
 
         engine.launch_cursor(1, 400.0, 600.0, CursorRole::Worker, None, None, None);
-        engine.tick(0.16);
+        let wait_s = (engine.recommended_launch_wait_ms(1) as f32) / 1000.0 + 0.01;
+        engine.tick(wait_s);
         assert!(engine.has_active_motion());
 
-        // Start 0.12s return-to-dock arc
+        // Start 0.22s return-to-dock arc
         engine.return_cursor_to_dock(1);
-        let mid_ret = engine.tick(0.06);
+        let mid_ret = engine.tick(0.11);
         assert_eq!(mid_ret.cursors[1].state, CursorState::Returning);
         assert!(mid_ret.has_active_motion);
 
-        // Complete remaining 0.06s (+1ms): cursor snaps into exact dock slot,
+        // Complete remaining 0.11s (+2ms): cursor snaps into exact dock slot,
         // fullscreen overlay immediately drops has_active_motion() -> false (for SW_HIDE!),
-        // and 240ms dock landing shimmer starts!
-        let landed = engine.tick(0.061);
+        // and 260ms dock landing shimmer starts!
+        let landed = engine.tick(0.112);
         let c1 = &landed.cursors[1];
         assert_eq!(c1.state, CursorState::Docked);
         assert!((c1.x - dock_x).abs() < 1e-3);
@@ -1683,13 +1730,13 @@ mod tests {
         assert!(landed.has_dock_shimmer);
         assert!(c1.shimmer_progress.is_some());
 
-        // Advance 120ms (halfway through 240ms shimmer): shimmer still active
-        let mid_shimmer = engine.tick(0.12);
+        // Advance 130ms (halfway through 260ms shimmer): shimmer still active
+        let mid_shimmer = engine.tick(0.13);
         assert!(!mid_shimmer.has_active_motion);
         assert!(mid_shimmer.has_dock_shimmer);
 
-        // Advance remaining 125ms -> shimmer completes, engine is 100% idle
-        let done_shimmer = engine.tick(0.125);
+        // Advance remaining 135ms -> shimmer completes, engine is 100% idle
+        let done_shimmer = engine.tick(0.135);
         assert!(!done_shimmer.has_dock_shimmer);
         assert!(engine.is_completely_idle());
     }
@@ -1708,7 +1755,7 @@ mod tests {
                 None,
             );
         }
-        engine.tick(0.04);
+        engine.tick(0.06);
         assert_eq!(engine.active_cursor_count(), MAX_CURSORS);
         assert!(engine.has_active_motion());
 
@@ -1746,13 +1793,15 @@ mod tests {
     }
 
     #[test]
-    fn skydive_mode_runs_75ms_upward_arc_overlaps_actuation_and_returns_in_95ms() {
+    fn skydive_mode_runs_watchable_upward_arc_and_waits_for_arrival() {
         let mut engine = PhysicsEngine::new_with_mode(1920, 1080, OperatingMode::Skydive);
         assert_eq!(engine.mode(), OperatingMode::Skydive);
 
+        let dock_x = engine.snapshot_cursors()[0].dock_x;
         let dock_y = engine.snapshot_cursors()[0].dock_y;
-        // Launch horizontally to same Y so any upward lift shows strictly smaller screen Y (y < dock_y)
+        // Launch horizontally to same Y so upward lift shows strictly smaller screen Y (y < dock_y)
         let target = (720.0_f32, dock_y);
+        let expected_dur = PaceMode::Fast.adaptive_flight_duration_s((dock_x - target.0).abs());
         engine.launch_cursor(
             3, // non-zero slot must coalesce strictly onto slot 0 in Skydive mode!
             target.0,
@@ -1763,10 +1812,13 @@ mod tests {
             Some("Instant Click"),
         );
         assert_eq!(engine.active_cursor_count(), 1);
-        assert_eq!(engine.recommended_launch_wait_ms(0), 44);
+        assert_eq!(
+            engine.recommended_launch_wait_ms(0),
+            (expected_dur * 1000.0).round() as u64
+        );
 
-        // At 20ms (~26.7% of 75ms): mid upward arc (y < dock_y), actuation not yet ready (< 58%)
-        let f_early = engine.tick(0.020);
+        // At 20% duration: mid upward arc (y < dock_y), actuation NOT yet ready
+        let f_early = engine.tick(expected_dur * 0.20);
         let c_early = &f_early.cursors[0];
         assert_eq!(c_early.state, CursorState::Launching);
         assert!(
@@ -1777,33 +1829,35 @@ mod tests {
         );
         assert!(!c_early.actuation_ready);
 
-        // Advance +25ms -> 45ms total (60% of 75ms >= 58%): still Launching, overlapping actuation READY!
-        let f_overlap = engine.tick(0.025);
-        let c_overlap = &f_overlap.cursors[0];
-        assert_eq!(c_overlap.state, CursorState::Launching);
-        assert!(c_overlap.actuation_ready);
-        assert!(engine.is_slot_actuation_ready(0));
+        // At 70% duration: still Launching, still NOT clicking prematurely
+        let f_mid = engine.tick(expected_dur * 0.50);
+        let c_mid = &f_mid.cursors[0];
+        assert_eq!(c_mid.state, CursorState::Launching);
+        assert!(!c_mid.actuation_ready);
+        assert!(!engine.is_slot_actuation_ready(0));
 
-        // Advance +31ms -> 76ms total (> 75ms): arrived cleanly at target!
-        let f_arrived = engine.tick(0.031);
+        // Finish full flight (+2ms): arrived cleanly on target & actuation READY!
+        let f_arrived = engine.tick(expected_dur * 0.30 + 0.002);
         let c_arrived = &f_arrived.cursors[0];
         assert_eq!(c_arrived.state, CursorState::Moving);
+        assert!(c_arrived.actuation_ready);
+        assert!(engine.is_slot_actuation_ready(0));
         assert!((c_arrived.x - target.0).abs() < 0.5);
         assert!((c_arrived.y - target.1).abs() < 0.5);
 
-        // Return to dock takes crisp 95ms (0.095s)
+        // Return to dock takes smooth 220ms (0.220s)
         engine.return_cursor_to_dock(0);
-        let f_ret_mid = engine.tick(0.060);
+        let f_ret_mid = engine.tick(0.110);
         assert_eq!(f_ret_mid.cursors[0].state, CursorState::Returning);
-        let f_ret_done = engine.tick(0.036);
+        let f_ret_done = engine.tick(0.112);
         assert_eq!(f_ret_done.cursors[0].state, CursorState::Docked);
         assert!(!f_ret_done.has_active_motion);
         assert!(f_ret_done.has_dock_shimmer);
     }
 
     #[test]
-    fn burst_65ms_staggered_launches_and_team_110ms_role_differentiated_flights() {
-        // 1. Burst mode: 0.065s flight per cursor with 10ms per-slot stagger
+    fn burst_staggered_launches_and_move_cursor_arc_to_glides_smoothly() {
+        // 1. Burst mode: 18ms per-slot stagger ripple across lanes
         let mut burst = PhysicsEngine::new_with_mode(1920, 1080, OperatingMode::Burst);
         for slot in 0..3 {
             burst.launch_cursor(
@@ -1817,44 +1871,37 @@ mod tests {
             );
         }
         let dock_x2 = burst.snapshot_cursors()[2].dock_x;
+        let slot0_wait_s = (burst.recommended_launch_wait_ms(0) as f32) / 1000.0;
 
-        // After 15ms: slot 0 is well out of the dock, while slot 2 (stagger 20ms) is still coiled at dock_x!
-        let f15 = burst.tick(0.015);
-        assert!(f15.cursors[0].x < dock_x2 - 80.0);
-        assert!((f15.cursors[2].x - dock_x2).abs() < 1e-3);
+        // After 25ms: slot 0 is visibly moving left, while slot 2 (stagger 36ms) is still coiled at dock_x!
+        let f25 = burst.tick(0.025);
+        assert!(f25.cursors[0].x < dock_x2 - 20.0);
+        assert!((f25.cursors[2].x - dock_x2).abs() < 1e-3);
 
-        // At 66ms total: slot 0 (0ms stagger + 65ms flight) has landed; slot 2 (20ms + 65ms = 85ms) is mid-flight!
-        let f66 = burst.tick(0.051);
-        assert_eq!(f66.cursors[0].state, CursorState::Moving);
-        assert_eq!(f66.cursors[2].state, CursorState::Launching);
+        // Right after slot 0 finishes its flight (+2ms), slot 0 has landed while slot 2 is still in flight
+        let f_slot0 = burst.tick((slot0_wait_s - 0.025).max(0.0) + 0.002);
+        assert_eq!(f_slot0.cursors[0].state, CursorState::Moving);
+        assert_eq!(f_slot0.cursors[2].state, CursorState::Launching);
 
-        // At 87ms total: slot 2 also completes its 65ms flight!
-        let f87 = burst.tick(0.021);
-        assert_eq!(f87.cursors[2].state, CursorState::Moving);
+        // Finish remaining stagger (~36ms): slot 2 completes its arc cleanly!
+        let f_done = burst.tick(0.045);
+        assert_eq!(f_done.cursors[2].state, CursorState::Moving);
 
-        // 2. Team mode: 0.110s role-differentiated flights for Navigator vs Specialist
-        let mut team = PhysicsEngine::new_with_mode(1920, 1080, OperatingMode::Team);
-        // Align both slots to identical start/end anchors to prove pure role-based corridor separation
-        team.set_dock_slot_position(0, 1890.0, 540.0);
-        team.set_dock_slot_position(1, 1890.0, 540.0);
-        team.launch_cursor(0, 640.0, 540.0, CursorRole::Navigator, Some("Researcher"), None, None);
-        team.launch_cursor(1, 640.0, 540.0, CursorRole::Specialist, Some("Builder"), None, None);
+        // 2. Point-to-point curved glide via move_cursor_arc_to
+        let mut skydive = PhysicsEngine::new_with_mode(1920, 1080, OperatingMode::Skydive);
+        skydive.launch_cursor(0, 400.0, 400.0, CursorRole::Navigator, None, None, None);
+        let init_wait_s = (skydive.recommended_launch_wait_ms(0) as f32) / 1000.0 + 0.005;
+        skydive.tick(init_wait_s);
 
-        let f_team_mid = team.tick(0.030);
-        let nav = &f_team_mid.cursors[0];
-        let spec = &f_team_mid.cursors[1];
-        assert_eq!(nav.state, CursorState::Launching);
-        assert_eq!(spec.state, CursorState::Launching);
-        assert!(
-            (nav.y - spec.y).abs() > 35.0,
-            "Expected distinct Navigator vs Specialist Team flight corridors, got nav.y={} spec.y={}",
-            nav.y,
-            spec.y
-        );
+        let arc_ms = skydive.move_cursor_arc_to(0, 1100.0, 620.0, Some("Glide"));
+        assert!(arc_ms >= 150, "Expected watchable point-to-point arc >= 150ms, got {arc_ms}");
 
-        let f_team_end = team.tick(0.082);
-        assert_eq!(f_team_end.cursors[0].state, CursorState::Moving);
-        assert_eq!(f_team_end.cursors[1].state, CursorState::Moving);
+        let mid = skydive.tick((arc_ms as f32) / 2000.0);
+        assert!(mid.cursors[0].x > 500.0 && mid.cursors[0].x < 1050.0);
+
+        let landed = skydive.tick((arc_ms as f32) / 2000.0 + 0.01);
+        assert!((landed.cursors[0].x - 1100.0).abs() < 0.5);
+        assert!((landed.cursors[0].y - 620.0).abs() < 0.5);
     }
 
     #[test]
@@ -1881,5 +1928,16 @@ mod tests {
         engine.set_listening_rms(0.0);
         engine.set_thinking_shimmer(false);
         assert!(engine.is_completely_idle());
+    }
+
+    #[test]
+    fn set_pace_preserves_mode_physics_active() {
+        let mut engine = PhysicsEngine::new_with_mode(1920, 1080, OperatingMode::Skydive);
+        engine.set_pace(PaceMode::Smooth);
+        assert_eq!(engine.pace(), PaceMode::Smooth);
+        assert_eq!(engine.mode(), OperatingMode::Skydive);
+        // Non-zero slot still coalesces to slot 0 because mode_physics_active was preserved
+        engine.launch_cursor(3, 600.0, 500.0, CursorRole::Navigator, None, None, None);
+        assert_eq!(engine.active_cursor_count(), 1);
     }
 }

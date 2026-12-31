@@ -71,7 +71,11 @@ pub fn connect_antigravity(exe_path: Option<&Path>) -> Result<ConnectReport, Str
     connect_antigravity_in_home(&home, exe_path)
 }
 
-/// Register Aether into Antigravity config paths rooted under a specific `home_dir`.
+/// Register `Aether.exe --mcp` in Antigravity's global `mcp_config.json` files and install
+/// the embedded `aether-desktop` `SKILL.md`.
+///
+/// Always updates both `<HOME>/.gemini/config/` and `<HOME>/.gemini/antigravity/` (creating
+/// directories as needed) plus `<HOME>/.gemini/skills/` so every Antigravity surface sees Aether.
 pub fn connect_antigravity_in_home(
     home_dir: &Path,
     exe_path: Option<&Path>,
@@ -91,50 +95,198 @@ pub fn connect_antigravity_in_home(
     let preserved_primary = merge_aether_mcp_entry(&primary_config_path, &exe_str)?;
     updated_config_paths.push(primary_config_path.clone());
 
-    // Secondary Antigravity directory: update only if `<HOME>/.gemini/antigravity` exists.
+    // Always create/update `<HOME>/.gemini/antigravity/mcp_config.json` & skill too.
     let secondary_dir = gemini_dir.join("antigravity");
-    let (secondary_config_path, secondary_skill_path, preserved_secondary) =
-        if secondary_dir.is_dir() {
-            let sec_cfg = secondary_dir.join("mcp_config.json");
-            let preserved = merge_aether_mcp_entry(&sec_cfg, &exe_str)?;
-            updated_config_paths.push(sec_cfg.clone());
+    let sec_cfg = secondary_dir.join("mcp_config.json");
+    let preserved_secondary = merge_aether_mcp_entry(&sec_cfg, &exe_str)?;
+    updated_config_paths.push(sec_cfg.clone());
 
-            let sec_skill = secondary_dir
-                .join("skills")
-                .join("aether-desktop")
-                .join("SKILL.md");
-            write_file_atomic(&sec_skill, EMBEDDED_SKILL_MD.as_bytes())?;
-            (Some(sec_cfg), Some(sec_skill), preserved)
-        } else {
-            (None, None, 0)
-        };
+    let sec_skill = secondary_dir
+        .join("skills")
+        .join("aether-desktop")
+        .join("SKILL.md");
+    write_file_atomic(&sec_skill, EMBEDDED_SKILL_MD.as_bytes())?;
 
-    // Always install embedded SKILL.md into `<HOME>/.gemini/config/skills/aether-desktop/SKILL.md`.
+    // Install embedded SKILL.md into `<HOME>/.gemini/config/skills/` and `<HOME>/.gemini/skills/`.
     let skill_path = primary_config_dir
         .join("skills")
         .join("aether-desktop")
         .join("SKILL.md");
     write_file_atomic(&skill_path, EMBEDDED_SKILL_MD.as_bytes())?;
 
+    let global_skill_path = gemini_dir
+        .join("skills")
+        .join("aether-desktop")
+        .join("SKILL.md");
+    let _ = write_file_atomic(&global_skill_path, EMBEDDED_SKILL_MD.as_bytes());
+
     let preserved_servers = preserved_primary.max(preserved_secondary);
     let summary = format!(
-        "Connected Aether v4.0 MCP (`{} --mcp`) in {} config file(s) (preserved {} existing server(s)) and installed skill to {}",
+        "Connected Aether v5.0 MCP (`{} --mcp`) in {} config file(s) (preserved {} existing server(s)) and installed skill to {}",
         exe_str,
         updated_config_paths.len(),
         preserved_servers,
-        skill_path.display()
+        sec_skill.display()
     );
 
     Ok(ConnectReport {
         exe_path: resolved_exe,
         primary_config_path,
-        secondary_config_path,
+        secondary_config_path: Some(sec_cfg),
         updated_config_paths,
         skill_path,
-        secondary_skill_path,
+        secondary_skill_path: Some(sec_skill),
         preserved_servers,
         summary,
     })
+}
+
+/// Silently update registered `"aether"` entries in Antigravity `mcp_config.json` if the user
+/// moved `Aether.exe` to a new path. Does nothing if Aether was never connected.
+pub fn auto_heal_antigravity_if_registered() -> bool {
+    let Ok(home) = resolve_home_dir() else {
+        return false;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let current_exe_str = normalize_exe_command_string(&exe);
+    let mut healed = false;
+
+    for cfg in [
+        home.join(".gemini").join("config").join("mcp_config.json"),
+        home.join(".gemini")
+            .join("antigravity")
+            .join("mcp_config.json"),
+    ] {
+        if let Some(existing_cmd) = read_aether_mcp_command(&cfg) {
+            if existing_cmd != current_exe_str {
+                if merge_aether_mcp_entry(&cfg, &current_exe_str).is_ok() {
+                    healed = true;
+                }
+            }
+        }
+    }
+    healed
+}
+
+/// Remove any stale Windows boot auto-start registry value (`HKCU\...\Run\Aether`) or
+/// Startup folder shortcut so Aether **never** auto-starts when the PC turns on.
+pub fn ensure_no_windows_autostart() {
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        };
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        unsafe {
+            let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+            .is_ok()
+            {
+                for val_name in ["Aether", "AetherDesktop", "Aether Desktop"] {
+                    let wname = wide(val_name);
+                    let _ = RegDeleteValueW(hkey, PCWSTR(wname.as_ptr()));
+                }
+                let _ = RegCloseKey(hkey);
+            }
+        }
+
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let startup_dir = PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup");
+            for name in ["Aether.lnk", "Aether Desktop.lnk"] {
+                let p = startup_dir.join(name);
+                if p.exists() {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    }
+}
+
+/// Create a clean Windows Desktop shortcut (`Aether.lnk`) pointing to the running `Aether.exe`
+/// for easy manual launching (never registers boot auto-start).
+pub fn create_desktop_shortcut() -> Result<PathBuf, String> {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Failed resolving Aether.exe path: {e}"))?;
+    let desktop = dirs::desktop_dir()
+        .ok_or_else(|| "Could not locate user Desktop directory".to_string())?;
+    let shortcut_path = desktop.join("Aether.lnk");
+
+    #[cfg(windows)]
+    {
+        use windows::core::{Interface, PCWSTR};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED,
+        };
+        use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(std::iter::once(0)).collect()
+        }
+
+        let exe_str = normalize_exe_command_string(&exe);
+        let work_dir = exe
+            .parent()
+            .map(normalize_exe_command_string)
+            .unwrap_or_default();
+        let lnk_w = wide(&shortcut_path.to_string_lossy());
+        let exe_w = wide(&exe_str);
+        let work_w = wide(&work_dir);
+        let desc_w = wide("Aether v5.0 — Translucent Liquid Glass Skydive Engine");
+
+        unsafe {
+            let hr_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let did_init = hr_init.is_ok();
+            let res: Result<(), String> = (|| {
+                let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("CoCreateInstance(ShellLink) failed: {e}"))?;
+                link.SetPath(PCWSTR(exe_w.as_ptr()))
+                    .map_err(|e| format!("IShellLinkW::SetPath failed: {e}"))?;
+                if !work_dir.is_empty() {
+                    let _ = link.SetWorkingDirectory(PCWSTR(work_w.as_ptr()));
+                }
+                let _ = link.SetDescription(PCWSTR(desc_w.as_ptr()));
+                let _ = link.SetIconLocation(PCWSTR(exe_w.as_ptr()), 0);
+                let persist: IPersistFile = link
+                    .cast()
+                    .map_err(|e| format!("QueryInterface(IPersistFile) failed: {e}"))?;
+                persist
+                    .Save(PCWSTR(lnk_w.as_ptr()), true)
+                    .map_err(|e| format!("IPersistFile::Save failed: {e}"))?;
+                Ok(())
+            })();
+            if did_init {
+                CoUninitialize();
+            }
+            res?;
+        }
+        return Ok(shortcut_path);
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(shortcut_path)
+    }
 }
 
 /// Check whether `"aether"` is currently registered in the user's Antigravity `mcp_config.json`.
@@ -151,31 +303,38 @@ pub fn is_antigravity_connected_in_home(home_dir: &Path) -> bool {
         .join(".gemini")
         .join("config")
         .join("mcp_config.json");
-    if config_has_aether_entry(&primary) {
+    if config_has_aether_entry(&primary, false) {
         return true;
     }
     let secondary = home_dir
         .join(".gemini")
         .join("antigravity")
         .join("mcp_config.json");
-    config_has_aether_entry(&secondary)
+    config_has_aether_entry(&secondary, false)
 }
 
-fn config_has_aether_entry(config_path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(config_path) else {
-        return false;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return false;
-    };
+fn read_aether_mcp_command(config_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(config_path).ok()?;
+    let val = serde_json::from_str::<Value>(&raw).ok()?;
     val.get("mcpServers")
         .and_then(Value::as_object)
         .and_then(|servers| servers.get(AETHER_MCP_SERVER_KEY))
         .and_then(Value::as_object)
         .and_then(|entry| entry.get("command"))
         .and_then(Value::as_str)
-        .map(|cmd| !cmd.trim().is_empty())
-        .unwrap_or(false)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn config_has_aether_entry(config_path: &Path, require_exe_exists: bool) -> bool {
+    let Some(cmd) = read_aether_mcp_command(config_path) else {
+        return false;
+    };
+    if !require_exe_exists {
+        return true;
+    }
+    Path::new(&cmd).exists()
 }
 
 /// Strip Windows extended-length verbatim prefix (`\\?\`) if returned by `current_exe()`,
@@ -312,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_connect_creates_primary_mcp_config_and_skill() {
+    fn fresh_connect_creates_both_mcp_configs_and_skills() {
         let tmp = TempHome::new();
         assert!(!is_antigravity_connected_in_home(&tmp.path));
 
@@ -322,8 +481,16 @@ mod tests {
 
         assert!(is_antigravity_connected_in_home(&tmp.path));
         assert_eq!(report.preserved_servers, 0);
-        assert_eq!(report.updated_config_paths.len(), 1);
-        assert!(report.secondary_config_path.is_none());
+        assert_eq!(report.updated_config_paths.len(), 2);
+        assert!(report.secondary_config_path.is_some());
+        assert!(report.secondary_skill_path.as_ref().unwrap().is_file());
+        assert!(tmp
+            .path
+            .join(".gemini")
+            .join("skills")
+            .join("aether-desktop")
+            .join("SKILL.md")
+            .is_file());
 
         // Verify primary mcp_config.json structure
         let cfg_raw = fs::read_to_string(&report.primary_config_path).unwrap();
@@ -334,6 +501,15 @@ mod tests {
         );
         assert_eq!(cfg_json["mcpServers"]["aether"]["args"], json!(["--mcp"]));
 
+        // Verify secondary antigravity mcp_config.json was created too
+        let sec_raw =
+            fs::read_to_string(report.secondary_config_path.as_ref().unwrap()).unwrap();
+        let sec_json: Value = serde_json::from_str(&sec_raw).unwrap();
+        assert_eq!(
+            sec_json["mcpServers"]["aether"]["command"],
+            r"C:\Users\Dev\AppData\Local\Aether\Aether.exe"
+        );
+
         // Verify embedded SKILL.md was written identically
         let installed_skill = fs::read_to_string(&report.skill_path).unwrap();
         assert_eq!(installed_skill, EMBEDDED_SKILL_MD);
@@ -341,7 +517,6 @@ mod tests {
         assert!(installed_skill.contains("aether_swarm_run"));
         assert!(installed_skill.contains("skydive"));
         assert!(installed_skill.contains("burst"));
-        assert!(installed_skill.contains("team"));
     }
 
     #[test]

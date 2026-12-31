@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::protocol::{builtin_quick_tasks, OperatingMode, QuickTask};
+use crate::protocol::{builtin_quick_tasks, OperatingMode, PaceMode, QuickTask};
 
 /// Maximum number of user-created custom Quick Drawer tasks persisted in `config.json`.
 pub const MAX_CUSTOM_TASKS: usize = 64;
@@ -25,11 +25,15 @@ fn default_true() -> bool {
     true
 }
 
+fn default_false() -> bool {
+    false
+}
+
 fn default_ptt_hotkey() -> String {
     DEFAULT_PTT_HOTKEY.to_string()
 }
 
-/// Resolve the canonical OS configuration file path for Aether v4.0:
+/// Resolve the canonical OS configuration file path for Aether v5.0:
 /// - Explicit `AETHER_CONFIG_PATH` override if set and non-empty
 /// - Windows: `%APPDATA%\Aether\config.json`
 /// - Unix/macOS: `~/.config/aether/config.json`
@@ -97,35 +101,43 @@ fn is_builtin_task_id(id: &str) -> bool {
 /// Serializable user configuration schema stored in `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AetherConfig {
-    /// Active cursor operating mode (`Skydive` 1-cursor ultra-fast by default).
+    /// Active cursor operating mode (`Skydive` 1-cursor smooth default; `Burst` multi-cursor).
     #[serde(default)]
     pub mode: OperatingMode,
-    /// Last dragged `(x, y)` physical screen position of the movable Liquid Glass Prompt Bar.
+    /// OpenAI Skydive cursor speed preset (`Smooth`="Slow", `Fast`="Skydive" default, `Insane`="Fast").
     #[serde(default)]
-    pub prompt_bar_pos: Option<(i32, i32)>,
+    pub pace: PaceMode,
+    /// Last dragged `(x, y)` physical screen position of the floating Live Voice Pill.
+    #[serde(default, alias = "prompt_bar_pos")]
+    pub voice_pill_pos: Option<(i32, i32)>,
     /// User-defined Quick Drawer tasks appended after built-in YouTube / Chrome / GitHub cards.
     #[serde(default)]
     pub custom_tasks: Vec<QuickTask>,
-    /// Whether Push-to-Talk / Live Voice capture is enabled.
+    /// Whether Live Voice microphone access is allowed when started from the Main Menu.
     #[serde(default = "default_true")]
     pub voice_enabled: bool,
     /// Global Push-to-Talk shortcut chord (default `"Ctrl+Space"`).
     #[serde(default = "default_ptt_hotkey")]
     pub ptt_hotkey: String,
-    /// Whether the movable Liquid Glass Prompt Bar is currently visible on screen.
-    #[serde(default = "default_true")]
+    /// Legacy field kept for deserialization compatibility; Live Voice always starts OFF on boot.
+    #[serde(default = "default_false")]
     pub prompt_bar_visible: bool,
+    /// Whether `Aether.exe --mcp` may auto-launch the GUI daemon if closed (**default `false`** so killing Aether stays killed!).
+    #[serde(default = "default_false")]
+    pub auto_wake_daemon: bool,
 }
 
 impl Default for AetherConfig {
     fn default() -> Self {
         Self {
             mode: OperatingMode::Skydive,
-            prompt_bar_pos: None,
+            pace: PaceMode::Fast,
+            voice_pill_pos: None,
             custom_tasks: Vec::new(),
             voice_enabled: true,
             ptt_hotkey: DEFAULT_PTT_HOTKEY.to_string(),
-            prompt_bar_visible: true,
+            prompt_bar_visible: false,
+            auto_wake_daemon: false,
         }
     }
 }
@@ -331,16 +343,16 @@ impl ConfigStore {
         Ok(snap)
     }
 
-    /// Current persisted movable Prompt Bar screen coordinates, if previously dragged by the user.
-    pub fn prompt_bar_pos(&self) -> Option<(i32, i32)> {
-        self.read_guard().prompt_bar_pos
+    /// Active Skydive cursor speed preset (`PaceMode::Fast` = `"Skydive"` default).
+    pub fn pace(&self) -> PaceMode {
+        self.read_guard().pace
     }
 
-    /// Update and atomically persist the movable Prompt Bar `(x, y)` screen coordinates.
-    pub fn set_prompt_bar_pos(&self, pos: Option<(i32, i32)>) -> Result<AetherConfig, String> {
+    /// Update and atomically persist the Skydive cursor speed preset.
+    pub fn set_pace(&self, pace: PaceMode) -> Result<AetherConfig, String> {
         let snap = {
             let mut cfg = self.write_guard();
-            cfg.prompt_bar_pos = pos;
+            cfg.pace = pace;
             cfg.clone()
         };
         if let Some(ref path) = self.path {
@@ -349,25 +361,63 @@ impl ConfigStore {
         Ok(snap)
     }
 
-    /// Whether the movable Liquid Glass Prompt Bar is marked visible.
-    pub fn prompt_bar_visible(&self) -> bool {
-        self.read_guard().prompt_bar_visible
+    /// Current persisted floating Live Voice Pill screen coordinates, if dragged by the user.
+    pub fn voice_pill_pos(&self) -> Option<(i32, i32)> {
+        self.read_guard().voice_pill_pos
     }
 
-    /// Toggle and persist movable Prompt Bar visibility, returning the new visibility state.
-    pub fn toggle_prompt_bar_visible(&self) -> Result<bool, String> {
-        let (visible, snap) = {
+    /// Update and atomically persist the floating Live Voice Pill `(x, y)` coordinates.
+    pub fn set_voice_pill_pos(&self, pos: Option<(i32, i32)>) -> Result<AetherConfig, String> {
+        let snap = {
             let mut cfg = self.write_guard();
-            cfg.prompt_bar_visible = !cfg.prompt_bar_visible;
-            (cfg.prompt_bar_visible, cfg.clone())
+            cfg.voice_pill_pos = pos;
+            cfg.clone()
         };
         if let Some(ref path) = self.path {
             snap.save_to_path(path)?;
         }
-        Ok(visible)
+        Ok(snap)
     }
 
-    /// Whether Live Voice Push-to-Talk is enabled.
+    /// Legacy alias forwarding to [`Self::voice_pill_pos`].
+    pub fn prompt_bar_pos(&self) -> Option<(i32, i32)> {
+        self.voice_pill_pos()
+    }
+
+    /// Legacy alias forwarding to [`Self::set_voice_pill_pos`].
+    pub fn set_prompt_bar_pos(&self, pos: Option<(i32, i32)>) -> Result<AetherConfig, String> {
+        self.set_voice_pill_pos(pos)
+    }
+
+    /// Whether `Aether.exe --mcp` is allowed to auto-launch the GUI daemon when closed (default `false`).
+    pub fn auto_wake_daemon(&self) -> bool {
+        self.read_guard().auto_wake_daemon
+    }
+
+    /// Update and atomically persist `auto_wake_daemon`.
+    pub fn set_auto_wake_daemon(&self, enabled: bool) -> Result<AetherConfig, String> {
+        let snap = {
+            let mut cfg = self.write_guard();
+            cfg.auto_wake_daemon = enabled;
+            cfg.clone()
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(snap)
+    }
+
+    /// Whether the Live Voice pill visibility preference is set (always `false` on fresh boot).
+    pub fn prompt_bar_visible(&self) -> bool {
+        false
+    }
+
+    /// Legacy compatibility toggle (no-op returning `false` since Prompt Bar was replaced by Live Voice Call).
+    pub fn toggle_prompt_bar_visible(&self) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Whether Live Voice microphone access is allowed when started from the Main Menu.
     pub fn voice_enabled(&self) -> bool {
         self.read_guard().voice_enabled
     }
@@ -509,16 +559,19 @@ mod tests {
 
     fn unique_temp_config_path(label: &str) -> PathBuf {
         std::env::temp_dir()
-            .join(format!("aether_v4_cfg_test_{label}_{}", Uuid::new_v4().simple()))
+            .join(format!("aether_v5_cfg_test_{label}_{}", Uuid::new_v4().simple()))
             .join("Aether")
             .join("config.json")
     }
 
     #[test]
-    fn default_config_uses_skydive_ctrl_space_and_three_builtins() {
+    fn default_config_uses_skydive_no_autowake_and_voice_off() {
         let store = ConfigStore::new_in_memory(AetherConfig::default());
         assert_eq!(store.mode(), OperatingMode::Skydive);
-        assert_eq!(store.prompt_bar_pos(), None);
+        assert_eq!(store.pace(), PaceMode::Fast);
+        assert_eq!(store.voice_pill_pos(), None);
+        assert!(!store.prompt_bar_visible());
+        assert!(!store.auto_wake_daemon());
         assert!(store.voice_enabled());
         assert_eq!(store.ptt_hotkey(), "Ctrl+Space");
 
@@ -530,15 +583,16 @@ mod tests {
     }
 
     #[test]
-    fn atomic_save_and_reload_persists_mode_prompt_pos_voice_and_custom_tasks() {
+    fn atomic_save_and_reload_persists_mode_pace_voice_pos_and_custom_tasks() {
         let path = unique_temp_config_path("roundtrip");
         let store = ConfigStore::load_from_path(&path);
         assert_eq!(store.mode(), OperatingMode::Skydive);
 
-        store.set_mode(OperatingMode::Team).expect("set_mode");
+        store.set_mode(OperatingMode::Burst).expect("set_mode");
+        store.set_pace(PaceMode::Smooth).expect("set_pace");
         store
-            .set_prompt_bar_pos(Some((640, 940)))
-            .expect("set_prompt_bar_pos");
+            .set_voice_pill_pos(Some((640, 48)))
+            .expect("set_voice_pill_pos");
         let voice_after = store.toggle_voice().expect("toggle_voice");
         assert!(!voice_after);
         store
@@ -547,14 +601,14 @@ mod tests {
 
         let all = store
             .add_custom_task(QuickTask {
-                id: String::new(), // auto-slugified
+                id: String::new(),
                 title: "Docs RS".to_string(),
                 subtitle: "Search Rust crate docs".to_string(),
                 icon: "custom".to_string(),
                 url: Some("https://docs.rs/releases/search?query={query}".to_string()),
                 prompt_template: None,
                 app_name: Some("chrome".to_string()),
-                builtin: true, // must be forced to false!
+                builtin: true,
             })
             .expect("add_custom_task");
         assert_eq!(all.len(), 4);
@@ -563,8 +617,10 @@ mod tests {
 
         // Reload fresh ConfigStore from disk and verify every persisted field
         let reloaded = ConfigStore::load_from_path(&path);
-        assert_eq!(reloaded.mode(), OperatingMode::Team);
-        assert_eq!(reloaded.prompt_bar_pos(), Some((640, 940)));
+        assert_eq!(reloaded.mode(), OperatingMode::Burst);
+        assert_eq!(reloaded.pace(), PaceMode::Smooth);
+        assert_eq!(reloaded.voice_pill_pos(), Some((640, 48)));
+        assert!(!reloaded.auto_wake_daemon());
         assert!(!reloaded.voice_enabled());
         assert_eq!(reloaded.ptt_hotkey(), "Alt+Space");
         assert_eq!(reloaded.all_quick_tasks().len(), 4);
@@ -580,21 +636,33 @@ mod tests {
         let reloaded_again = ConfigStore::load_from_path(&path);
         assert_eq!(reloaded_again.all_quick_tasks().len(), 3);
 
-        // Clean up temp test directory
         if let Some(root) = path.parent().and_then(Path::parent) {
             let _ = fs::remove_dir_all(root);
         }
     }
 
     #[test]
-    fn corrupt_config_file_gracefully_falls_back_to_skydive_defaults() {
+    fn corrupt_and_legacy_config_files_load_safely() {
         let path = unique_temp_config_path("corrupt");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"{ not valid json !!!").unwrap();
 
         let store = ConfigStore::load_from_path(&path);
         assert_eq!(store.mode(), OperatingMode::Skydive);
+        assert_eq!(store.pace(), PaceMode::Fast);
         assert_eq!(store.all_quick_tasks().len(), 3);
+
+        // Legacy v4 config with mode="team" and prompt_bar_pos migrates seamlessly
+        fs::write(
+            &path,
+            br#"{"mode":"team","prompt_bar_pos":[500,800],"prompt_bar_visible":true}"#,
+        )
+        .unwrap();
+        let legacy = ConfigStore::load_from_path(&path);
+        assert_eq!(legacy.mode(), OperatingMode::Burst);
+        assert_eq!(legacy.voice_pill_pos(), Some((500, 800)));
+        assert!(!legacy.prompt_bar_visible());
+        assert!(!legacy.auto_wake_daemon());
 
         if let Some(root) = path.parent().and_then(Path::parent) {
             let _ = fs::remove_dir_all(root);
