@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,8 +34,8 @@ use crate::protocol::{
     norm_to_px, CursorLane, CursorRole, CursorState, DaemonStatus, FlBeatRequest, FlBeatResult,
     FocusOrOpenRequest, IpcCommand, IpcRequestEnvelope, IpcResponse, IpcResponseEnvelope,
     LaneRunResult, ObserveRequest, OperatingMode, PaceMode, PromptRouteKind, PromptSubmitRequest,
-    PromptSubmitResult, SwarmAction, SwarmRunRequest, SwarmRunResult, UiElement,
-    VoiceState, AETHER_VERSION, MAX_CURSORS,
+    PromptSubmitResult, SwarmAction, SwarmRunRequest, SwarmRunResult, UiElement, VoiceState,
+    WindowInfo, AETHER_VERSION, MAX_CURSORS,
 };
 use crate::voice::VoiceEngine;
 
@@ -86,6 +87,7 @@ pub struct AppState {
     pub pending_prompts: Arc<Mutex<VecDeque<PromptSubmitRequest>>>,
     pub cached_uia: Arc<Mutex<Vec<UiElement>>>,
     pub cached_uia_meta: Arc<Mutex<Option<(Instant, u64)>>>,
+    pub shimmer_gen: Arc<AtomicU64>,
     pub physics: SharedPhysics,
     pub memory: SessionMemory,
     pub kill_switch: Arc<KillSwitch>,
@@ -190,32 +192,32 @@ impl AppState {
             .clone()
     }
 
+    fn uia_needs_refresh(&self, fg_hwnd: u64) -> bool {
+        let empty = self
+            .cached_uia
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if empty {
+            return true;
+        }
+        let meta = self
+            .cached_uia_meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *meta {
+            Some((ts, prev_hwnd)) => {
+                ts.elapsed() > UIA_CACHE_MAX_AGE
+                    || (fg_hwnd != 0 && prev_hwnd != 0 && prev_hwnd != fg_hwnd)
+            }
+            None => true,
+        }
+    }
+
     /// Return fresh cached UIA elements, refreshing via `observer.inspect_uia(160)` if empty,
     /// older than `750ms`, or when the foreground window `HWND` changed.
     pub fn fresh_uia_for_hwnd(&self, fg_hwnd: u64) -> Vec<UiElement> {
-        let needs_refresh = {
-            let empty = self
-                .cached_uia
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_empty();
-            if empty {
-                true
-            } else {
-                let meta = self
-                    .cached_uia_meta
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                match *meta {
-                    Some((ts, prev_hwnd)) => {
-                        ts.elapsed() > UIA_CACHE_MAX_AGE
-                            || (fg_hwnd != 0 && prev_hwnd != 0 && prev_hwnd != fg_hwnd)
-                    }
-                    None => true,
-                }
-            }
-        };
-        if needs_refresh {
+        if self.uia_needs_refresh(fg_hwnd) {
             let fresh = self.observer.inspect_uia(160);
             self.update_cached_uia_for_hwnd(fresh.clone(), fg_hwnd);
             fresh
@@ -224,11 +226,57 @@ impl AppState {
         }
     }
 
+    /// Offload window enumeration and any UIA cache refresh onto Tokio's blocking pool.
+    pub async fn fresh_windows_and_uia(&self) -> (Vec<WindowInfo>, Vec<UiElement>) {
+        let obs = self.observer.clone();
+        let open_windows = tokio::task::spawn_blocking(move || obs.enumerate_windows())
+            .await
+            .unwrap_or_default();
+        let fg_hwnd = open_windows
+            .iter()
+            .find(|w| w.is_foreground)
+            .map(|w| w.hwnd)
+            .unwrap_or(0);
+        let elements = if self.uia_needs_refresh(fg_hwnd) {
+            let obs = self.observer.clone();
+            let fresh = tokio::task::spawn_blocking(move || obs.inspect_uia(160))
+                .await
+                .unwrap_or_default();
+            self.update_cached_uia_for_hwnd(fresh.clone(), fg_hwnd);
+            fresh
+        } else {
+            self.snapshot_cached_uia()
+        };
+        (open_windows, elements)
+    }
+
+    /// Enable the glass thinking shimmer, returning the monotonic generation token for auto-timeout.
+    pub fn enable_thinking_shimmer(&self) -> u64 {
+        let gen = self.shimmer_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let mut eng = self.physics.lock().unwrap_or_else(|e| e.into_inner());
+            eng.set_thinking_shimmer(true);
+        }
+        self.glass.wake();
+        gen
+    }
+
+    /// Clear the glass thinking shimmer and invalidate any pending timeout generation.
+    pub fn clear_thinking_shimmer(&self) {
+        self.shimmer_gen.fetch_add(1, Ordering::AcqRel);
+        {
+            let mut eng = self.physics.lock().unwrap_or_else(|e| e.into_inner());
+            eng.set_thinking_shimmer(false);
+        }
+        self.glass.wake();
+    }
+
     /// Execute an immediate `<1ms` emergency stop: trip kill switch, release held input modifiers,
     /// clear thinking shimmer & voice RMS, snap all cursors back to the right-side dock, and hide overlay.
     pub fn emergency_stop(&self, reason: &str) {
         self.kill_switch.trip();
         self.arbiter.release_all_modifiers_sync();
+        self.shimmer_gen.fetch_add(1, Ordering::AcqRel);
         {
             let mut eng = self.physics.lock().unwrap_or_else(|e| e.into_inner());
             eng.set_listening_rms(0.0);
@@ -306,6 +354,7 @@ impl SwarmExecutor {
 
         // Sync screen metrics, operating mode, pace override, and staged Coach annotations.
         let (screen_w, screen_h, _dpi) = state.arbiter.screen_metrics();
+        state.shimmer_gen.fetch_add(1, Ordering::AcqRel);
         {
             let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
             eng.set_screen_size(screen_w, screen_h);
@@ -573,7 +622,13 @@ async fn execute_single_lane(
                 if allow_uia_fast_path && !*raw_px {
                     let nx = x.clamp(0.0, 999.0).round() as u16;
                     let ny = y.clamp(0.0, 999.0).round() as u16;
-                    if let Ok(true) = observer.try_uia_invoke_at_norm(nx, ny) {
+                    let obs_u = observer.clone();
+                    let invoked = tokio::task::spawn_blocking(move || obs_u.try_uia_invoke_at_norm(nx, ny))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or(false);
+                    if invoked {
                         actions_completed += 1;
                         logs.push(format!("uia_invoke ({nx},{ny})"));
                         let delay_ms = pace.inter_action_delay_ms();
@@ -730,7 +785,16 @@ async fn execute_single_lane(
                         let nx = tx.clamp(0.0, 999.0).round() as u16;
                         let ny = ty.clamp(0.0, 999.0).round() as u16;
                         if let Some(el_id) = find_cached_editable_element(&cached_uia, nx, ny) {
-                            if let Ok(true) = observer.try_uia_set_value(el_id, text) {
+                            let obs_u = observer.clone();
+                            let text_own = text.clone();
+                            let updated = tokio::task::spawn_blocking(move || {
+                                obs_u.try_uia_set_value(el_id, &text_own)
+                            })
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or(false);
+                            if updated {
                                 actions_completed += 1;
                                 logs.push(format!(
                                     "uia_set_value id={el_id} ({} chars)",
@@ -1113,16 +1177,32 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
         IpcCommand::Observe(req) => {
             let fl_status = state.fl.get_status();
             state.memory.sync_fl_status(&fl_status);
-            match state.observer.observe(&req, &state.memory, Some(fl_status)) {
-                Ok(obs) => {
+            let obs_runner = state.observer.clone();
+            let mem_runner = state.memory.clone();
+            let req_clone = req.clone();
+            let join_res = tokio::task::spawn_blocking(move || {
+                obs_runner.observe(&req_clone, &mem_runner, Some(fl_status))
+            })
+            .await;
+            match join_res {
+                Ok(Ok(obs)) => {
                     if req.include_uia {
-                        state.update_cached_uia(obs.uia_elements.clone());
+                        let fg_hwnd = obs
+                            .foreground_window
+                            .as_ref()
+                            .map(|w| w.hwnd)
+                            .unwrap_or(0);
+                        state.update_cached_uia_for_hwnd(obs.uia_elements.clone(), fg_hwnd);
                     }
                     IpcResponse::Observe(Box::new(obs))
                 }
-                Err(err) => IpcResponse::Error {
+                Ok(Err(err)) => IpcResponse::Error {
                     code: "OBSERVE_FAILED".to_string(),
                     message: err,
+                },
+                Err(err) => IpcResponse::Error {
+                    code: "OBSERVE_FAILED".to_string(),
+                    message: format!("Observe worker failed: {err}"),
                 },
             }
         }
@@ -1231,7 +1311,6 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
         IpcCommand::ToggleVoiceCall => {
             let voice_state = state.voice.toggle_call();
             state.glass.set_voice_state(voice_state.clone());
-            state.glass.set_voice_pill_visible(voice_state.is_call_open());
             state.glass.wake();
             IpcResponse::Voice {
                 state: voice_state,
@@ -1246,7 +1325,6 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
                 state.voice.end_call()
             };
             state.glass.set_voice_state(voice_state.clone());
-            state.glass.set_voice_pill_visible(voice_state.is_call_open());
             state.glass.wake();
             IpcResponse::Voice {
                 state: voice_state,
@@ -1318,7 +1396,15 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
         }
 
         IpcCommand::Shutdown => {
-            state.request_shutdown();
+            let _ = state.shutdown_tx.send(true);
+            let voice = state.voice.clone();
+            let ks = Arc::clone(&state.kill_switch);
+            let glass = state.glass.clone();
+            tokio::task::spawn_blocking(move || {
+                voice.shutdown();
+                ks.shutdown();
+                glass.shutdown();
+            });
             IpcResponse::Ack {
                 message: "Aether daemon shutting down".to_string(),
             }
@@ -1326,20 +1412,21 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
     }
 }
 
-fn schedule_shimmer_timeout(state: &AppState, qid_present: bool) {
-    if !qid_present {
-        return;
-    }
+fn schedule_shimmer_timeout(state: &AppState, expected_gen: u64) {
     let physics = Arc::clone(&state.physics);
     let glass = state.glass.clone();
     let pending = Arc::clone(&state.pending_prompts);
+    let shimmer_gen = Arc::clone(&state.shimmer_gen);
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(2500)).await;
+        if shimmer_gen.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
         let still_waiting = pending
             .lock()
             .map(|q| !q.is_empty())
             .unwrap_or(false);
-        if still_waiting {
+        if still_waiting && shimmer_gen.load(Ordering::Acquire) == expected_gen {
             if let Ok(mut eng) = physics.lock() {
                 eng.set_thinking_shimmer(false);
             }
@@ -1428,12 +1515,8 @@ async fn handle_submit_prompt(state: &AppState, req: PromptSubmitRequest) -> Pro
                     from_voice: req.from_voice,
                 };
                 let qid = state.enqueue_pending_prompt(queued);
-                {
-                    let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
-                    eng.set_thinking_shimmer(true);
-                }
-                state.glass.wake();
-                schedule_shimmer_timeout(state, true);
+                let shimmer_gen = state.enable_thinking_shimmer();
+                schedule_shimmer_timeout(state, shimmer_gen);
                 return PromptSubmitResult {
                     ok: true,
                     route: PromptRouteKind::QueuedForBrain,
@@ -1448,14 +1531,8 @@ async fn handle_submit_prompt(state: &AppState, req: PromptSubmitRequest) -> Pro
         }
     }
 
-    // 2. Refresh live window list & stale/empty UIA cache before instant command routing
-    let open_windows = state.observer.enumerate_windows();
-    let fg_hwnd = open_windows
-        .iter()
-        .find(|w| w.is_foreground)
-        .map(|w| w.hwnd)
-        .unwrap_or(0);
-    let cached_uia = state.fresh_uia_for_hwnd(fg_hwnd);
+    // 2. Refresh live window list & stale/empty UIA cache off the Tokio runtime
+    let (open_windows, cached_uia) = state.fresh_windows_and_uia().await;
     let custom_tasks = state.config.custom_tasks();
 
     if let Some(route) = try_route_instant_with_windows(
@@ -1599,7 +1676,11 @@ async fn handle_submit_prompt(state: &AppState, req: PromptSubmitRequest) -> Pro
                         }
 
                         trigger_visual_click(&state.physics, &state.glass, 0, Some((px, py)), &summary);
-                        let invoked = matches!(state.observer.try_uia_invoke(el_id), Ok(true));
+                        let obs = state.observer.clone();
+                        let invoked = matches!(
+                            tokio::task::spawn_blocking(move || obs.try_uia_invoke(el_id)).await,
+                            Ok(Ok(true))
+                        );
                         if !invoked {
                             let _ = state
                                 .arbiter
@@ -1659,12 +1740,8 @@ async fn handle_submit_prompt(state: &AppState, req: PromptSubmitRequest) -> Pro
                     from_voice: req.from_voice,
                 };
                 let qid = state.enqueue_pending_prompt(queued);
-                {
-                    let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
-                    eng.set_thinking_shimmer(true);
-                }
-                state.glass.wake();
-                schedule_shimmer_timeout(state, true);
+                let shimmer_gen = state.enable_thinking_shimmer();
+                schedule_shimmer_timeout(state, shimmer_gen);
                 return PromptSubmitResult {
                     ok: true,
                     route: PromptRouteKind::QueuedForBrain,
@@ -1687,12 +1764,8 @@ async fn handle_submit_prompt(state: &AppState, req: PromptSubmitRequest) -> Pro
         from_voice: req.from_voice,
     };
     let qid = state.enqueue_pending_prompt(queued);
-    {
-        let mut eng = state.physics.lock().unwrap_or_else(|e| e.into_inner());
-        eng.set_thinking_shimmer(true);
-    }
-    state.glass.wake();
-    schedule_shimmer_timeout(state, true);
+    let shimmer_gen = state.enable_thinking_shimmer();
+    schedule_shimmer_timeout(state, shimmer_gen);
 
     PromptSubmitResult {
         ok: true,
@@ -1722,7 +1795,10 @@ pub async fn run_http_server(
 
     tracing::info!("Aether v{AETHER_VERSION} loopback IPC + Streamable HTTP MCP listening on http://{bind_addr}");
 
+    let mut conns = tokio::task::JoinSet::new();
+
     loop {
+        while conns.try_join_next().is_some() {}
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
@@ -1734,7 +1810,7 @@ pub async fn run_http_server(
                 match accept_res {
                     Ok((stream, _peer)) => {
                         let st = Arc::clone(&state);
-                        tokio::spawn(async move {
+                        conns.spawn(async move {
                             if let Err(err) = handle_http_connection(stream, st).await {
                                 tracing::debug!("IPC HTTP connection closed with note: {err}");
                             }
@@ -1746,6 +1822,22 @@ pub async fn run_http_server(
                     }
                 }
             }
+        }
+    }
+
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    while !conns.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= drain_deadline {
+            conns.abort_all();
+            break;
+        }
+        if tokio::time::timeout(drain_deadline - now, conns.join_next())
+            .await
+            .is_err()
+        {
+            conns.abort_all();
+            break;
         }
     }
 
@@ -2309,6 +2401,7 @@ mod tests {
             pending_prompts: Arc::new(Mutex::new(VecDeque::new())),
             cached_uia: Arc::new(Mutex::new(Vec::new())),
             cached_uia_meta: Arc::new(Mutex::new(None)),
+            shimmer_gen: Arc::new(AtomicU64::new(0)),
             physics,
             memory,
             kill_switch,

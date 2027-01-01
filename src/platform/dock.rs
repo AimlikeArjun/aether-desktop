@@ -90,6 +90,7 @@ pub enum UiCommand {
     ToggleDrawer,
     AddCustomTask(QuickTask),
     RemoveCustomTask { id: String },
+    SetVoicePillPos(i32, i32),
     ToggleVoice,
     EmergencyStop,
     ConnectAntigravity,
@@ -304,14 +305,9 @@ pub struct PopoverState {
 
 impl Default for PopoverState {
     fn default() -> Self {
-        let connected = crate::installer::is_antigravity_connected();
         Self {
-            antigravity_connected: connected,
-            status_pill_text: if connected {
-                "Antigravity Ready".to_string()
-            } else {
-                "Not Connected".to_string()
-            },
+            antigravity_connected: false,
+            status_pill_text: "Not Connected".to_string(),
             toast_override: None,
             voice_call_open: false,
             active_mode: OperatingMode::Skydive,
@@ -324,8 +320,7 @@ impl Default for PopoverState {
 }
 
 impl PopoverState {
-    pub fn refresh_connection_status(&mut self) {
-        let connected = crate::installer::is_antigravity_connected();
+    pub fn set_antigravity_connected(&mut self, connected: bool) {
         self.antigravity_connected = connected;
         self.status_pill_text = if connected {
             "Antigravity Ready".to_string()
@@ -334,17 +329,26 @@ impl PopoverState {
         };
     }
 
+    pub fn refresh_connection_status(&mut self) {
+        let connected = crate::installer::is_antigravity_connected();
+        self.set_antigravity_connected(connected);
+    }
+
     pub fn set_toast(&mut self, text: String, ttl_ms: u64) {
         self.toast_override = Some((text, Instant::now() + Duration::from_millis(ttl_ms.max(500))));
     }
 
-    pub fn effective_status_text(&self) -> &str {
+    pub fn active_toast(&self) -> Option<&str> {
         if let Some((text, deadline)) = &self.toast_override {
             if Instant::now() < *deadline {
-                return text.as_str();
+                return Some(text.as_str());
             }
         }
-        self.status_pill_text.as_str()
+        None
+    }
+
+    pub fn effective_status_text(&self) -> &str {
+        self.active_toast().unwrap_or(self.status_pill_text.as_str())
     }
 
     pub fn expire_toast_if_needed(&mut self) -> bool {
@@ -376,6 +380,8 @@ pub enum DrawerAction {
     SelectPace(PaceMode),
     RunTask(String),
     RemoveTask(String),
+    ScrollTasksUp,
+    ScrollTasksDown,
     OpenAddForm,
     FocusAddTitle,
     FocusAddTarget,
@@ -390,6 +396,7 @@ pub enum DrawerAction {
 pub struct DrawerState {
     pub pace: PaceMode,
     pub tasks: Vec<QuickTask>,
+    pub task_scroll: usize,
     pub hovered_task_id: Option<String>,
     pub hovered_pace: Option<PaceMode>,
     pub hovered_setup: Option<u8>,
@@ -406,6 +413,7 @@ impl Default for DrawerState {
         Self {
             pace: PaceMode::Fast,
             tasks: builtin_quick_tasks(),
+            task_scroll: 0,
             hovered_task_id: None,
             hovered_pace: None,
             hovered_setup: None,
@@ -423,6 +431,24 @@ impl DrawerState {
     pub fn sync_from_config(&mut self, config: &ConfigStore) {
         self.tasks = config.all_quick_tasks();
         self.pace = config.pace();
+        self.clamp_scroll();
+    }
+
+    pub fn max_scroll(&self) -> usize {
+        self.tasks.len().saturating_sub(4)
+    }
+
+    pub fn scroll_offset(&self) -> usize {
+        self.task_scroll.min(self.max_scroll())
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        self.task_scroll = self.task_scroll.min(self.max_scroll());
+    }
+
+    pub fn scroll_by(&mut self, delta: isize) {
+        let next = (self.scroll_offset() as isize + delta).clamp(0, self.max_scroll() as isize);
+        self.task_scroll = next as usize;
     }
 
     /// Commit the inline `+ Add` form into a `QuickTask` if title is non-empty.
@@ -488,6 +514,9 @@ struct DrawerLayout {
     close_r: f32,
     pace_y: f32,
     pace_h: f32,
+    scroll_up_x: f32,
+    scroll_dn_x: f32,
+    scroll_w: f32,
     add_btn_x: f32,
     add_btn_y: f32,
     add_btn_w: f32,
@@ -504,6 +533,10 @@ fn drawer_layout() -> DrawerLayout {
     let inner_w = (DRAWER_WIDTH as f32) - GLASS_PAD * 2.0; // 232
     let content_x = inner_x + 12.0; // 20
     let content_w = inner_w - 24.0; // 208
+    let add_btn_x = content_x + content_w - 48.0; // 180
+    let add_btn_y = GLASS_PAD + 91.0; // 99
+    let add_btn_h = 17.0;
+    let scroll_w = 19.0;
     DrawerLayout {
         content_x,
         content_w,
@@ -512,10 +545,13 @@ fn drawer_layout() -> DrawerLayout {
         close_r: 11.0,
         pace_y: GLASS_PAD + 52.0, // 60
         pace_h: 30.0,
-        add_btn_x: content_x + content_w - 48.0,
-        add_btn_y: GLASS_PAD + 91.0, // 99
+        scroll_up_x: add_btn_x - scroll_w * 2.0 - 8.0,
+        scroll_dn_x: add_btn_x - scroll_w - 4.0,
+        scroll_w,
+        add_btn_x,
+        add_btn_y,
         add_btn_w: 48.0,
-        add_btn_h: 17.0,
+        add_btn_h,
         tasks_y: GLASS_PAD + 112.0, // 120
         task_row_h: 27.0,
         setup_shortcut_y: GLASS_PAD + 245.0, // 253
@@ -564,7 +600,18 @@ pub fn hit_test_drawer(x: f32, y: f32, state: &DrawerState) -> Option<DrawerActi
         return Some(DrawerAction::SelectPace(pace));
     }
 
-    // 2. "+ Add" quick button next to QUICK OPEN header
+    // 2. Scroll chevrons (only when >4 Quick Open items) and "+ Add" quick button
+    if state.tasks.len() > 4
+        && y >= l.add_btn_y - 2.0
+        && y <= l.add_btn_y + l.add_btn_h + 2.0
+    {
+        if x >= l.scroll_up_x && x <= l.scroll_up_x + l.scroll_w {
+            return Some(DrawerAction::ScrollTasksUp);
+        }
+        if x >= l.scroll_dn_x && x <= l.scroll_dn_x + l.scroll_w {
+            return Some(DrawerAction::ScrollTasksDown);
+        }
+    }
     if x >= l.add_btn_x - 2.0
         && x <= l.add_btn_x + l.add_btn_w + 2.0
         && y >= l.add_btn_y - 2.0
@@ -573,8 +620,9 @@ pub fn hit_test_drawer(x: f32, y: f32, state: &DrawerState) -> Option<DrawerActi
         return Some(DrawerAction::OpenAddForm);
     }
 
-    // 3. Quick Open task rows (up to 4 rows visible comfortably above Setup Tools)
-    for (idx, task) in state.tasks.iter().take(4).enumerate() {
+    // 3. Quick Open task rows (4 visible viewport rows backed by `task_scroll` when >4 tasks)
+    let scroll = state.scroll_offset();
+    for (idx, task) in state.tasks.iter().skip(scroll).take(4).enumerate() {
         let ry = l.tasks_y + (idx as f32) * (l.task_row_h + 3.0);
         if x >= l.content_x && x <= l.content_x + l.content_w && y >= ry && y <= ry + l.task_row_h {
             if !task.builtin && x >= l.content_x + l.content_w - 22.0 {
@@ -945,8 +993,15 @@ pub fn render_popover_frame(pixmap: &mut Pixmap, state: &PopoverState) {
     let pill_h = 22.0_f32;
     let pill_x = close_btn.x - 8.0 - pill_w;
     let pill_y = GLASS_PAD + 15.0;
-    let status_rgb = if state.toast_override.is_some() {
-        [0x38, 0xBD, 0xF8, 0xFF]
+    let status_rgb = if let Some(toast) = state.active_toast() {
+        let lower = toast.to_ascii_lowercase();
+        if lower.contains("failed") || lower.contains("error") || lower.contains("not found") {
+            [0xFB, 0x71, 0x85, 0xFF]
+        } else if lower.contains("ready") || lower.contains("created") {
+            [0x34, 0xD3, 0x99, 0xFF]
+        } else {
+            [0x38, 0xBD, 0xF8, 0xFF]
+        }
     } else if state.antigravity_connected {
         [0x34, 0xD3, 0x99, 0xFF]
     } else {
@@ -1337,8 +1392,53 @@ pub fn render_drawer_frame(pixmap: &mut Pixmap, state: &DrawerState) {
         );
     }
 
-    // 2. QUICK OPEN section + compact "+ Add" pill
+    // 2. QUICK OPEN section + optional scroll controls (>4 tasks) + compact "+ Add" pill
     draw_text(pixmap, l.content_x, GLASS_PAD + 95.0, "QUICK OPEN", 0.68, Color::from_rgba8(186, 204, 228, 205));
+    let scroll = state.scroll_offset();
+    if state.tasks.len() > 4 {
+        let can_up = scroll > 0;
+        let can_dn = scroll < state.max_scroll();
+        for (btn_x, up, enabled) in [
+            (l.scroll_up_x, true, can_up),
+            (l.scroll_dn_x, false, can_dn),
+        ] {
+            if let Some(sp) = rounded_rect_path(btn_x, l.add_btn_y, l.scroll_w, l.add_btn_h, l.add_btn_h * 0.5) {
+                let mut sf = Paint::default();
+                sf.set_color(Color::from_rgba8(255, 255, 255, if enabled { 28 } else { 10 }));
+                sf.anti_alias = true;
+                pixmap.fill_path(&sp, &sf, FillRule::Winding, Transform::identity(), None);
+                let cx = btn_x + l.scroll_w * 0.5;
+                let cy = l.add_btn_y + l.add_btn_h * 0.5;
+                let mut pb = PathBuilder::new();
+                if up {
+                    pb.move_to(cx - 3.2, cy + 1.8);
+                    pb.line_to(cx, cy - 2.0);
+                    pb.line_to(cx + 3.2, cy + 1.8);
+                } else {
+                    pb.move_to(cx - 3.2, cy - 1.8);
+                    pb.line_to(cx, cy + 2.0);
+                    pb.line_to(cx + 3.2, cy - 1.8);
+                }
+                if let Some(tri) = pb.finish() {
+                    let mut p = Paint::default();
+                    p.set_color(Color::from_rgba8(240, 249, 255, if enabled { 235 } else { 90 }));
+                    p.anti_alias = true;
+                    pixmap.stroke_path(
+                        &tri,
+                        &p,
+                        &Stroke {
+                            width: 1.4,
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Round,
+                            ..Stroke::default()
+                        },
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
+    }
     if let Some(ap) = rounded_rect_path(l.add_btn_x, l.add_btn_y, l.add_btn_w, l.add_btn_h, l.add_btn_h * 0.5) {
         let mut af = Paint::default();
         af.set_color(Color::from_rgba8(255, 255, 255, 28));
@@ -1354,7 +1454,7 @@ pub fn render_drawer_frame(pixmap: &mut Pixmap, state: &DrawerState) {
         );
     }
 
-    for (idx, task) in state.tasks.iter().take(4).enumerate() {
+    for (idx, task) in state.tasks.iter().skip(scroll).take(4).enumerate() {
         let ry = l.tasks_y + (idx as f32) * (l.task_row_h + 3.0);
         let hovered = state.hovered_task_id.as_deref() == Some(task.id.as_str());
         if let Some(row_r) = rounded_rect_path(l.content_x, ry, l.content_w, l.task_row_h, 11.0) {
@@ -1524,9 +1624,7 @@ impl RightCursorDock {
     }
 
     pub fn set_popover_visible(&mut self, visible: bool) {
-        if visible {
-            self.popover_state.refresh_connection_status();
-        } else {
+        if !visible {
             self.drawer_visible = false;
             self.popover_state.drawer_open = false;
         }
@@ -1605,10 +1703,11 @@ mod win32_glass {
         IDI_APPLICATION, MF_SEPARATOR, MF_STRING, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-        TPM_RETURNCMD, TPM_RIGHTBUTTON, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CHAR, WM_CLOSE,
-        WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CAPTURECHANGED,
+        WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_PAINT,
+        WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     use super::{
@@ -1717,7 +1816,9 @@ mod win32_glass {
         popover_visible: AtomicBool,
         drawer_visible: AtomicBool,
         voice_pill_visible: AtomicBool,
+        antigravity_connected: AtomicBool,
         shutdown_requested: AtomicBool,
+        quit_notified: AtomicBool,
         dock_hwnd_raw: Mutex<isize>,
         slot_anchors: Mutex<Vec<(f32, f32)>>,
         config: Mutex<Option<ConfigStore>>,
@@ -1778,10 +1879,12 @@ mod win32_glass {
         tracking_drawer_mouse: bool,
         tracking_pill_mouse: bool,
         dragging_pill: bool,
+        pill_can_drag: bool,
         pill_down_pos: Option<(i32, i32)>,
         drag_offset: (i32, i32),
         popover_pos: (i32, i32),
         drawer_pos: (i32, i32),
+        quit_posted: bool,
     }
 
     impl UiThreadState {
@@ -1801,6 +1904,23 @@ mod win32_glass {
                     let _ = KillTimer(self.dock_hwnd, TIMER_FAST_120HZ);
                 }
                 self.timer_running = false;
+            }
+        }
+
+        fn sync_120hz_timer(&mut self) {
+            let physics_idle = self
+                .physics
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_completely_idle();
+            let pill_animating = self.voice_pill.visible
+                && (self.voice_pill.voice_state.is_listening()
+                    || matches!(self.voice_pill.voice_state, VoiceState::Transcribing)
+                    || self.voice_pill.show_stop());
+            if !physics_idle || pill_animating {
+                self.ensure_120hz_timer();
+            } else {
+                self.stop_120hz_timer();
             }
         }
 
@@ -1827,11 +1947,13 @@ mod win32_glass {
             let pace = *self.shared.pace_visual.lock().unwrap_or_else(|e| e.into_inner());
             let voice = self.shared.voice_state.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let toast = self.shared.status_toast.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let connected = self.shared.antigravity_connected.load(Ordering::Acquire);
 
             let call_open = voice.is_call_open();
+            let prev_call_open = self.voice_pill.voice_state.is_call_open();
             self.dock.popover_state_mut().active_mode = mode;
             self.dock.popover_state_mut().voice_call_open = call_open;
-            self.dock.popover_state_mut().refresh_connection_status();
+            self.dock.popover_state_mut().set_antigravity_connected(connected);
             if let Some((msg, deadline)) = toast {
                 if Instant::now() < deadline {
                     self.dock.popover_state_mut().toast_override = Some((msg, deadline));
@@ -1839,8 +1961,14 @@ mod win32_glass {
             }
             self.dock.drawer_state_mut().pace = pace;
             self.voice_pill.mode_badge = mode.display_name().to_string();
-            if let VoiceState::SpeakingFeedback { ref text } = voice {
-                self.voice_pill.last_feedback = text.clone();
+            match &voice {
+                VoiceState::Idle => self.voice_pill.clear_feedback(),
+                VoiceState::Listening { partial_text, .. } if !partial_text.trim().is_empty() => {
+                    self.voice_pill.clear_feedback();
+                }
+                VoiceState::Transcribing => self.voice_pill.clear_feedback(),
+                VoiceState::SpeakingFeedback { text } => self.voice_pill.set_feedback(text.clone()),
+                _ => {}
             }
             self.voice_pill.voice_state = voice;
             if let Some(cfg) = self.shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone() {
@@ -1858,7 +1986,7 @@ mod win32_glass {
             }
             if call_open && !self.voice_pill.visible {
                 self.show_voice_pill(true);
-            } else if !call_open && self.voice_pill.visible && !matches!(self.voice_pill.voice_state, VoiceState::Error(_)) {
+            } else if !call_open && (prev_call_open || self.voice_pill.visible) {
                 self.show_voice_pill(false);
             }
         }
@@ -1924,6 +2052,9 @@ mod win32_glass {
                         self.voice_pill.adaptive_tint = next;
                         changed_pill = true;
                     }
+                }
+                if self.voice_pill.expire_feedback_if_needed() {
+                    changed_pill = true;
                 }
             }
 
@@ -2086,14 +2217,19 @@ mod win32_glass {
                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
                     );
                 }
-                self.ensure_120hz_timer();
+                self.sync_120hz_timer();
                 self.ensure_tint_timer();
             } else {
+                self.dragging_pill = false;
+                self.pill_can_drag = false;
+                self.pill_down_pos = None;
                 self.voice_pill.hovered_action = None;
                 self.voice_pill.hover_pos = None;
+                self.voice_pill.clear_feedback();
                 unsafe {
                     let _ = ShowWindow(self.voice_pill_hwnd, SW_HIDE);
                 }
+                self.sync_120hz_timer();
             }
         }
 
@@ -2119,6 +2255,7 @@ mod win32_glass {
                     || frame.thinking_shimmer
                     || frame.has_active_motion);
 
+            let _ = self.voice_pill.expire_feedback_if_needed();
             self.voice_pill.has_active_motion = frame.has_active_motion;
             self.voice_pill.thinking_shimmer = frame.thinking_shimmer;
             self.voice_pill.shimmer_phase = frame.thinking_shimmer_phase;
@@ -2140,7 +2277,7 @@ mod win32_glass {
             unsafe {
                 let Ok(menu) = CreatePopupMenu() else { return; };
                 let item_toggle = wide_null("Open Aether Menu");
-                let item_voice = wide_null(if self.voice_pill.visible {
+                let item_voice = wide_null(if self.dock.popover_state().voice_call_open {
                     "End Live Voice"
                 } else {
                     "Start Live Voice"
@@ -2171,6 +2308,7 @@ mod win32_glass {
                 )
                 .0 as u32;
                 let _ = DestroyMenu(menu);
+                let _ = PostMessageW(self.dock_hwnd, WM_NULL, WPARAM(0), LPARAM(0));
 
                 match cmd {
                     MENU_TOGGLE_MENU => {
@@ -2178,8 +2316,23 @@ mod win32_glass {
                         self.show_popover(next);
                     }
                     MENU_TOGGLE_VOICE => {
-                        let next = !self.voice_pill.visible;
+                        let next = !self.dock.popover_state().voice_call_open;
+                        self.dock.popover_state_mut().voice_call_open = next;
+                        {
+                            let mut vs = self.shared.voice_state.lock().unwrap_or_else(|e| e.into_inner());
+                            *vs = if next {
+                                VoiceState::Listening {
+                                    rms: 0.0,
+                                    partial_text: String::new(),
+                                }
+                            } else {
+                                VoiceState::Idle
+                            };
+                        }
                         self.show_voice_pill(next);
+                        if self.dock.is_popover_visible() {
+                            self.present_popover();
+                        }
                         self.shared.emit_command(UiCommand::SetVoiceCall(next));
                     }
                     MENU_CONNECT_ANTIGRAVITY => {
@@ -2193,17 +2346,19 @@ mod win32_glass {
                         self.shared.emit_command(UiCommand::CreateDesktopShortcut);
                     }
                     MENU_QUIT_AETHER => {
-                        self.request_quit();
+                        self.request_quit(true);
                     }
                     _ => {}
                 }
             }
         }
 
-        fn request_quit(&mut self) {
-            if self.shared.shutdown_requested.swap(true, Ordering::SeqCst) {
+        fn request_quit(&mut self, invoke_on_quit: bool) {
+            if self.quit_posted {
                 return;
             }
+            self.quit_posted = true;
+            self.shared.shutdown_requested.store(true, Ordering::SeqCst);
             self.stop_120hz_timer();
             self.stop_tint_timer();
             self.overlay.hide_immediately();
@@ -2221,9 +2376,11 @@ mod win32_glass {
                 }
             }
             self.remove_tray();
-            // Do NOT emit UiCommand::Quit here (which could call glass.shutdown() synchronously).
-            // Signal on_quit directly and exit the Win32 message loop cleanly.
-            (self.on_quit)();
+            if invoke_on_quit && !self.shared.quit_notified.swap(true, Ordering::SeqCst) {
+                // Do NOT emit UiCommand::Quit here (which could call glass.shutdown() synchronously).
+                // Signal on_quit directly and exit the Win32 message loop cleanly.
+                (self.on_quit)();
+            }
             unsafe {
                 PostQuitMessage(0);
             }
@@ -2368,7 +2525,7 @@ mod win32_glass {
                     if st.voice_pill.visible {
                         st.present_voice_pill();
                     }
-                    st.ensure_120hz_timer();
+                    st.sync_120hz_timer();
                     return LRESULT(0);
                 }
                 WM_APP_HIDE_OVERLAY => {
@@ -2386,8 +2543,12 @@ mod win32_glass {
                     }
                     return LRESULT(0);
                 }
-                WM_APP_SHUTDOWN | WM_CLOSE | WM_ENDSESSION => {
-                    st.request_quit();
+                WM_APP_SHUTDOWN => {
+                    st.request_quit(false);
+                    return LRESULT(0);
+                }
+                WM_CLOSE | WM_ENDSESSION => {
+                    st.request_quit(true);
                     return LRESULT(0);
                 }
                 WM_DESTROY => {
@@ -2459,8 +2620,19 @@ mod win32_glass {
                         match action {
                             PopoverAction::ClosePopover => st.show_popover(false),
                             PopoverAction::ToggleVoiceCall => {
-                                let next = !st.voice_pill.visible;
+                                let next = !st.dock.popover_state().voice_call_open;
                                 st.dock.popover_state_mut().voice_call_open = next;
+                                {
+                                    let mut vs = st.shared.voice_state.lock().unwrap_or_else(|e| e.into_inner());
+                                    *vs = if next {
+                                        VoiceState::Listening {
+                                            rms: 0.0,
+                                            partial_text: String::new(),
+                                        }
+                                    } else {
+                                        VoiceState::Idle
+                                    };
+                                }
                                 st.show_voice_pill(next);
                                 st.present_popover();
                                 st.shared.emit_command(UiCommand::SetVoiceCall(next));
@@ -2484,16 +2656,13 @@ mod win32_glass {
                                     let mut eng = st.physics.lock().unwrap_or_else(|e| e.into_inner());
                                     eng.set_mode(mode);
                                 }
-                                if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                    let _ = cfg.set_mode(mode);
-                                }
                                 st.shared.emit_command(UiCommand::SetMode(mode));
                                 st.present_popover();
                                 if st.voice_pill.visible {
                                     st.present_voice_pill();
                                 }
                             }
-                            PopoverAction::Quit => st.request_quit(),
+                            PopoverAction::Quit => st.request_quit(true),
                         }
                     }
                     return LRESULT(0);
@@ -2563,6 +2732,17 @@ mod win32_glass {
                     st.present_drawer();
                     return LRESULT(0);
                 }
+                WM_MOUSEWHEEL => {
+                    if !st.dock.drawer_state().adding_custom {
+                        let delta = ((wparam.0 >> 16) as i16) as i32;
+                        let step = if delta > 0 { -1 } else if delta < 0 { 1 } else { 0 };
+                        if step != 0 {
+                            st.dock.drawer_state_mut().scroll_by(step);
+                            st.present_drawer();
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 WM_LBUTTONUP => {
                     let mx = (lparam.0 & 0xFFFF) as i16 as f32;
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
@@ -2576,9 +2756,6 @@ mod win32_glass {
                                     let mut eng = st.physics.lock().unwrap_or_else(|e| e.into_inner());
                                     eng.set_pace(pace);
                                 }
-                                if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                    let _ = cfg.set_pace(pace);
-                                }
                                 st.shared.emit_command(UiCommand::SetPace(pace));
                                 st.dock
                                     .popover_state_mut()
@@ -2587,6 +2764,14 @@ mod win32_glass {
                                 if st.dock.is_popover_visible() {
                                     st.present_popover();
                                 }
+                            }
+                            DrawerAction::ScrollTasksUp => {
+                                st.dock.drawer_state_mut().scroll_by(-1);
+                                st.present_drawer();
+                            }
+                            DrawerAction::ScrollTasksDown => {
+                                st.dock.drawer_state_mut().scroll_by(1);
+                                st.present_drawer();
                             }
                             DrawerAction::OpenAddForm => {
                                 let ds = st.dock.drawer_state_mut();
@@ -2614,18 +2799,18 @@ mod win32_glass {
                             }
                             DrawerAction::SaveNewTask => {
                                 if let Some(task) = st.dock.drawer_state_mut().build_new_custom_task() {
-                                    if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                        let _ = cfg.add_custom_task(task.clone());
-                                        st.dock.drawer_state_mut().sync_from_config(cfg);
-                                    }
+                                    let ds = st.dock.drawer_state_mut();
+                                    ds.tasks.push(task.clone());
+                                    ds.task_scroll = ds.max_scroll();
                                     st.shared.emit_command(UiCommand::AddCustomTask(task));
                                 }
                                 st.present_drawer();
                             }
                             DrawerAction::RemoveTask(id) => {
-                                if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                    let _ = cfg.remove_custom_task(&id);
-                                    st.dock.drawer_state_mut().sync_from_config(cfg);
+                                {
+                                    let ds = st.dock.drawer_state_mut();
+                                    ds.tasks.retain(|t| t.id != id);
+                                    ds.clamp_scroll();
                                 }
                                 st.shared.emit_command(UiCommand::RemoveCustomTask { id });
                                 st.present_drawer();
@@ -2633,10 +2818,7 @@ mod win32_glass {
                             DrawerAction::RunTask(id) => {
                                 if let Some(task) = st.dock.drawer_state().tasks.iter().find(|t| t.id == id).cloned() {
                                     let mode = st.dock.popover_state().active_mode;
-                                    let text = task
-                                        .prompt_template
-                                        .clone()
-                                        .unwrap_or_else(|| format!("open {}", task.title));
+                                    let text = task.prompt_template.clone().unwrap_or_default();
                                     st.shared.emit_command(UiCommand::SubmitPrompt(
                                         crate::protocol::PromptSubmitRequest {
                                             text,
@@ -2713,10 +2895,9 @@ mod win32_glass {
                         if active == DrawerAddField::Title && st.dock.drawer_state().new_target.is_empty() {
                             st.dock.drawer_state_mut().active_field = DrawerAddField::Target;
                         } else if let Some(task) = st.dock.drawer_state_mut().build_new_custom_task() {
-                            if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                                let _ = cfg.add_custom_task(task.clone());
-                                st.dock.drawer_state_mut().sync_from_config(cfg);
-                            }
+                            let ds = st.dock.drawer_state_mut();
+                            ds.tasks.push(task.clone());
+                            ds.task_scroll = ds.max_scroll();
                             st.shared.emit_command(UiCommand::AddCustomTask(task));
                         }
                         st.present_drawer();
@@ -2752,14 +2933,18 @@ mod win32_glass {
                 WM_LBUTTONDOWN => {
                     let mx = (lparam.0 & 0xFFFF) as i16 as f32;
                     let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                    let mut pt = POINT::default();
-                    let _ = GetCursorPos(&mut pt);
-                    st.pill_down_pos = Some((pt.x, pt.y));
-                    st.drag_offset = (pt.x - st.voice_pill_pos.0, pt.y - st.voice_pill_pos.1);
-                    if hit_test_voice_pill(mx, my, &st.voice_pill) == Some(VoicePillAction::DragSurface) {
-                        st.dragging_pill = false;
+                    let hit = hit_test_voice_pill(mx, my, &st.voice_pill);
+                    st.dragging_pill = false;
+                    st.pill_can_drag = hit == Some(VoicePillAction::DragSurface);
+                    if hit.is_some() {
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        st.pill_down_pos = Some((pt.x, pt.y));
+                        st.drag_offset = (pt.x - st.voice_pill_pos.0, pt.y - st.voice_pill_pos.1);
+                        SetCapture(hwnd);
+                    } else {
+                        st.pill_down_pos = None;
                     }
-                    SetCapture(hwnd);
                     return LRESULT(0);
                 }
                 WM_MOUSEMOVE => {
@@ -2768,7 +2953,7 @@ mod win32_glass {
                     if let Some((dx0, dy0)) = st.pill_down_pos {
                         let mut pt = POINT::default();
                         let _ = GetCursorPos(&mut pt);
-                        if !st.dragging_pill && ((pt.x - dx0).abs() > 5 || (pt.y - dy0).abs() > 5) {
+                        if st.pill_can_drag && !st.dragging_pill && ((pt.x - dx0).abs() > 5 || (pt.y - dy0).abs() > 5) {
                             st.dragging_pill = true;
                         }
                         if st.dragging_pill {
@@ -2807,15 +2992,23 @@ mod win32_glass {
                     st.present_voice_pill();
                     return LRESULT(0);
                 }
+                WM_CAPTURECHANGED => {
+                    st.dragging_pill = false;
+                    st.pill_can_drag = false;
+                    st.pill_down_pos = None;
+                    return LRESULT(0);
+                }
                 WM_LBUTTONUP => {
                     let was_dragging = st.dragging_pill;
                     st.dragging_pill = false;
+                    st.pill_can_drag = false;
                     st.pill_down_pos = None;
                     let _ = ReleaseCapture();
                     if was_dragging {
-                        if let Some(cfg) = st.shared.config.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                            let _ = cfg.set_voice_pill_pos(Some(st.voice_pill_pos));
-                        }
+                        st.shared.emit_command(UiCommand::SetVoicePillPos(
+                            st.voice_pill_pos.0,
+                            st.voice_pill_pos.1,
+                        ));
                         return LRESULT(0);
                     }
                     let mx = (lparam.0 & 0xFFFF) as i16 as f32;
@@ -2829,6 +3022,8 @@ mod win32_glass {
                         }
                         Some(VoicePillAction::CloseCall) => {
                             st.dock.popover_state_mut().voice_call_open = false;
+                            *st.shared.voice_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                                VoiceState::Idle;
                             st.show_voice_pill(false);
                             if st.dock.is_popover_visible() {
                                 st.present_popover();
@@ -2841,7 +3036,12 @@ mod win32_glass {
                 }
                 WM_CLOSE => {
                     st.dock.popover_state_mut().voice_call_open = false;
+                    *st.shared.voice_state.lock().unwrap_or_else(|e| e.into_inner()) =
+                        VoiceState::Idle;
                     st.show_voice_pill(false);
+                    if st.dock.is_popover_visible() {
+                        st.present_popover();
+                    }
                     st.shared.emit_command(UiCommand::SetVoiceCall(false));
                     return LRESULT(0);
                 }
@@ -2897,7 +3097,9 @@ mod win32_glass {
                 popover_visible: AtomicBool::new(false),
                 drawer_visible: AtomicBool::new(false),
                 voice_pill_visible: AtomicBool::new(false), // Starts OFF!
+                antigravity_connected: AtomicBool::new(false),
                 shutdown_requested: AtomicBool::new(false),
+                quit_notified: AtomicBool::new(false),
                 dock_hwnd_raw: Mutex::new(0),
                 slot_anchors: Mutex::new(init_geom.slot_anchors()),
                 config: Mutex::new(None),
@@ -2939,6 +3141,11 @@ mod win32_glass {
             *self.shared.mode_visual.lock().unwrap_or_else(|e| e.into_inner()) = config.mode();
             *self.shared.pace_visual.lock().unwrap_or_else(|e| e.into_inner()) = config.pace();
             *self.shared.config.lock().unwrap_or_else(|e| e.into_inner()) = Some(config);
+            self.shared.post_to_dock(WM_APP_SYNC_UI, 0, 0);
+        }
+
+        pub fn set_antigravity_connected(&self, connected: bool) {
+            self.shared.antigravity_connected.store(connected, Ordering::Release);
             self.shared.post_to_dock(WM_APP_SYNC_UI, 0, 0);
         }
 
@@ -3062,7 +3269,9 @@ mod win32_glass {
 
         pub fn request_quit(&self) {
             self.shutdown();
-            (self.on_quit)();
+            if !self.shared.quit_notified.swap(true, Ordering::SeqCst) {
+                (self.on_quit)();
+            }
         }
     }
 
@@ -3220,6 +3429,14 @@ mod win32_glass {
                 }
             }
 
+            let destroy_all_hw = || {
+                for hwnd in [voice_pill_hwnd, drawer_hwnd, popover_hwnd, dock_hwnd] {
+                    if !hwnd.is_invalid() {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+            };
+
             let (
                 Ok(dock_surface),
                 Ok(popover_surface),
@@ -3231,13 +3448,17 @@ mod win32_glass {
                 LayeredSurface::new(DRAWER_WIDTH, DRAWER_HEIGHT),
                 LayeredSurface::new(VOICE_PILL_WIDTH, VOICE_PILL_HEIGHT),
             ) else {
+                destroy_all_hw();
                 let _ = ready_tx.send(());
                 return;
             };
 
             let voice_pill = VoicePillState::default();
-            let voice_pill_pixmap =
-                Pixmap::new(VOICE_PILL_WIDTH, VOICE_PILL_HEIGHT).expect("voice pill pixmap");
+            let Some(voice_pill_pixmap) = Pixmap::new(VOICE_PILL_WIDTH, VOICE_PILL_HEIGHT) else {
+                destroy_all_hw();
+                let _ = ready_tx.send(());
+                return;
+            };
 
             let mut state = Box::new(UiThreadState {
                 physics: Arc::clone(&physics),
@@ -3266,10 +3487,12 @@ mod win32_glass {
                 tracking_drawer_mouse: false,
                 tracking_pill_mouse: false,
                 dragging_pill: false,
+                pill_can_drag: false,
                 pill_down_pos: None,
                 drag_offset: (0, 0),
                 popover_pos: (px, py),
                 drawer_pos: (dx, dy),
+                quit_posted: false,
             });
 
             let ptr: *mut UiThreadState = &mut *state;
@@ -3442,12 +3665,31 @@ mod headless_glass {
             }
         }
 
+        pub fn set_antigravity_connected(&self, connected: bool) {
+            if let Ok(mut st) = self.state.lock() {
+                st.dock.popover_state_mut().set_antigravity_connected(connected);
+                if st.dock.is_popover_visible() {
+                    let _ = st.dock.render_popover();
+                }
+            }
+        }
+
         pub fn set_voice_state(&self, voice: VoiceState) {
             if let Ok(mut st) = self.state.lock() {
                 let call_open = voice.is_call_open();
                 st.dock.popover_state_mut().voice_call_open = call_open;
-                if let VoiceState::SpeakingFeedback { ref text } = voice {
-                    st.voice_pill.last_feedback = text.clone();
+                match &voice {
+                    VoiceState::Idle => st.voice_pill.clear_feedback(),
+                    VoiceState::Listening { partial_text, .. }
+                        if !partial_text.trim().is_empty() =>
+                    {
+                        st.voice_pill.clear_feedback();
+                    }
+                    VoiceState::Transcribing => st.voice_pill.clear_feedback(),
+                    VoiceState::SpeakingFeedback { text } => {
+                        st.voice_pill.set_feedback(text.clone());
+                    }
+                    _ => {}
                 }
                 st.voice_pill.voice_state = voice;
                 st.voice_pill.visible = call_open;
@@ -3588,6 +3830,8 @@ mod headless_glass {
                 st.dock.popover_state_mut().voice_call_open = visible;
                 if visible {
                     st.render_voice_pill();
+                } else {
+                    st.voice_pill.clear_feedback();
                 }
                 self.voice_pill_visible.store(visible, Ordering::SeqCst);
             }
@@ -3631,8 +3875,9 @@ mod headless_glass {
 
         pub fn request_quit(&self) {
             self.shutdown();
-            if let Ok(st) = self.state.lock() {
-                (st.on_quit)();
+            let cb = self.state.lock().ok().map(|st| Arc::clone(&st.on_quit));
+            if let Some(f) = cb {
+                f();
             }
         }
     }
@@ -3774,6 +4019,28 @@ mod tests {
             hit_test_drawer(l.add_btn_x + 12.0, l.add_btn_y + 8.0, &state),
             Some(DrawerAction::OpenAddForm)
         );
+
+        // Verify >4 Quick Open items expose scroll chevrons and keep all custom tasks reachable
+        for idx in 1..=3 {
+            state.new_title = format!("Custom {idx}");
+            state.new_target = format!("https://example{idx}.com");
+            let t = state.build_new_custom_task().expect("custom task");
+            state.tasks.push(t);
+        }
+        assert_eq!(state.tasks.len(), 6);
+        assert_eq!(
+            hit_test_drawer(l.scroll_dn_x + 6.0, l.add_btn_y + 8.0, &state),
+            Some(DrawerAction::ScrollTasksDown)
+        );
+        state.scroll_by(2);
+        assert_eq!(state.scroll_offset(), 2);
+        assert!(matches!(
+            hit_test_drawer(l.content_x + 40.0, l.tasks_y + 3.0 * (l.task_row_h + 3.0) + 10.0, &state),
+            Some(DrawerAction::RunTask(ref id)) if id.starts_with("custom-3-")
+        ));
+        let mut scrolled_pm = Pixmap::new(DRAWER_WIDTH, DRAWER_HEIGHT).unwrap();
+        render_drawer_frame(&mut scrolled_pm, &state);
+        assert_ne!(pm.data(), scrolled_pm.data());
 
         state.adding_custom = true;
         state.new_title = "Docs RS".to_string();

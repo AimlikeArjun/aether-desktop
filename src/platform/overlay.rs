@@ -1706,9 +1706,17 @@ mod win32_overlay {
                 // CRITICAL: Always start hidden (SW_HIDE) -> 0% idle CPU & zero click blocking
                 let _ = ShowWindow(hwnd, SW_HIDE);
 
-                let pixmap = Pixmap::new(w, h)
-                    .ok_or_else(|| format!("Failed to allocate overlay pixmap {w}x{h}"))?;
-                let surface = LayeredSurface::new(w, h)?;
+                let Some(pixmap) = Pixmap::new(w, h) else {
+                    let _ = DestroyWindow(hwnd);
+                    return Err(format!("Failed to allocate overlay pixmap {w}x{h}"));
+                };
+                let surface = match LayeredSurface::new(w, h) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = DestroyWindow(hwnd);
+                        return Err(err);
+                    }
+                };
 
                 Ok(Self {
                     hwnd,
@@ -1752,9 +1760,10 @@ mod win32_overlay {
             }
         }
 
-        /// Immediately hide the overlay window (`SW_HIDE`) — called on idle & `Esc ×2` stop.
+        /// Immediately hide the overlay window (`SW_HIDE`) and clear stale pixels — called on idle & `Esc ×2` stop.
         pub fn hide_immediately(&mut self) {
             if self.visible {
+                self.pixmap.fill(tiny_skia::Color::TRANSPARENT);
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }

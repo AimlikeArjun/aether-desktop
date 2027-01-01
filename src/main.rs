@@ -258,7 +258,9 @@ fn run_gui_daemon_mode() -> ExitCode {
     glass.set_pace_visual(config.pace());
 
     // Open Main Menu on launch when Antigravity isn't connected yet for smooth 1-click onboarding.
-    if !installer::is_antigravity_connected() {
+    let init_connected = installer::is_antigravity_connected();
+    glass.set_antigravity_connected(init_connected);
+    if !init_connected {
         glass.show_popover_initial();
     }
 
@@ -298,6 +300,7 @@ fn run_gui_daemon_mode() -> ExitCode {
         pending_prompts: Arc::new(Mutex::new(VecDeque::new())),
         cached_uia: Arc::new(Mutex::new(Vec::new())),
         cached_uia_meta: Arc::new(Mutex::new(None)),
+        shimmer_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         physics: Arc::clone(&physics),
         memory,
         kill_switch: Arc::clone(&kill_switch),
@@ -370,6 +373,14 @@ fn run_gui_daemon_mode() -> ExitCode {
                                 .await;
                     });
                 }
+                UiCommand::SetVoicePillPos(x, y) => {
+                    let cfg = st.config.clone();
+                    ui_rt.spawn_blocking(move || {
+                        if let Err(err) = cfg.set_voice_pill_pos(Some((x, y))) {
+                            tracing::warn!("Failed persisting voice pill position: {err}");
+                        }
+                    });
+                }
                 UiCommand::ToggleVoice => {
                     ui_rt.spawn(async move {
                         let _ = ipc::dispatch_ipc_command(&st, IpcCommand::ToggleVoice).await;
@@ -381,7 +392,10 @@ fn run_gui_daemon_mode() -> ExitCode {
                 UiCommand::ConnectAntigravity => {
                     let g = st.glass.clone();
                     ui_rt.spawn_blocking(move || match installer::connect_antigravity(None) {
-                        Ok(_) => g.set_status_toast("Antigravity Ready", 3000),
+                        Ok(_) => {
+                            g.set_antigravity_connected(true);
+                            g.set_status_toast("Antigravity Ready", 3000);
+                        }
                         Err(err) => {
                             tracing::warn!("Connect Antigravity failed: {err}");
                             g.set_status_toast("Connect Failed", 3000);

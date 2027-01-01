@@ -10,6 +10,8 @@
 //!   thinking), and always-reachable `×` End Call button.
 //! - Draggable anywhere on the pill body with position persisted via `ConfigStore`.
 
+use std::time::{Duration, Instant};
+
 use tiny_skia::{
     Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint, PathBuilder, Pixmap,
     Point, SpreadMode, Stroke, Transform,
@@ -37,6 +39,9 @@ pub const VOICE_PILL_INNER_H: f32 = (VOICE_PILL_HEIGHT as f32) - GLASS_PAD * 2.0
 /// Top-center vertical clearance from the work area top edge (px).
 pub const VOICE_PILL_TOP_MARGIN: i32 = 16;
 
+/// How long an instant-action feedback caption persists on the Voice Pill before clearing back to "Listening".
+const FEEDBACK_TTL: Duration = Duration::from_secs(4);
+
 /// Interactive regions inside the Live Voice Call Pill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoicePillAction {
@@ -59,6 +64,7 @@ pub struct VoicePillState {
     pub hovered_action: Option<VoicePillAction>,
     pub hover_pos: Option<(f32, f32)>,
     pub last_feedback: String,
+    pub last_feedback_at: Option<Instant>,
     pub mode_badge: String,
 }
 
@@ -75,6 +81,7 @@ impl Default for VoicePillState {
             hovered_action: None,
             hover_pos: None,
             last_feedback: String::new(),
+            last_feedback_at: None,
             mode_badge: "Skydive".to_string(),
         }
     }
@@ -85,6 +92,29 @@ impl VoicePillState {
     #[inline]
     pub fn show_stop(&self) -> bool {
         self.has_active_motion || self.thinking_shimmer
+    }
+
+    /// Record transient action feedback with automatic TTL expiration.
+    pub fn set_feedback(&mut self, text: impl Into<String>) {
+        self.last_feedback = text.into();
+        self.last_feedback_at = Some(Instant::now());
+    }
+
+    /// Clear transient action feedback immediately (e.g. call ended, muted, or new speech started).
+    pub fn clear_feedback(&mut self) {
+        self.last_feedback.clear();
+        self.last_feedback_at = None;
+    }
+
+    /// Expire aged `last_feedback` after `FEEDBACK_TTL` and return `true` if cleared.
+    pub fn expire_feedback_if_needed(&mut self) -> bool {
+        if let Some(ts) = self.last_feedback_at {
+            if ts.elapsed() >= FEEDBACK_TTL {
+                self.clear_feedback();
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -364,7 +394,13 @@ pub fn render_voice_pill_frame(pixmap: &mut Pixmap, state: &VoicePillState) {
         }
     } else if let Some(partial) = state.voice_state.partial_text() {
         partial.trim().to_string()
-    } else if !state.last_feedback.trim().is_empty() && !muted {
+    } else if !state.last_feedback.trim().is_empty()
+        && !muted
+        && state
+            .last_feedback_at
+            .map(|ts| ts.elapsed() < FEEDBACK_TTL)
+            .unwrap_or(true)
+    {
         state.last_feedback.trim().to_string()
     } else {
         state.voice_state.status_caption().to_string()

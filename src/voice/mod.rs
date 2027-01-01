@@ -11,6 +11,7 @@ pub mod mic;
 pub mod stt;
 pub mod vad;
 
+#[cfg(windows)]
 use std::time::Duration;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
