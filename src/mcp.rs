@@ -18,8 +18,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::config::ConfigStore;
 use crate::protocol::{
-    AnnotationKind, AnnotationMark, CursorLane, FlBeatRequest, FocusOrOpenRequest, IpcCommand,
-    IpcResponse, ObserveRequest, ObserveResult, PaceMode, PromptSubmitRequest, SwarmRunRequest,
+    AnnotationKind, AnnotationMark, CursorLane, FocusOrOpenRequest, IpcCommand, IpcResponse,
+    LiveProvider, ObserveRequest, ObserveResult, PaceMode, PromptSubmitRequest, SwarmRunRequest,
     AETHER_VERSION,
 };
 
@@ -422,7 +422,6 @@ fn build_observe_text_summary_with_prompts(
         "open_windows": obs.open_windows,
         "uia_elements": obs.uia_elements,
         "uia_compact_table": obs.uia_compact_table,
-        "fl_status": obs.fl_status,
         "session_memory": obs.session_memory
     });
     if !pending_prompts.is_empty() {
@@ -604,87 +603,77 @@ async fn dispatch_tools_call<H: McpBackend>(id: Value, params: &Value, backend: 
             }
         }
 
-        "aether_fl_beat" => {
-            // Supports BOTH live `device_AetherBridge` RPC commands (`command: "play" | "set_tempo" | ...`)
-            // AND scale-locked pure-Rust MIDI + Piano Roll generation (`FlBeatRequest`).
-            if let Some(cmd_name) = args
-                .get("command")
+        "aether_live_control" => {
+            let action = args
+                .get("action")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let params_val = args.get("params").cloned().unwrap_or_else(|| json!({}));
-                let cc = args
-                    .get("cc")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u8::try_from(v).ok());
-                let value = args
-                    .get("value")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u8::try_from(v).ok());
-                let channel = args
-                    .get("channel")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u8::try_from(v).ok());
+                .unwrap_or("status")
+                .trim()
+                .to_ascii_lowercase();
+            let cmd = match action.as_str() {
+                "start" => {
+                    let provider = args
+                        .get("provider")
+                        .and_then(|v| serde_json::from_value::<LiveProvider>(v.clone()).ok());
+                    let model = args
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    let initial_prompt = args
+                        .get("prompt")
+                        .or_else(|| args.get("text"))
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned);
+                    IpcCommand::LiveStart {
+                        provider,
+                        model,
+                        initial_prompt,
+                    }
+                }
+                "stop" => IpcCommand::LiveStop,
+                "send_text" => {
+                    let text = args
+                        .get("text")
+                        .or_else(|| args.get("prompt"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    IpcCommand::LiveSendText { text }
+                }
+                "approve_review" => IpcCommand::LiveReviewDecision {
+                    review_id: args
+                        .get("review_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    approved: true,
+                },
+                "deny_review" => IpcCommand::LiveReviewDecision {
+                    review_id: args
+                        .get("review_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    approved: false,
+                },
+                _ => IpcCommand::LiveStatus,
+            };
 
-                match backend
-                    .execute_ipc(IpcCommand::FlMidi {
-                        command: cmd_name.to_string(),
-                        params: params_val,
-                        cc,
-                        value,
-                        channel,
-                    })
-                    .await
-                {
-                    Ok(IpcResponse::FlMidi { ok, result }) => jsonrpc_ok(
-                        id,
-                        mcp_tool_text_result(
-                            &json!({
-                                "ok": ok,
-                                "mode": "bridge_rpc",
-                                "command": cmd_name,
-                                "result": result
-                            }),
-                            !ok,
-                        ),
-                    ),
-                    Ok(IpcResponse::Error { code, message }) => jsonrpc_ok(
-                        id,
-                        mcp_tool_error_result(format!("aether_fl_beat RPC failed [{code}]: {message}")),
-                    ),
-                    Ok(other) => jsonrpc_ok(
-                        id,
-                        mcp_tool_error_result(format!("Unexpected IPC response: {other:?}")),
-                    ),
-                    Err(err) => jsonrpc_ok(id, mcp_tool_error_result(err)),
+            match backend.execute_ipc(cmd).await {
+                Ok(IpcResponse::LiveStatus(snap)) => {
+                    let val = serde_json::to_value(&snap).unwrap_or_else(|_| json!({}));
+                    jsonrpc_ok(id, mcp_tool_text_result(&val, false))
                 }
-            } else {
-                let req: FlBeatRequest = match serde_json::from_value(args) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return jsonrpc_ok(
-                            id,
-                            mcp_tool_error_result(format!("Invalid aether_fl_beat arguments: {e}")),
-                        );
-                    }
-                };
-                match backend.execute_ipc(IpcCommand::FlBeat(req)).await {
-                    Ok(IpcResponse::FlBeat(res)) => {
-                        let is_err = !res.ok;
-                        let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
-                        jsonrpc_ok(id, mcp_tool_text_result(&val, is_err))
-                    }
-                    Ok(IpcResponse::Error { code, message }) => jsonrpc_ok(
-                        id,
-                        mcp_tool_error_result(format!("aether_fl_beat failed [{code}]: {message}")),
-                    ),
-                    Ok(other) => jsonrpc_ok(
-                        id,
-                        mcp_tool_error_result(format!("Unexpected IPC response: {other:?}")),
-                    ),
-                    Err(err) => jsonrpc_ok(id, mcp_tool_error_result(err)),
+                Ok(IpcResponse::Ack { message }) => {
+                    jsonrpc_ok(id, mcp_tool_text_result(&json!({ "ok": true, "message": message }), false))
                 }
+                Ok(IpcResponse::Error { code, message }) => jsonrpc_ok(
+                    id,
+                    mcp_tool_error_result(format!("aether_live_control failed [{code}]: {message}")),
+                ),
+                Ok(other) => jsonrpc_ok(
+                    id,
+                    mcp_tool_error_result(format!("Unexpected IPC response: {other:?}")),
+                ),
+                Err(err) => jsonrpc_ok(id, mcp_tool_error_result(err)),
             }
         }
 
@@ -1118,8 +1107,8 @@ pub fn build_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "mode": {
                         "type": "string",
-                        "enum": ["skydive", "burst"],
-                        "description": "Optional operating mode override: 'skydive' (1 smooth watchable cursor) or 'burst' (2..=6 parallel lanes). Omit to use user's Main Menu mode."
+                        "enum": ["skydive"],
+                        "description": "Single-cursor Skydive operating mode."
                     },
                     "cursors": {
                         "type": "array",
@@ -1259,75 +1248,41 @@ pub fn build_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
-            "name": "aether_fl_beat",
-            "description": "Pure-Rust 0-token FL Studio music-theory beat/MIDI/Piano Roll generator (trap, drill, boombap, lofi, house, synthwave across minor, major, harmonic_minor, phrygian, dorian) AND live device_AetherBridge RPC / MIDI CC controller (set_tempo, play, stop, select_pattern, set_mixer_volume, mute_track).",
+            "name": "aether_live_control",
+            "description": "Control Aether v6.0's continuous Skydive Live Stream Engine (live desktop video feed + live voice audio stream + real-time Windows actions via free Gemini Live 1 or OpenAI Realtime). Use action='start', 'stop', 'status', 'send_text', 'approve_review', or 'deny_review'.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "genre": {
+                    "action": {
                         "type": "string",
-                        "enum": ["trap", "drill", "boombap", "lofi", "house", "synthwave"],
-                        "default": "trap"
+                        "enum": ["start", "stop", "status", "send_text", "approve_review", "deny_review"],
+                        "default": "status"
                     },
-                    "root_key": {
+                    "provider": {
                         "type": "string",
-                        "default": "C",
-                        "description": "Musical root note (C, C#, D, D#, E, F, F#, G, G#, A, A#, B)."
+                        "enum": ["gemini_live", "openai_realtime"],
+                        "description": "Optional live streaming provider override (default: gemini_live Free Tier)."
                     },
-                    "scale": {
+                    "model": {
                         "type": "string",
-                        "enum": ["minor", "major", "harmonic_minor", "phrygian", "dorian"],
-                        "default": "minor"
+                        "description": "Optional model override (default: gemini-live-1)."
                     },
-                    "bpm": {
-                        "type": "number",
-                        "minimum": 40,
-                        "maximum": 260,
-                        "description": "Target tempo in BPM (defaults to genre-authentic tempo if omitted)."
-                    },
-                    "bars": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 32,
-                        "default": 4
-                    },
-                    "stem": {
+                    "text": {
                         "type": "string",
-                        "enum": ["drums", "chords", "melody", "bass", "full"],
-                        "default": "full"
+                        "description": "Initial prompt (on start) or mid-task redirection instruction (on send_text)."
                     },
-                    "pattern": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "FL Studio pattern number to select/populate."
-                    },
-                    "pattern_name": { "type": "string" },
-                    "seed": { "type": "integer" },
-                    "clear_existing": { "type": "boolean", "default": true },
-                    "apply_rpc": {
-                        "type": "boolean",
-                        "default": true,
-                        "description": "Automatically apply tempo and pattern selection via live device_AetherBridge RPC."
-                    },
-                    "command": {
+                    "review_id": {
                         "type": "string",
-                        "description": "Optional direct live device_AetherBridge RPC command (e.g. 'play', 'stop', 'set_tempo', 'set_mixer_volume', 'mute_track', 'select_pattern', 'get_status')."
-                    },
-                    "params": {
-                        "type": "object",
-                        "description": "Parameters object when invoking a direct live AetherBridge RPC 'command'."
-                    },
-                    "cc": { "type": "integer", "minimum": 0, "maximum": 127 },
-                    "value": { "type": "integer", "minimum": 0, "maximum": 127 },
-                    "channel": { "type": "integer", "minimum": 0, "maximum": 15 }
+                        "description": "Optional pending review ID when approving or denying a sensitive action."
+                    }
                 }
             },
             "annotations": {
-                "title": "FL Studio Beat Generator & Live Bridge Control",
+                "title": "Control Skydive Live Video + Voice Stream",
                 "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": false,
-                "openWorldHint": false
+                "openWorldHint": true
             }
         }),
         json!({
@@ -1359,7 +1314,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::protocol::{
-        FlBeatResult, FocusOrOpenResult, LaneRunResult, ScreenRect, SessionMemorySnapshot,
+        FocusOrOpenResult, LaneRunResult, LiveSessionSnapshot, ScreenRect, SessionMemorySnapshot,
         SwarmRunResult, UiElement, WindowInfo,
     };
 
@@ -1417,7 +1372,6 @@ mod tests {
                     window_title: "Antigravity - Google Chrome".to_string(),
                 }],
                 uia_compact_table: "1 | Edit | (420,52) | Address and search bar\n".to_string(),
-                fl_status: None,
                 session_memory: SessionMemorySnapshot {
                     compact_summary: "OpenApps: chrome(pid=4120)".to_string(),
                     ..Default::default()
@@ -1463,7 +1417,6 @@ mod tests {
                                 error: None,
                             })
                             .collect(),
-                        fl_beat_results: Vec::new(),
                         error: None,
                     }))
                 }
@@ -1481,25 +1434,14 @@ mod tests {
                 IpcCommand::ClearAnnotations => Ok(IpcResponse::Ack {
                     message: "Cleared annotations".to_string(),
                 }),
-                IpcCommand::FlBeat(req) => Ok(IpcResponse::FlBeat(FlBeatResult {
-                    ok: true,
-                    genre: req.genre,
-                    root_key: req.root_key,
-                    scale: req.scale,
-                    bpm: req.bpm.unwrap_or(142.0),
-                    bars: req.bars,
-                    stem: req.stem,
-                    note_count: 64,
-                    pattern: req.pattern.or(Some(1)),
-                    pattern_name: req.pattern_name,
-                    midi_path: "/tmp/aether_drill_full.mid".to_string(),
-                    pianoroll_json_path: "/tmp/aether_pianoroll_score.json".to_string(),
-                    rpc_applied: true,
-                    error: None,
-                })),
-                IpcCommand::FlMidi { command, .. } => Ok(IpcResponse::FlMidi {
-                    ok: true,
-                    result: json!({ "executed": command }),
+                IpcCommand::LiveStart { .. }
+                | IpcCommand::LiveStop
+                | IpcCommand::LiveStatus
+                | IpcCommand::LiveSendText { .. } => {
+                    Ok(IpcResponse::LiveStatus(Box::new(LiveSessionSnapshot::default())))
+                }
+                IpcCommand::LiveReviewDecision { approved, .. } => Ok(IpcResponse::Ack {
+                    message: format!("Review approved={approved}"),
                 }),
                 IpcCommand::Status => Ok(IpcResponse::Status(Box::new(crate::protocol::DaemonStatus {
                     version: AETHER_VERSION.to_string(),
@@ -1514,9 +1456,7 @@ mod tests {
                     kill_switch_count: 0,
                     kill_switch_tripped: false,
                     cursors: Vec::new(),
-                    fl_bridge_connected: false,
-                    fl_midi_port: None,
-                    fl_status: None,
+                    live_session: LiveSessionSnapshot::default(),
                     ipc_endpoint: "http://127.0.0.1:47821".to_string(),
                 }))),
                 IpcCommand::EmergencyStop => Ok(IpcResponse::Ack {
@@ -1603,7 +1543,7 @@ mod tests {
                 "aether_swarm_run",
                 "aether_focus_or_open",
                 "aether_annotate",
-                "aether_fl_beat",
+                "aether_live_control",
                 "aether_stop"
             ]
         );
@@ -1734,36 +1674,36 @@ mod tests {
                 .unwrap();
         assert_eq!(ann_resp["result"]["isError"], false);
 
-        // 4. aether_fl_beat generation AND live RPC mode
-        let fl_gen = json!({
+        // 4. aether_live_control status & review decision
+        let live_status = json!({
             "jsonrpc": "2.0",
             "id": 13,
             "method": "tools/call",
             "params": {
-                "name": "aether_fl_beat",
-                "arguments": { "genre": "drill", "root_key": "F#", "scale": "minor", "bpm": 142 }
+                "name": "aether_live_control",
+                "arguments": { "action": "status" }
             }
         })
         .to_string();
-        let fl_gen_resp: Value =
-            serde_json::from_str(&handle_jsonrpc_message(&fl_gen, &backend).await.unwrap())
+        let live_status_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_message(&live_status, &backend).await.unwrap())
                 .unwrap();
-        assert_eq!(fl_gen_resp["result"]["isError"], false);
+        assert_eq!(live_status_resp["result"]["isError"], false);
 
-        let fl_rpc = json!({
+        let live_review = json!({
             "jsonrpc": "2.0",
             "id": 14,
             "method": "tools/call",
             "params": {
-                "name": "aether_fl_beat",
-                "arguments": { "command": "set_tempo", "params": { "bpm": 144 } }
+                "name": "aether_live_control",
+                "arguments": { "action": "approve_review", "review_id": "rev-1" }
             }
         })
         .to_string();
-        let fl_rpc_resp: Value =
-            serde_json::from_str(&handle_jsonrpc_message(&fl_rpc, &backend).await.unwrap())
+        let live_review_resp: Value =
+            serde_json::from_str(&handle_jsonrpc_message(&live_review, &backend).await.unwrap())
                 .unwrap();
-        assert_eq!(fl_rpc_resp["result"]["isError"], false);
+        assert_eq!(live_review_resp["result"]["isError"], false);
 
         // 5. aether_stop
         let stop_call = json!({
@@ -1780,16 +1720,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v5_swarm_mode_schema_and_pending_prompts_surfaced() {
+    async fn v6_skydive_mode_schema_and_pending_prompts_surfaced() {
         let backend = MockMcpBackend::default();
         backend.pending.lock().unwrap().push(PromptSubmitRequest {
             text: "organize my open browser tabs".to_string(),
-            mode: Some(crate::protocol::OperatingMode::Burst),
+            mode: Some(crate::protocol::OperatingMode::Skydive),
             quick_task_id: None,
             from_voice: true,
         });
 
-        // 1. Verify aether_swarm_run exposes mode enum ["skydive", "burst"] (no Team mode)
+        // 1. Verify aether_swarm_run exposes single-cursor skydive mode enum
         let tools = build_tool_definitions();
         let swarm_tool = tools
             .iter()
@@ -1797,7 +1737,7 @@ mod tests {
             .expect("aether_swarm_run tool");
         assert_eq!(
             swarm_tool["inputSchema"]["properties"]["mode"]["enum"],
-            json!(["skydive", "burst"])
+            json!(["skydive"])
         );
         assert_eq!(
             swarm_tool["inputSchema"]["properties"]["mode"]["default"],
@@ -1841,7 +1781,7 @@ mod tests {
         let obs_text = obs_resp["result"]["content"][1]["text"].as_str().unwrap();
         let obs_json: Value = serde_json::from_str(obs_text).unwrap();
         assert_eq!(obs_json["pending_prompts"].as_array().unwrap().len(), 1);
-        assert_eq!(obs_json["pending_prompts"][0]["mode"], "burst");
+        assert_eq!(obs_json["pending_prompts"][0]["mode"], "skydive");
     }
 
     #[tokio::test]

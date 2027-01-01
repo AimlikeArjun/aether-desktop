@@ -1,9 +1,9 @@
 [package]
 name = "aether"
-version = "5.0.0"
+version = "6.0.0"
 edition = "2021"
 rust-version = "1.80"
-description = "Aether v5.0 — Antigravity-Powered 120fps Liquid Glass Skydive & Burst Engine for Windows 11"
+description = "Aether v6.0 — Skydive Real-Time Live Video + Voice Computer-Use Engine for Windows 11"
 license = "MIT"
 build = "build.rs"
 
@@ -24,6 +24,8 @@ tokio = { version = "1", features = [
     "fs",
     "signal",
 ] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tiny-skia = "0.11"

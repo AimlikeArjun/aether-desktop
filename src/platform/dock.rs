@@ -94,7 +94,7 @@ pub enum UiCommand {
     ToggleVoice,
     EmergencyStop,
     ConnectAntigravity,
-    InstallFlBridge,
+    CycleLiveProvider,
     CreateDesktopShortcut,
     Quit,
 }
@@ -205,7 +205,7 @@ impl PopoverButtonRect {
 }
 
 /// Layout geometry shared verbatim between `render_popover_frame` and `hit_test_popover_button`.
-pub fn popover_button_rects() -> [PopoverButtonRect; 7] {
+pub fn popover_button_rects() -> [PopoverButtonRect; 6] {
     let inner_x = GLASS_PAD;
     let inner_w = (POPOVER_WIDTH as f32) - GLASS_PAD * 2.0; // 340
     let x = inner_x + 16.0; // 24.0
@@ -219,7 +219,6 @@ pub fn popover_button_rects() -> [PopoverButtonRect; 7] {
     let quit_w = 76.0_f32;
     let footer_gap = 10.0_f32;
     let mode_tray_w = w - quit_w - footer_gap; // 222.0
-    let seg_w = mode_tray_w * 0.5; // 111.0
 
     [
         PopoverButtonRect {
@@ -232,7 +231,7 @@ pub fn popover_button_rects() -> [PopoverButtonRect; 7] {
         },
         PopoverButtonRect {
             action: PopoverAction::ToggleVoiceCall,
-            label: "Start Live Voice",
+            label: "Start Live Stream",
             x,
             y: row0_y,
             w,
@@ -256,18 +255,10 @@ pub fn popover_button_rects() -> [PopoverButtonRect; 7] {
         },
         PopoverButtonRect {
             action: PopoverAction::SelectMode(OperatingMode::Skydive),
-            label: "Skydive",
+            label: "Skydive Live",
             x,
             y: tray_y,
-            w: seg_w,
-            h: tray_h,
-        },
-        PopoverButtonRect {
-            action: PopoverAction::SelectMode(OperatingMode::Burst),
-            label: "Burst",
-            x: x + seg_w,
-            y: tray_y,
-            w: seg_w,
+            w: mode_tray_w,
             h: tray_h,
         },
         PopoverButtonRect {
@@ -388,7 +379,7 @@ pub enum DrawerAction {
     SaveNewTask,
     CancelAddForm,
     CreateDesktopShortcut,
-    InstallFlBridge,
+    CycleLiveProvider,
 }
 
 /// Visual state backing the v5.0 More Drawer.
@@ -638,7 +629,7 @@ pub fn hit_test_drawer(x: f32, y: f32, state: &DrawerState) -> Option<DrawerActi
             return Some(DrawerAction::CreateDesktopShortcut);
         }
         if y >= l.setup_fl_y && y <= l.setup_fl_y + l.setup_h {
-            return Some(DrawerAction::InstallFlBridge);
+            return Some(DrawerAction::CycleLiveProvider);
         }
     }
 
@@ -1118,12 +1109,11 @@ pub fn render_popover_frame(pixmap: &mut Pixmap, state: &PopoverState) {
         }
     }
 
-    // Footer left: 2-mode segmented pill (`Skydive` | `Burst` — NO Team mode!)
+    // Footer left: single-cursor Skydive Live badge pill
     let sky = &btns[4];
-    let burst = &btns[5];
     let tray_x = sky.x;
     let tray_y = sky.y;
-    let tray_w = sky.w + burst.w;
+    let tray_w = sky.w;
     let tray_h = sky.h;
 
     if let Some(tray) = rounded_rect_path(tray_x, tray_y, tray_w, tray_h, 22.0) {
@@ -1137,81 +1127,40 @@ pub fn render_popover_frame(pixmap: &mut Pixmap, state: &PopoverState) {
         pixmap.stroke_path(&tray, &tr, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
     }
 
-    let mid_x = tray_x + tray_w * 0.5;
-    let mut sep = PathBuilder::new();
-    sep.move_to(mid_x, tray_y + 12.0);
-    sep.line_to(mid_x, tray_y + tray_h - 12.0);
-    if let Some(line) = sep.finish() {
-        let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(255, 255, 255, 36));
-        pixmap.stroke_path(&line, &p, &Stroke { width: 1.0, ..Stroke::default() }, Transform::identity(), None);
-    }
+    {
+        let seg_cx = sky.x + sky.w * 0.5;
+        let icon_cy = sky.y + 24.0;
+        let active_rgb = [0x38, 0xBD, 0xF8];
 
-    for btn in [sky, burst] {
-        let PopoverAction::SelectMode(mode) = btn.action else {
-            continue;
-        };
-        let active = state.active_mode == mode;
-        let hovered = state.hovered_button == Some(btn.action);
-        let seg_cx = btn.x + btn.w * 0.5;
-        let icon_cy = btn.y + 24.0;
-        let active_rgb = match mode {
-            OperatingMode::Skydive => [0x38, 0xBD, 0xF8],
-            OperatingMode::Burst => [0xA7, 0x8B, 0xFA],
-        };
-
-        if active {
-            if let Some(hl) = rounded_rect_path(btn.x + 3.0, btn.y + 3.0, btn.w - 6.0, tray_h - 6.0, 19.0) {
-                let mut hf = Paint::default();
-                hf.set_color(Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 42));
-                hf.anti_alias = true;
-                pixmap.fill_path(&hl, &hf, FillRule::Winding, Transform::identity(), None);
-            }
-            let mut gl = PathBuilder::new();
-            gl.move_to(btn.x + 18.0, btn.y + tray_h - 2.0);
-            gl.line_to(btn.x + btn.w - 18.0, btn.y + tray_h - 2.0);
-            if let Some(line) = gl.finish() {
-                let mut p = Paint::default();
-                p.set_color(Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 236));
-                p.anti_alias = true;
-                pixmap.stroke_path(&line, &p, &Stroke { width: 2.2, line_cap: LineCap::Round, ..Stroke::default() }, Transform::identity(), None);
-            }
-        } else if hovered {
-            if let Some(hl) = rounded_rect_path(btn.x + 3.0, btn.y + 3.0, btn.w - 6.0, tray_h - 6.0, 19.0) {
-                let mut hf = Paint::default();
-                hf.set_color(Color::from_rgba8(255, 255, 255, 22));
-                hf.anti_alias = true;
-                pixmap.fill_path(&hl, &hf, FillRule::Winding, Transform::identity(), None);
-            }
+        if let Some(hl) = rounded_rect_path(sky.x + 3.0, sky.y + 3.0, sky.w - 6.0, tray_h - 6.0, 19.0) {
+            let mut hf = Paint::default();
+            hf.set_color(Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 42));
+            hf.anti_alias = true;
+            pixmap.fill_path(&hl, &hf, FillRule::Winding, Transform::identity(), None);
+        }
+        let mut gl = PathBuilder::new();
+        gl.move_to(sky.x + 28.0, sky.y + tray_h - 2.0);
+        gl.line_to(sky.x + sky.w - 28.0, sky.y + tray_h - 2.0);
+        if let Some(line) = gl.finish() {
+            let mut p = Paint::default();
+            p.set_color(Color::from_rgba8(active_rgb[0], active_rgb[1], active_rgb[2], 236));
+            p.anti_alias = true;
+            pixmap.stroke_path(&line, &p, &Stroke { width: 2.2, line_cap: LineCap::Round, ..Stroke::default() }, Transform::identity(), None);
         }
 
-        match mode {
-            OperatingMode::Skydive => {
-                draw_outlined_cursor(pixmap, seg_cx - 5.0, icon_cy - 9.0, 0.96, [0x38, 0xBD, 0xF8], active);
-            }
-            OperatingMode::Burst => {
-                let v = [0xA7, 0x8B, 0xFA];
-                draw_outlined_cursor(pixmap, seg_cx - 14.0, icon_cy - 4.0, 0.50, v, false);
-                draw_outlined_cursor(pixmap, seg_cx - 3.0, icon_cy - 9.0, 0.54, v, active);
-                draw_outlined_cursor(pixmap, seg_cx + 9.0, icon_cy - 4.0, 0.50, v, false);
-            }
-        }
+        draw_outlined_cursor(pixmap, seg_cx - 5.0, icon_cy - 9.0, 0.96, active_rgb, true);
         draw_text_centered(
             pixmap,
             seg_cx,
-            btn.y + 51.0,
-            btn.label,
+            sky.y + 51.0,
+            sky.label,
             0.94,
-            if active {
-                Color::from_rgba8(248, 250, 252, 252)
-            } else {
-                Color::from_rgba8(204, 214, 232, 220)
-            },
+            Color::from_rgba8(248, 250, 252, 252),
         );
     }
 
     // Footer right: Quit pill
-    let quit = &btns[6];
+    let quit = &btns[5];
     let quit_hovered = state.hovered_button == Some(PopoverAction::Quit);
     if let Some(qp) = rounded_rect_path(quit.x, quit.y, quit.w, quit.h, quit.h * 0.5) {
         let mut qf = Paint::default();
@@ -1487,7 +1436,7 @@ pub fn render_drawer_frame(pixmap: &mut Pixmap, state: &DrawerState) {
     draw_text(pixmap, l.content_x, GLASS_PAD + 232.0, "SETUP TOOLS", 0.68, Color::from_rgba8(186, 204, 228, 205));
     for (idx, (ry, label)) in [
         (l.setup_shortcut_y, "Desktop Shortcut"),
-        (l.setup_fl_y, "FL Studio Bridge"),
+        (l.setup_fl_y, "Switch Live Engine"),
     ]
     .into_iter()
     .enumerate()
@@ -2716,7 +2665,7 @@ mod win32_glass {
                     };
                     ds.hovered_setup = match &action {
                         Some(DrawerAction::CreateDesktopShortcut) => Some(0),
-                        Some(DrawerAction::InstallFlBridge) => Some(1),
+                        Some(DrawerAction::CycleLiveProvider) => Some(1),
                         _ => None,
                     };
                     st.present_drawer();
@@ -2844,14 +2793,14 @@ mod win32_glass {
                                 }
                                 st.shared.emit_command(UiCommand::CreateDesktopShortcut);
                             }
-                            DrawerAction::InstallFlBridge => {
+                            DrawerAction::CycleLiveProvider => {
                                 st.dock
                                     .popover_state_mut()
-                                    .set_toast("Installing FL Bridge...".to_string(), 4000);
+                                    .set_toast("Switching Live Engine...".to_string(), 2500);
                                 if st.dock.is_popover_visible() {
                                     st.present_popover();
                                 }
-                                st.shared.emit_command(UiCommand::InstallFlBridge);
+                                st.shared.emit_command(UiCommand::CycleLiveProvider);
                             }
                         }
                     }
@@ -3949,7 +3898,7 @@ mod tests {
             voice_call_open: false,
             active_mode: OperatingMode::Skydive,
             drawer_open: false,
-            hovered_button: Some(PopoverAction::SelectMode(OperatingMode::Burst)),
+            hovered_button: Some(PopoverAction::SelectMode(OperatingMode::Skydive)),
             hover_pos: Some((180.0, 250.0)),
             adaptive_tint: DEFAULT_GLASS_TINT,
         };
@@ -3958,21 +3907,21 @@ mod tests {
         assert!(corner_alphas_zero(&pm));
 
         let rects = popover_button_rects();
-        assert_eq!(rects.len(), 7);
+        assert_eq!(rects.len(), 6);
         let labels: Vec<&str> = rects.iter().map(|b| b.label).collect();
         assert_eq!(
             labels,
             vec![
                 "Close",
-                "Start Live Voice",
+                "Start Live Stream",
                 "Connect Antigravity",
                 "More",
-                "Skydive",
-                "Burst",
+                "Skydive Live",
                 "Quit"
             ]
         );
         assert!(!labels.contains(&"Team"));
+        assert!(!labels.contains(&"Burst"));
         for btn in rects {
             let cx = btn.x + btn.w * 0.5;
             let cy = btn.y + btn.h * 0.5;
@@ -4013,7 +3962,7 @@ mod tests {
         );
         assert_eq!(
             hit_test_drawer(l.content_x + 40.0, l.setup_fl_y + 10.0, &state),
-            Some(DrawerAction::InstallFlBridge)
+            Some(DrawerAction::CycleLiveProvider)
         );
         assert_eq!(
             hit_test_drawer(l.add_btn_x + 12.0, l.add_btn_y + 8.0, &state),
@@ -4113,7 +4062,7 @@ mod tests {
         handle.toggle_drawer();
         assert!(!handle.is_drawer_visible());
 
-        handle.set_mode_visual(OperatingMode::Burst);
+        handle.set_mode_visual(OperatingMode::Skydive);
         handle.set_pace_visual(PaceMode::Smooth);
         handle.set_voice_state(VoiceState::Listening {
             rms: 0.65,

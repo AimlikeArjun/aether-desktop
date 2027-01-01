@@ -8,6 +8,7 @@
 
 pub mod early;
 pub mod mic;
+pub mod speaker;
 pub mod stt;
 pub mod vad;
 

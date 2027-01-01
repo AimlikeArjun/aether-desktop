@@ -346,6 +346,7 @@ enum FlightArc {
 
 #[derive(Debug, Clone, Copy)]
 struct LaunchProfile {
+    #[allow(dead_code)]
     mode: Option<OperatingMode>,
     pace: PaceMode,
     stagger_delay_s: f32,
@@ -439,11 +440,7 @@ impl CursorSlotPhysics {
     }
 
     fn effective_duration_for_distance(profile: LaunchProfile, dist: f32) -> f32 {
-        let base = profile.pace.adaptive_flight_duration_s(dist);
-        match profile.mode {
-            Some(OperatingMode::Burst) => (base * 0.84).max(0.11),
-            _ => base,
-        }
+        profile.pace.adaptive_flight_duration_s(dist)
     }
 
     fn begin_launch_with_profile(&mut self, tx: f32, ty: f32, profile: LaunchProfile) -> f32 {
@@ -477,29 +474,11 @@ impl CursorSlotPhysics {
 
         let p0 = (sx, sy);
         let p3 = (tx, ty);
-        let (p1, p2) = match profile.mode {
-            Some(OperatingMode::Burst) => {
-                // Wide alternating multi-cursor burst wave fan-out
-                let (nx, ny) = (-dy / dist, dx / dist);
-                let bow = self.lane_curvature * 1.15 * dist.min(640.0);
-                let c1 = (
-                    sx - (dist * 0.24).clamp(22.0, 150.0) + nx * bow * 0.52,
-                    sy + ny * bow * 0.62,
-                );
-                let c2 = (
-                    sx + dx * 0.72 + nx * bow * 0.68,
-                    sy + dy * 0.72 + ny * bow * 0.68,
-                );
-                (c1, c2)
-            }
-            Some(OperatingMode::Skydive) | None => {
-                // Smooth OpenAI Skydive upward-arcing swoop (screen -Y is upward lift!)
-                let lift = (dist * 0.16).clamp(20.0, 86.0);
-                let c1 = (sx + dx * 0.28, sy + dy * 0.28 - lift);
-                let c2 = (sx + dx * 0.72, sy + dy * 0.72 - lift * 0.74);
-                (c1, c2)
-            }
-        };
+        // Smooth Skydive upward-arcing swoop (screen -Y is upward lift!)
+        let lift = (dist * 0.16).clamp(20.0, 86.0);
+        let c1 = (sx + dx * 0.28, sy + dy * 0.28 - lift);
+        let c2 = (sx + dx * 0.72, sy + dy * 0.72 - lift * 0.55);
+        let (p1, p2) = (c1, c2);
 
         self.state = CursorState::Launching;
         self.flight = FlightArc::Launch {
@@ -1856,38 +1835,8 @@ mod tests {
     }
 
     #[test]
-    fn burst_staggered_launches_and_move_cursor_arc_to_glides_smoothly() {
-        // 1. Burst mode: 18ms per-slot stagger ripple across lanes
-        let mut burst = PhysicsEngine::new_with_mode(1920, 1080, OperatingMode::Burst);
-        for slot in 0..3 {
-            burst.launch_cursor(
-                slot,
-                500.0,
-                300.0 + (slot as f32) * 180.0,
-                CursorRole::Worker,
-                None,
-                None,
-                None,
-            );
-        }
-        let dock_x2 = burst.snapshot_cursors()[2].dock_x;
-        let slot0_wait_s = (burst.recommended_launch_wait_ms(0) as f32) / 1000.0;
-
-        // After 25ms: slot 0 is visibly moving left, while slot 2 (stagger 36ms) is still coiled at dock_x!
-        let f25 = burst.tick(0.025);
-        assert!(f25.cursors[0].x < dock_x2 - 20.0);
-        assert!((f25.cursors[2].x - dock_x2).abs() < 1e-3);
-
-        // Right after slot 0 finishes its flight (+2ms), slot 0 has landed while slot 2 is still in flight
-        let f_slot0 = burst.tick((slot0_wait_s - 0.025).max(0.0) + 0.002);
-        assert_eq!(f_slot0.cursors[0].state, CursorState::Moving);
-        assert_eq!(f_slot0.cursors[2].state, CursorState::Launching);
-
-        // Finish remaining stagger (~36ms): slot 2 completes its arc cleanly!
-        let f_done = burst.tick(0.045);
-        assert_eq!(f_done.cursors[2].state, CursorState::Moving);
-
-        // 2. Point-to-point curved glide via move_cursor_arc_to
+    fn skydive_move_cursor_arc_to_glides_smoothly() {
+        // Point-to-point curved glide via move_cursor_arc_to
         let mut skydive = PhysicsEngine::new_with_mode(1920, 1080, OperatingMode::Skydive);
         skydive.launch_cursor(0, 400.0, 400.0, CursorRole::Navigator, None, None, None);
         let init_wait_s = (skydive.recommended_launch_wait_ms(0) as f32) / 1000.0 + 0.005;

@@ -1,27 +1,25 @@
-//! Shared wire protocol, data models, and coordinate math for Aether v5.0 (Skydive Edition).
+//! Shared wire protocol, data models, and coordinate math for Aether v6.0 (Skydive Live Stream Edition).
 //!
 //! This module is the single source of truth shared across all Aether subsystems:
-//! - `physics`    (120fps Skydive / Burst multi-cursor choreography engine)
-//! - `config`     (atomic v5.0 user preferences, Voice Pill position, Cursor Speed & Quick Tasks)
+//! - `live`       (continuous Skydive live video + audio token streaming engine)
+//! - `safety`     (real-time sensitive-action review gate & destructive shortcut guard)
+//! - `physics`    (120fps single-cursor Skydive choreography engine)
+//! - `config`     (atomic v6.0 user preferences, live provider/model/fps, Voice Pill & Quick Tasks)
 //! - `instant`    (`<10ms`, 0-token local Instant Command Router)
 //! - `memory`     (cross-turn `SessionMemory` & app/window deduplication)
 //! - `win_input`  (Win32 `SendInput` arbiter, WGC/DXGI/GDI capture, cached UIA, `Esc×2` kill switch)
 //! - `win_glass`  (120fps `tiny-skia` + `UpdateLayeredWindow` translucent Liquid Glass UI)
-//! - `fl_studio`  (0-token music-theory MIDI/Piano Roll beat engine & `AetherBridge` RPC)
-//! - `mcp` / `ipc` (Antigravity MCP JSON-RPC 2.0 server & local IPC bridge)
+//! - `mcp` / `ipc` (Antigravity MCP JSON-RPC 2.0 fallback server & local IPC bridge)
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// Semantic version of the Aether v5.0 native Rust engine.
-pub const AETHER_VERSION: &str = "5.0.0";
+/// Semantic version of the Aether v6.0 native Rust engine.
+pub const AETHER_VERSION: &str = "6.0.0";
 
 /// Number of visual cursor slots rendered in the right-side Liquid Glass dock (`0..6`).
 pub const MAX_CURSORS: usize = 6;
-
-/// Maximum parallel rapid-fire lanes supported in `OperatingMode::Burst` (`2..=6`, matching dock slots).
-pub const MAX_BURST_LANES: usize = MAX_CURSORS;
 
 /// Maximum normalized coordinate on Aether's `0..=999` screen grid.
 pub const NORM_GRID_MAX: f32 = 999.0;
@@ -59,34 +57,6 @@ fn default_coord_grid() -> String {
 
 fn default_screenshot_mime() -> String {
     "image/jpeg".to_string()
-}
-
-fn default_fl_genre() -> String {
-    "trap".to_string()
-}
-
-fn default_fl_root() -> String {
-    "C".to_string()
-}
-
-fn default_fl_scale() -> String {
-    "minor".to_string()
-}
-
-fn default_fl_bars() -> u32 {
-    4
-}
-
-fn default_fl_stem() -> String {
-    "full".to_string()
-}
-
-fn default_fl_ppq() -> u32 {
-    96
-}
-
-fn default_fl_pan() -> f32 {
-    0.5
 }
 
 // ---------------------------------------------------------------------------
@@ -144,20 +114,29 @@ pub fn parse_hex_rgba(hex: &str, default_alpha: u8) -> [u8; 4] {
 // Operating Modes, Core Cursor Enums & Pacing
 // ---------------------------------------------------------------------------
 
-/// Primary Aether v5.0 operating mode governing cursor concurrency, flight arc geometry,
-/// and actuation cadence.
+/// Primary Aether v6.0 operating mode governing cursor concurrency, flight arc geometry,
+/// and actuation cadence. Strictly single-cursor Skydive for continuous real-time control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OperatingMode {
-    /// **Default**: strictly 1 smooth, fast, clearly visible cursor modeled after OpenAI Skydive
+    /// **Skydive**: strictly 1 smooth, fast, clearly visible cursor modeled after Skydive
     /// (`190..350ms` distance-adaptive S-curve launch, `omega = 28.0`, `220ms` dock return).
+    /// Also accepts legacy `"burst"`/`"team"`/`"parallel"` config aliases cleanly.
     #[default]
-    #[serde(alias = "single", alias = "freefall", alias = "solo")]
+    #[serde(
+        alias = "single",
+        alias = "freefall",
+        alias = "solo",
+        alias = "burst",
+        alias = "parallel",
+        alias = "swarm",
+        alias = "multi",
+        alias = "team",
+        alias = "squad",
+        alias = "crew",
+        alias = "coordinated"
+    )]
     Skydive,
-    /// Rapid-fire parallel execution (`2..=8` simultaneous cursors launching in staggered waves).
-    /// Also accepts legacy `"team"`/`"squad"`/`"crew"` config aliases cleanly.
-    #[serde(alias = "parallel", alias = "swarm", alias = "multi", alias = "team", alias = "squad", alias = "crew", alias = "coordinated")]
-    Burst,
 }
 
 impl OperatingMode {
@@ -166,71 +145,49 @@ impl OperatingMode {
     pub const fn display_name(self) -> &'static str {
         match self {
             OperatingMode::Skydive => "Skydive",
-            OperatingMode::Burst => "Burst",
         }
     }
 
-    /// Cycle cleanly through `Skydive <-> Burst`.
+    /// Cycle operating mode (single-cursor Skydive).
     #[inline]
     pub const fn next(self) -> Self {
-        match self {
-            OperatingMode::Skydive => OperatingMode::Burst,
-            OperatingMode::Burst => OperatingMode::Skydive,
-        }
+        OperatingMode::Skydive
     }
 
-    /// Minimum nominal cursor count for this mode (`1` for `Skydive`, `2` for `Burst`).
+    /// Minimum nominal cursor count (`1` for `Skydive`).
     #[inline]
     pub const fn min_cursors(self) -> usize {
-        match self {
-            OperatingMode::Skydive => 1,
-            OperatingMode::Burst => 2,
-        }
+        1
     }
 
-    /// Maximum concurrent cursor lanes permitted in this mode (`1` or `8`).
+    /// Maximum concurrent cursor lanes permitted (`1` for `Skydive`).
     #[inline]
     pub const fn max_cursors(self) -> usize {
-        match self {
-            OperatingMode::Skydive => 1,
-            OperatingMode::Burst => MAX_BURST_LANES,
-        }
+        1
     }
 
     /// Nominal base launch flight duration (seconds) out of the right-side dock.
     #[inline]
     pub const fn launch_duration_s(self) -> f32 {
-        match self {
-            OperatingMode::Skydive => 0.240,
-            OperatingMode::Burst => 0.200,
-        }
+        0.240
     }
 
     /// Critically damped spring natural angular frequency (`omega`, `rad/s`).
     #[inline]
     pub const fn spring_omega(self) -> f32 {
-        match self {
-            OperatingMode::Skydive => 28.0,
-            OperatingMode::Burst => 32.0,
-        }
+        28.0
     }
 
     /// Return-to-dock arc duration (seconds).
     #[inline]
     pub const fn return_duration_s(self) -> f32 {
-        match self {
-            OperatingMode::Skydive => 0.220,
-            OperatingMode::Burst => 0.210,
-        }
+        0.220
     }
 
-    /// Per-slot launch stagger delay (seconds) used in `Burst` waves (`18ms` ripple per slot).
+    /// Per-slot launch stagger delay (seconds).
     #[inline]
     pub const fn slot_stagger_s(self) -> f32 {
-        match self {
-            OperatingMode::Burst => 0.018,
-            OperatingMode::Skydive => 0.0,
-        }
+        0.0
     }
 
     /// True when OS/UIA input dispatch should overlap only the final landing arrival (not skip flight!).
@@ -632,39 +589,6 @@ pub enum SwarmAction {
         #[serde(default = "default_true")]
         launch_if_missing: bool,
     },
-    FlMidi {
-        command: String,
-        #[serde(default)]
-        params: serde_json::Value,
-        #[serde(default)]
-        cc: Option<u8>,
-        #[serde(default)]
-        value: Option<u8>,
-        #[serde(default)]
-        channel: Option<u8>,
-    },
-    FlBeat {
-        #[serde(default = "default_fl_genre")]
-        genre: String,
-        #[serde(default = "default_fl_root", alias = "key", alias = "root")]
-        root_key: String,
-        #[serde(default = "default_fl_scale")]
-        scale: String,
-        #[serde(default)]
-        bpm: Option<f32>,
-        #[serde(default = "default_fl_bars")]
-        bars: u32,
-        #[serde(default = "default_fl_stem")]
-        stem: String,
-        #[serde(default)]
-        pattern: Option<u32>,
-        #[serde(default)]
-        pattern_name: Option<String>,
-        #[serde(default)]
-        seed: Option<u64>,
-        #[serde(default = "default_true")]
-        apply_rpc: bool,
-    },
 }
 
 impl SwarmAction {
@@ -713,13 +637,6 @@ impl SwarmAction {
                 .clone()
                 .unwrap_or_else(|| format!("Wait {duration_ms}ms")),
             SwarmAction::FocusOrOpen { app, .. } => format!("Focus {app}"),
-            SwarmAction::FlMidi { command, .. } => format!("FL {command}"),
-            SwarmAction::FlBeat {
-                genre,
-                root_key,
-                scale,
-                ..
-            } => format!("FL {genre} {root_key} {scale}"),
         }
     }
 }
@@ -813,13 +730,6 @@ impl SwarmRunRequest {
                     }]
                 }
             }
-            OperatingMode::Burst => {
-                if !self.lanes.is_empty() {
-                    self.lanes.iter().take(MAX_BURST_LANES).cloned().collect()
-                } else {
-                    self.resolved_lanes()
-                }
-            }
         }
     }
 
@@ -855,14 +765,12 @@ pub struct SwarmRunResult {
     /// `true` if halted in `<1ms` by the user's `Esc × 2` hardware kill switch.
     pub killed_by_user: bool,
     pub lane_results: Vec<LaneRunResult>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fl_beat_results: Vec<FlBeatResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
-// Standalone Focus-or-Open & FL Studio Contracts
+// Standalone Focus-or-Open & Live Stream Contracts (Aether v6.0 Skydive)
 // ---------------------------------------------------------------------------
 
 /// Request payload for `aether_focus_or_open` (smart single-window reuse).
@@ -892,115 +800,109 @@ pub struct FocusOrOpenResult {
     pub error: Option<String>,
 }
 
-/// Request payload for `aether_fl_beat`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FlBeatRequest {
-    #[serde(default = "default_fl_genre")]
-    pub genre: String,
-    #[serde(default = "default_fl_root", alias = "key", alias = "root")]
-    pub root_key: String,
-    #[serde(default = "default_fl_scale")]
-    pub scale: String,
-    #[serde(default)]
-    pub bpm: Option<f32>,
-    #[serde(default = "default_fl_bars")]
-    pub bars: u32,
-    /// `"drums"`, `"chords"`, `"melody"`, `"bass"`, or `"full"`.
-    #[serde(default = "default_fl_stem")]
-    pub stem: String,
-    #[serde(default)]
-    pub pattern: Option<u32>,
-    #[serde(default)]
-    pub pattern_name: Option<String>,
-    #[serde(default)]
-    pub seed: Option<u64>,
-    #[serde(default = "default_true")]
-    pub clear_existing: bool,
-    #[serde(default = "default_true")]
-    pub apply_rpc: bool,
+/// Real-time multimodal streaming backend powering Aether v6.0 Skydive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveProvider {
+    /// **Default (Free Tier available)**: Google Gemini Live API (`models/gemini-live-1`)
+    /// over `v1beta` `BidiGenerateContent` WebSocket — streams live desktop JPEG frames +
+    /// 16 kHz PCM16 voice tokens + low-latency tool calls + natural voice barge-in.
+    #[default]
+    #[serde(alias = "gemini", alias = "gemini_live_1")]
+    GeminiLive,
+    /// OpenAI Realtime API (`wss://api.openai.com/v1/realtime`) with live voice + screen frames.
+    #[serde(alias = "openai", alias = "realtime")]
+    OpenAiRealtime,
+    /// Zero-key Antigravity MCP fallback (turn-based tool calls over `Aether.exe --mcp`).
+    #[serde(alias = "mcp", alias = "antigravity")]
+    AntigravityMcp,
 }
 
-/// Single Piano Roll note matching `fl_scripts/aether_apply.pyscript`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FlNote {
-    pub number: u8,
-    pub time: u32,
-    pub length: u32,
-    pub velocity: f32,
-    #[serde(default = "default_fl_pan")]
-    pub pan: f32,
-    #[serde(default)]
-    pub color: u8,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub slide: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub porta: bool,
+impl LiveProvider {
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            LiveProvider::GeminiLive => "Gemini Live (Free)",
+            LiveProvider::OpenAiRealtime => "OpenAI Realtime",
+            LiveProvider::AntigravityMcp => "Antigravity MCP",
+        }
+    }
+
+    #[inline]
+    pub const fn default_model(self) -> &'static str {
+        match self {
+            LiveProvider::GeminiLive => "gemini-live-1",
+            LiveProvider::OpenAiRealtime => "gpt-4o-realtime-preview",
+            LiveProvider::AntigravityMcp => "antigravity-mcp",
+        }
+    }
 }
 
-/// JSON file schema written to `%TEMP%\aether_pianoroll_score.json` for `aether_apply.pyscript`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FlPianoRollPayload {
-    pub track_name: String,
-    pub genre: String,
-    pub bpm: f32,
-    pub root: String,
-    pub scale: String,
-    #[serde(default = "default_fl_ppq")]
-    pub ppq: u32,
-    #[serde(default = "default_true")]
-    pub clear_existing: bool,
-    pub seed: u64,
-    pub notes: Vec<FlNote>,
+/// Current lifecycle state of Aether's continuous Skydive Live Stream session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStreamState {
+    #[default]
+    Idle,
+    Connecting,
+    Streaming,
+    Acting,
+    AwaitingReview,
+    YieldedToUser,
+    Error,
 }
 
-/// Result returned by `aether_fl_beat`.
+/// Pending sensitive action awaiting explicit user approval (e.g. Send Email, Delete File, Alt+F4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingReviewSnapshot {
+    pub review_id: String,
+    pub action_summary: String,
+    pub reason: String,
+}
+
+/// Live telemetry snapshot of the continuous Skydive video+audio streaming session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FlBeatResult {
-    pub ok: bool,
-    pub genre: String,
-    pub root_key: String,
-    pub scale: String,
-    pub bpm: f32,
-    pub bars: u32,
-    pub stem: String,
-    pub note_count: usize,
-    pub pattern: Option<u32>,
-    pub pattern_name: Option<String>,
-    pub midi_path: String,
-    pub pianoroll_json_path: String,
-    pub rpc_applied: bool,
+pub struct LiveSessionSnapshot {
+    pub state: LiveStreamState,
+    pub provider: LiveProvider,
+    pub model: String,
+    pub target_fps: u8,
+    pub frames_sent: u64,
+    pub audio_chunks_sent: u64,
+    pub actions_executed: u64,
+    pub mic_muted: bool,
+    pub user_yielded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_user_transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_review: Option<PendingReviewSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// Live FL Studio telemetry reported by `device_AetherBridge.py` heartbeat / RPC.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct FlStatus {
-    pub bridge_active: bool,
-    #[serde(default)]
-    pub in_fl_studio: bool,
-    #[serde(default)]
-    pub is_playing: bool,
-    #[serde(default)]
-    pub is_recording: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bpm: Option<f32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loop_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pattern_number: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pattern_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub channel_count: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selected_channel: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mixer_track: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fl_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub midi_port: Option<String>,
+impl Default for LiveSessionSnapshot {
+    fn default() -> Self {
+        Self {
+            state: LiveStreamState::Idle,
+            provider: LiveProvider::GeminiLive,
+            model: LiveProvider::GeminiLive.default_model().to_string(),
+            target_fps: 2,
+            frames_sent: 0,
+            audio_chunks_sent: 0,
+            actions_executed: 0,
+            mic_muted: false,
+            user_yielded: false,
+            last_user_transcript: None,
+            last_model_transcript: None,
+            last_action: None,
+            pending_review: None,
+            error: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1153,8 +1055,6 @@ pub struct ObserveResult {
     pub uia_elements: Vec<UiElement>,
     #[serde(default)]
     pub uia_compact_table: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fl_status: Option<FlStatus>,
     pub session_memory: SessionMemorySnapshot,
 }
 
@@ -1165,7 +1065,7 @@ pub struct ObserveResult {
 /// Tracked application entry inside `SessionMemorySnapshot` preventing duplicate launches.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrackedApp {
-    /// Canonical normalized app key (e.g. `"chrome"`, `"fl64"`, `"code"`).
+    /// Canonical normalized app key (e.g. `"chrome"`, `"code"`, `"notepad"`).
     pub app_key: String,
     pub process_name: String,
     pub pid: u32,
@@ -1192,32 +1092,6 @@ pub struct ActionHistoryEntry {
     pub ok: bool,
 }
 
-/// Tracked FL Studio pattern metadata in `FlSessionContext`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlPatternRecord {
-    pub pattern: u32,
-    pub name: String,
-    pub stem: String,
-}
-
-/// Active FL Studio musical context tracked across turns in `SessionMemory`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FlSessionContext {
-    pub bpm: f32,
-    #[serde(alias = "root_key")]
-    pub key: String,
-    pub scale: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub genre: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub patterns: Vec<FlPatternRecord>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_score_path: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_midi_path: Option<String>,
-    pub updated_utc: String,
-}
-
 /// Compact serializable snapshot of `SessionMemory` embedded in every `ObserveResult`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct SessionMemorySnapshot {
@@ -1227,8 +1101,6 @@ pub struct SessionMemorySnapshot {
     pub recent_urls: Vec<TrackedUrl>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recent_actions: Vec<ActionHistoryEntry>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fl_context: Option<FlSessionContext>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub notes: BTreeMap<String, String>,
     pub compact_summary: String,
@@ -1504,11 +1376,8 @@ pub struct DaemonStatus {
     pub kill_switch_count: u64,
     pub kill_switch_tripped: bool,
     pub cursors: Vec<CursorVisual>,
-    pub fl_bridge_connected: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fl_midi_port: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fl_status: Option<FlStatus>,
+    #[serde(default)]
+    pub live_session: LiveSessionSnapshot,
     pub ipc_endpoint: String,
 }
 
@@ -1521,17 +1390,22 @@ pub enum IpcCommand {
     Observe(ObserveRequest),
     SwarmRun(SwarmRunRequest),
     FocusOrOpen(FocusOrOpenRequest),
-    FlBeat(FlBeatRequest),
-    FlMidi {
-        command: String,
+    LiveStart {
         #[serde(default)]
-        params: serde_json::Value,
+        provider: Option<LiveProvider>,
         #[serde(default)]
-        cc: Option<u8>,
+        model: Option<String>,
         #[serde(default)]
-        value: Option<u8>,
-        #[serde(default)]
-        channel: Option<u8>,
+        initial_prompt: Option<String>,
+    },
+    LiveStop,
+    LiveStatus,
+    LiveSendText {
+        text: String,
+    },
+    LiveReviewDecision {
+        review_id: Option<String>,
+        approved: bool,
     },
     Remember {
         key: String,
@@ -1580,11 +1454,7 @@ pub enum IpcResponse {
     Observe(Box<ObserveResult>),
     SwarmRun(SwarmRunResult),
     FocusOrOpen(FocusOrOpenResult),
-    FlBeat(FlBeatResult),
-    FlMidi {
-        ok: bool,
-        result: serde_json::Value,
-    },
+    LiveStatus(Box<LiveSessionSnapshot>),
     Memory(SessionMemorySnapshot),
     ModeChanged {
         mode: OperatingMode,
@@ -1680,19 +1550,15 @@ mod tests {
         assert_eq!(OperatingMode::Skydive.spring_omega(), 28.0);
         assert_eq!(OperatingMode::Skydive.return_duration_s(), 0.220);
         assert_eq!(OperatingMode::Skydive.max_cursors(), 1);
+        assert_eq!(OperatingMode::Skydive.min_cursors(), 1);
         assert!(!OperatingMode::Skydive.overlaps_actuation());
+        assert_eq!(OperatingMode::Skydive.next(), OperatingMode::Skydive);
 
-        assert_eq!(OperatingMode::Burst.launch_duration_s(), 0.200);
-        assert_eq!(OperatingMode::Burst.max_cursors(), 6);
-        assert_eq!(OperatingMode::Burst.min_cursors(), 2);
-
-        // Clean 2-mode cycle (no Team mode)
-        assert_eq!(OperatingMode::Skydive.next(), OperatingMode::Burst);
-        assert_eq!(OperatingMode::Burst.next(), OperatingMode::Skydive);
-
-        // Legacy config files containing "team" deserialize safely to Burst
-        let legacy: OperatingMode = serde_json::from_str("\"team\"").unwrap();
-        assert_eq!(legacy, OperatingMode::Burst);
+        // Legacy config files containing "team" or "burst" deserialize safely to Skydive
+        let legacy_team: OperatingMode = serde_json::from_str("\"team\"").unwrap();
+        let legacy_burst: OperatingMode = serde_json::from_str("\"burst\"").unwrap();
+        assert_eq!(legacy_team, OperatingMode::Skydive);
+        assert_eq!(legacy_burst, OperatingMode::Skydive);
 
         // Skydive coalesces multi-lane requests onto 1 primary cursor
         let multi_req = SwarmRunRequest {
@@ -1728,7 +1594,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_quick_tasks_and_v5_ipc_contracts_round_trip() {
+    fn builtin_quick_tasks_and_v6_ipc_contracts_round_trip() {
         let builtins = builtin_quick_tasks();
         assert_eq!(builtins.len(), 3);
         assert_eq!(builtins[0].title, "YouTube");
@@ -1756,14 +1622,28 @@ mod tests {
             Some("https://github.com/search?q=rust+mcp")
         );
 
-        // Verify v5.0 IpcCommand variants serialize & deserialize cleanly
+        // Verify v6.0 IpcCommand variants serialize & deserialize cleanly
         let commands = vec![
             IpcCommand::SetMode {
-                mode: OperatingMode::Burst,
+                mode: OperatingMode::Skydive,
             },
             IpcCommand::SetPace {
                 pace: PaceMode::Smooth,
             },
+            IpcCommand::LiveStart {
+                provider: Some(LiveProvider::GeminiLive),
+                model: Some("gemini-live-1".to_string()),
+                initial_prompt: Some("Open YouTube".to_string()),
+            },
+            IpcCommand::LiveStatus,
+            IpcCommand::LiveSendText {
+                text: "switch to github".to_string(),
+            },
+            IpcCommand::LiveReviewDecision {
+                review_id: Some("rev-1".to_string()),
+                approved: true,
+            },
+            IpcCommand::LiveStop,
             IpcCommand::SubmitPrompt(PromptSubmitRequest {
                 text: "search youtube for synthwave".to_string(),
                 mode: Some(OperatingMode::Skydive),
@@ -1791,9 +1671,9 @@ mod tests {
             IpcCommand::ToggleVoice,
         ];
         for cmd in commands {
-            let encoded = serde_json::to_string(&cmd).expect("serialize v5 IpcCommand");
+            let encoded = serde_json::to_string(&cmd).expect("serialize v6 IpcCommand");
             let decoded: IpcCommand =
-                serde_json::from_str(&encoded).expect("deserialize v5 IpcCommand");
+                serde_json::from_str(&encoded).expect("deserialize v6 IpcCommand");
             assert_eq!(decoded, cmd);
         }
 
@@ -1840,13 +1720,11 @@ mod tests {
                         {"action": "double_click", "x": 400, "y": 400},
                         {"action": "right_click", "x": 600, "y": 300},
                         {"action": "drag", "from_x": 100, "from_y": 100, "to_x": 300, "to_y": 300},
-                        {"action": "type_text", "text": "Aether v3", "press_enter": true},
+                        {"action": "type_text", "text": "Aether v6", "press_enter": true},
                         {"action": "hotkey", "keys": ["ctrl", "l"]},
                         {"action": "key_press", "key": "F7"},
                         {"action": "scroll", "x": 500, "y": 500, "delta_y": -3},
-                        {"action": "wait", "duration_ms": 50},
-                        {"action": "fl_midi", "command": "set_tempo", "params": {"bpm": 142}},
-                        {"action": "fl_beat", "genre": "drill", "key": "F#", "scale": "minor", "bpm": 142}
+                        {"action": "wait", "duration_ms": 50}
                     ]
                 }
             ]
@@ -1856,7 +1734,7 @@ mod tests {
         assert_eq!(req.pace, Some(PaceMode::Insane));
         let lanes = req.resolved_lanes();
         assert_eq!(lanes.len(), 1);
-        assert_eq!(lanes[0].actions.len(), 13);
+        assert_eq!(lanes[0].actions.len(), 11);
 
         let round_trip = serde_json::to_string(&req).unwrap();
         let decoded: SwarmRunRequest = serde_json::from_str(&round_trip).unwrap();
@@ -1869,7 +1747,7 @@ mod tests {
             request_id: "req-1".to_string(),
             command: IpcCommand::Remember {
                 key: "project".to_string(),
-                value: "dark_synthwave".to_string(),
+                value: "skydive_live".to_string(),
             },
         };
         let line = serde_json::to_string(&env).unwrap();
@@ -1890,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn uia_compact_table_and_pianoroll_schema_match_fl_script() {
+    fn uia_compact_table_and_live_snapshot_round_trip() {
         let elements = vec![UiElement {
             id: 0,
             name: "Play".to_string(),
@@ -1907,35 +1785,16 @@ mod tests {
             },
             is_enabled: true,
             is_focused: true,
-            window_title: "FL Studio 2024".to_string(),
+            window_title: "Chrome".to_string(),
         }];
         let table = format_uia_compact_table(&elements);
         assert!(table.contains("0* | Button | (245,42) | Play"));
 
-        let score = FlPianoRollPayload {
-            track_name: "Drill 808".to_string(),
-            genre: "drill".to_string(),
-            bpm: 142.0,
-            root: "F#".to_string(),
-            scale: "minor".to_string(),
-            ppq: 96,
-            clear_existing: true,
-            seed: 42,
-            notes: vec![FlNote {
-                number: 42,
-                time: 0,
-                length: 48,
-                velocity: 0.92,
-                pan: 0.5,
-                color: 0,
-                slide: true,
-                porta: false,
-            }],
-        };
-        let v = serde_json::to_value(&score).unwrap();
-        assert_eq!(v["ppq"], 96);
-        assert_eq!(v["notes"][0]["number"], 42);
-        assert_eq!(v["notes"][0]["slide"], true);
-        assert!(v["notes"][0].get("porta").is_none());
+        let snap = LiveSessionSnapshot::default();
+        assert_eq!(snap.provider, LiveProvider::GeminiLive);
+        assert_eq!(snap.model, "gemini-live-1");
+        let encoded = serde_json::to_string(&snap).unwrap();
+        let decoded: LiveSessionSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, snap);
     }
 }

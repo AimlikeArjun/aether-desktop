@@ -21,8 +21,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::config::ConfigStore;
-use crate::fl_studio::FlStudioEngine;
 use crate::instant::{try_route_instant_with_windows, InstantRoute};
+use crate::live::LiveStreamEngine;
 use crate::mcp::McpBackend;
 use crate::memory::SessionMemory;
 use crate::physics::SharedPhysics;
@@ -31,11 +31,11 @@ use crate::platform::{
     WindowController,
 };
 use crate::protocol::{
-    norm_to_px, CursorLane, CursorRole, CursorState, DaemonStatus, FlBeatRequest, FlBeatResult,
-    FocusOrOpenRequest, IpcCommand, IpcRequestEnvelope, IpcResponse, IpcResponseEnvelope,
-    LaneRunResult, ObserveRequest, OperatingMode, PaceMode, PromptRouteKind, PromptSubmitRequest,
-    PromptSubmitResult, SwarmAction, SwarmRunRequest, SwarmRunResult, UiElement, VoiceState,
-    WindowInfo, AETHER_VERSION, MAX_CURSORS,
+    norm_to_px, CursorLane, CursorRole, CursorState, DaemonStatus, FocusOrOpenRequest, IpcCommand,
+    IpcRequestEnvelope, IpcResponse, IpcResponseEnvelope, LaneRunResult, ObserveRequest,
+    OperatingMode, PaceMode, PromptRouteKind, PromptSubmitRequest, PromptSubmitResult, SwarmAction,
+    SwarmRunRequest, SwarmRunResult, UiElement, VoiceState, WindowInfo, AETHER_VERSION,
+    MAX_CURSORS,
 };
 use crate::voice::VoiceEngine;
 
@@ -51,7 +51,7 @@ const MAX_PENDING_PROMPTS: usize = 32;
 /// Maximum age of cached UIA elements before `handle_submit_prompt` refreshes live controls.
 const UIA_CACHE_MAX_AGE: Duration = Duration::from_millis(750);
 
-/// Maximum normalized-grid radius for `Burst` zero-mouse-steal UIA `TypeText` hit-testing.
+/// Maximum normalized-grid radius for zero-mouse-steal UIA `TypeText` hit-testing.
 const UIA_TYPE_HIT_TEST_RADIUS_NORM: i32 = 32;
 
 /// Maximum allowed HTTP header block size (64 KiB).
@@ -84,6 +84,7 @@ pub struct AppState {
     pub ipc_addr: String,
     pub config: ConfigStore,
     pub voice: VoiceEngine,
+    pub live: LiveStreamEngine,
     pub pending_prompts: Arc<Mutex<VecDeque<PromptSubmitRequest>>>,
     pub cached_uia: Arc<Mutex<Vec<UiElement>>>,
     pub cached_uia_meta: Arc<Mutex<Option<(Instant, u64)>>>,
@@ -94,7 +95,6 @@ pub struct AppState {
     pub arbiter: PhysicalInputArbiter,
     pub observer: DesktopObserver,
     pub glass: GlassEngineHandle,
-    pub fl: FlStudioEngine,
     pub shutdown_tx: watch::Sender<bool>,
 }
 
@@ -111,8 +111,6 @@ impl AppState {
                 eng.snapshot_cursors(),
             )
         };
-        let fl_status = self.fl.get_status();
-        self.memory.sync_fl_status(&fl_status);
 
         DaemonStatus {
             version: AETHER_VERSION.to_string(),
@@ -127,9 +125,7 @@ impl AppState {
             kill_switch_count: self.kill_switch.trigger_count(),
             kill_switch_tripped: self.kill_switch.is_tripped(),
             cursors,
-            fl_bridge_connected: fl_status.bridge_active || self.fl.is_bridge_connected(),
-            fl_midi_port: self.fl.midi_port_name(),
-            fl_status: Some(fl_status),
+            live_session: self.live.snapshot(),
             ipc_endpoint: format!("http://{}", self.ipc_addr),
         }
     }
@@ -275,6 +271,7 @@ impl AppState {
     /// clear thinking shimmer & voice RMS, snap all cursors back to the right-side dock, and hide overlay.
     pub fn emergency_stop(&self, reason: &str) {
         self.kill_switch.trip();
+        self.live.stop();
         self.arbiter.release_all_modifiers_sync();
         self.shimmer_gen.fetch_add(1, Ordering::AcqRel);
         {
@@ -376,7 +373,6 @@ impl SwarmExecutor {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 killed_by_user: false,
                 lane_results: Vec::new(),
-                fl_beat_results: Vec::new(),
                 error: None,
             };
             state.memory.record_swarm_run(&req, &res);
@@ -386,7 +382,7 @@ impl SwarmExecutor {
         let lanes_used = lanes.len();
         let pace = effective_pace;
         let cached_uia = state.snapshot_cached_uia();
-        let allow_uia_fast_path = effective_mode == OperatingMode::Burst;
+        let allow_uia_fast_path = false;
         let mut handles = Vec::with_capacity(lanes_used);
 
         for (lane_idx, lane) in lanes.into_iter().enumerate() {
@@ -396,7 +392,6 @@ impl SwarmExecutor {
             let arbiter = state.arbiter.clone();
             let observer = state.observer.clone();
             let glass = state.glass.clone();
-            let fl = state.fl.clone();
             let lane_uia = cached_uia.clone();
 
             handles.push(tokio::spawn(async move {
@@ -415,14 +410,12 @@ impl SwarmExecutor {
                     arbiter,
                     observer,
                     glass,
-                    fl,
                 )
                 .await
             }));
         }
 
         let mut lane_results = Vec::with_capacity(lanes_used);
-        let mut fl_beat_results = Vec::new();
         let mut total_actions_executed = 0usize;
         let mut killed_by_user = false;
         let mut all_ok = true;
@@ -430,7 +423,7 @@ impl SwarmExecutor {
 
         for handle in handles {
             match handle.await {
-                Ok((lane_res, lane_beats, lane_killed)) => {
+                Ok((lane_res, lane_killed)) => {
                     total_actions_executed += lane_res.actions_completed;
                     if lane_killed {
                         killed_by_user = true;
@@ -441,7 +434,6 @@ impl SwarmExecutor {
                             first_error = lane_res.error.clone();
                         }
                     }
-                    fl_beat_results.extend(lane_beats);
                     lane_results.push(lane_res);
                 }
                 Err(join_err) => {
@@ -484,7 +476,6 @@ impl SwarmExecutor {
             elapsed_ms: started.elapsed().as_millis() as u64,
             killed_by_user,
             lane_results,
-            fl_beat_results,
             error: first_error,
         };
 
@@ -492,7 +483,7 @@ impl SwarmExecutor {
         result
     }
 
-    /// Graceful legacy no-op for `test_burst` IPC callers (v4.0 removed the dock `Test Burst` button).
+    /// Graceful legacy no-op for `test_burst` IPC callers.
     pub async fn run_test_burst(state: &AppState) -> SwarmRunResult {
         SwarmRunResult {
             ok: true,
@@ -502,7 +493,6 @@ impl SwarmExecutor {
             elapsed_ms: 0,
             killed_by_user: false,
             lane_results: Vec::new(),
-            fl_beat_results: Vec::new(),
             error: None,
         }
     }
@@ -524,8 +514,7 @@ async fn execute_single_lane(
     arbiter: PhysicalInputArbiter,
     observer: DesktopObserver,
     glass: GlassEngineHandle,
-    fl: FlStudioEngine,
-) -> (LaneRunResult, Vec<FlBeatResult>, bool) {
+) -> (LaneRunResult, bool) {
     let reported_slot = lane.slot.unwrap_or(lane_idx);
     let visual_slot = if effective_mode == OperatingMode::Skydive {
         0
@@ -543,7 +532,6 @@ async fn execute_single_lane(
     let actions_total = lane.actions.len();
     let mut actions_completed = 0usize;
     let mut logs = Vec::with_capacity(actions_total);
-    let mut fl_beats = Vec::new();
     let mut launched = false;
     let mut killed = false;
     let mut lane_error: Option<String> = None;
@@ -928,70 +916,6 @@ async fn execute_single_lane(
                     Err(e) => Err(e),
                 }
             }
-
-            // Non-GUI parallel action: FL Studio AetherBridge RPC / MIDI CC (no GUI lock!)
-            SwarmAction::FlMidi {
-                command,
-                params,
-                cc,
-                value,
-                channel,
-            } => {
-                if launched {
-                    set_visual_state(&physics, &glass, visual_slot, CursorState::Acting, &caption);
-                }
-                fl.send_command(command, params.clone(), *cc, *value, *channel)
-                    .await
-                    .map(|_| format!("fl_midi {command}"))
-            }
-
-            // Non-GUI parallel action: Pure-Rust FL Studio beat/MIDI generator (no GUI lock!)
-            SwarmAction::FlBeat {
-                genre,
-                root_key,
-                scale,
-                bpm,
-                bars,
-                stem,
-                pattern,
-                pattern_name,
-                seed,
-                apply_rpc,
-            } => {
-                if launched {
-                    set_visual_state(&physics, &glass, visual_slot, CursorState::Acting, &caption);
-                }
-                let beat_req = FlBeatRequest {
-                    genre: genre.clone(),
-                    root_key: root_key.clone(),
-                    scale: scale.clone(),
-                    bpm: *bpm,
-                    bars: *bars,
-                    stem: stem.clone(),
-                    pattern: *pattern,
-                    pattern_name: pattern_name.clone(),
-                    seed: *seed,
-                    clear_existing: true,
-                    apply_rpc: *apply_rpc,
-                };
-                match fl.generate_beat(&beat_req, &memory).await {
-                    Ok(res) => {
-                        let summary = format!(
-                            "fl_beat {} {} {} ({} notes @ {:.0} BPM)",
-                            res.genre, res.root_key, res.scale, res.note_count, res.bpm
-                        );
-                        let ok = res.ok;
-                        let err_msg = res.error.clone();
-                        fl_beats.push(res);
-                        if ok {
-                            Ok(summary)
-                        } else {
-                            Err(err_msg.unwrap_or_else(|| "fl_beat returned ok=false".to_string()))
-                        }
-                    }
-                    Err(e) => Err(e),
-                }
-            }
         };
 
         match step_result {
@@ -1029,7 +953,7 @@ async fn execute_single_lane(
         logs,
         error: lane_error,
     };
-    (lane_res, fl_beats, killed)
+    (lane_res, killed)
 }
 
 fn find_cached_editable_element(elements: &[UiElement], norm_x: u16, norm_y: u16) -> Option<usize> {
@@ -1175,15 +1099,12 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
         IpcCommand::Status => IpcResponse::Status(Box::new(state.daemon_status())),
 
         IpcCommand::Observe(req) => {
-            let fl_status = state.fl.get_status();
-            state.memory.sync_fl_status(&fl_status);
             let obs_runner = state.observer.clone();
             let mem_runner = state.memory.clone();
             let req_clone = req.clone();
-            let join_res = tokio::task::spawn_blocking(move || {
-                obs_runner.observe(&req_clone, &mem_runner, Some(fl_status))
-            })
-            .await;
+            let join_res =
+                tokio::task::spawn_blocking(move || obs_runner.observe(&req_clone, &mem_runner))
+                    .await;
             match join_res {
                 Ok(Ok(obs)) => {
                     if req.include_uia {
@@ -1221,31 +1142,53 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
             }
         }
 
-        IpcCommand::FlBeat(req) => match state.fl.generate_beat(&req, &state.memory).await {
-            Ok(res) => IpcResponse::FlBeat(res),
+        IpcCommand::LiveStart {
+            provider,
+            model,
+            initial_prompt,
+        } => {
+            let _ = state.voice.end_call();
+            match state.live.start(provider, model, initial_prompt) {
+                Ok(snap) => IpcResponse::LiveStatus(Box::new(snap)),
+                Err(err) => IpcResponse::Error {
+                    code: "LIVE_START_FAILED".to_string(),
+                    message: err,
+                },
+            }
+        }
+
+        IpcCommand::LiveStop => {
+            state.live.stop();
+            IpcResponse::LiveStatus(Box::new(state.live.snapshot()))
+        }
+
+        IpcCommand::LiveStatus => IpcResponse::LiveStatus(Box::new(state.live.snapshot())),
+
+        IpcCommand::LiveSendText { text } => match state.live.send_text(text) {
+            Ok(()) => IpcResponse::LiveStatus(Box::new(state.live.snapshot())),
             Err(err) => IpcResponse::Error {
-                code: "FL_BEAT_FAILED".to_string(),
+                code: "LIVE_SEND_FAILED".to_string(),
                 message: err,
             },
         },
 
-        IpcCommand::FlMidi {
-            command,
-            params,
-            cc,
-            value,
-            channel,
-        } => match state
-            .fl
-            .send_command(&command, params, cc, value, channel)
-            .await
-        {
-            Ok(result) => IpcResponse::FlMidi { ok: true, result },
-            Err(err) => IpcResponse::Error {
-                code: "FL_MIDI_FAILED".to_string(),
-                message: err,
-            },
-        },
+        IpcCommand::LiveReviewDecision {
+            review_id,
+            approved,
+        } => {
+            let resolved = state.live.resolve_review(review_id.as_deref(), approved);
+            IpcResponse::Ack {
+                message: if resolved {
+                    if approved {
+                        "Approved pending sensitive action".to_string()
+                    } else {
+                        "Denied pending sensitive action".to_string()
+                    }
+                } else {
+                    "No matching pending sensitive action review".to_string()
+                },
+            }
+        }
 
         IpcCommand::Remember { key, value } => {
             IpcResponse::Memory(state.memory.remember(key, value))
@@ -1309,6 +1252,19 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
         }
 
         IpcCommand::ToggleVoiceCall => {
+            if state.live.is_active() {
+                state.live.stop();
+                return IpcResponse::Voice {
+                    state: VoiceState::Idle,
+                    voice_enabled: state.config.voice_enabled(),
+                };
+            }
+            if state.live.start(None, None, None).is_ok() {
+                return IpcResponse::Voice {
+                    state: state.glass.voice_state(),
+                    voice_enabled: state.config.voice_enabled(),
+                };
+            }
             let voice_state = state.voice.toggle_call();
             state.glass.set_voice_state(voice_state.clone());
             state.glass.wake();
@@ -1319,6 +1275,19 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
         }
 
         IpcCommand::SetVoiceCall { active } => {
+            if !active && state.live.is_active() {
+                state.live.stop();
+                return IpcResponse::Voice {
+                    state: VoiceState::Idle,
+                    voice_enabled: state.config.voice_enabled(),
+                };
+            }
+            if active && state.live.start(None, None, None).is_ok() {
+                return IpcResponse::Voice {
+                    state: state.glass.voice_state(),
+                    voice_enabled: state.config.voice_enabled(),
+                };
+            }
             let voice_state = if active {
                 state.voice.start_call()
             } else {
@@ -1333,6 +1302,13 @@ pub async fn dispatch_ipc_command(state: &AppState, cmd: IpcCommand) -> IpcRespo
         }
 
         IpcCommand::ToggleVoiceMute => {
+            if state.live.is_active() {
+                let _muted = state.live.toggle_mute();
+                return IpcResponse::Voice {
+                    state: state.glass.voice_state(),
+                    voice_enabled: state.config.voice_enabled(),
+                };
+            }
             let voice_state = state.voice.toggle_mute();
             state.glass.set_voice_state(voice_state.clone());
             state.glass.wake();
@@ -2376,7 +2352,6 @@ mod tests {
         let arbiter = PhysicalInputArbiter::new(Arc::clone(&kill_switch));
         let observer = DesktopObserver::new();
         let memory = SessionMemory::new();
-        let fl = FlStudioEngine::new();
         let physics = PhysicsEngine::shared_with_mode(1920, 1080, config.mode());
         let voice = VoiceEngine::new(
             config.clone(),
@@ -2392,12 +2367,22 @@ mod tests {
                 let _ = quit_tx.send(true);
             }),
         );
+        let live = LiveStreamEngine::new(
+            config.clone(),
+            Arc::clone(&physics),
+            arbiter.clone(),
+            observer.clone(),
+            memory.clone(),
+            Arc::clone(&kill_switch),
+            glass.clone(),
+        );
 
         let state = Arc::new(AppState {
             started_at: Instant::now(),
             ipc_addr: bind_addr,
             config,
             voice,
+            live,
             pending_prompts: Arc::new(Mutex::new(VecDeque::new())),
             cached_uia: Arc::new(Mutex::new(Vec::new())),
             cached_uia_meta: Arc::new(Mutex::new(None)),
@@ -2408,7 +2393,6 @@ mod tests {
             arbiter,
             observer,
             glass,
-            fl,
             shutdown_tx,
         });
         (state, shutdown_rx)
@@ -2427,7 +2411,7 @@ mod tests {
         let (state, _rx) = build_test_state("127.0.0.1:0".to_string());
 
         let req = SwarmRunRequest {
-            mode: Some(crate::protocol::OperatingMode::Burst),
+            mode: Some(crate::protocol::OperatingMode::Skydive),
             lanes: vec![
                 CursorLane {
                     slot: Some(0),
@@ -2443,7 +2427,7 @@ mod tests {
                 },
                 CursorLane {
                     slot: Some(2),
-                    name: Some("Worker 3".to_string()),
+                    name: Some("Worker".to_string()),
                     role: CursorRole::Worker,
                     color_hex: None,
                     actions: vec![
@@ -2464,22 +2448,22 @@ mod tests {
             pace: Some(PaceMode::Insane),
             return_to_dock: true,
             annotations: Vec::new(),
-            goal_summary: Some("Parallel 2-cursor test".to_string()),
+            goal_summary: Some("Skydive single-cursor test".to_string()),
         };
 
         let res = SwarmExecutor::execute(&state, req).await;
         assert!(res.ok, "expected ok swarm run, got err={:?}", res.error);
         assert!(!res.killed_by_user);
-        assert_eq!(res.lanes_used, 2);
+        assert_eq!(res.lanes_used, 1);
         assert_eq!(res.total_actions_executed, 3);
-        assert_eq!(res.lane_results.len(), 2);
+        assert_eq!(res.lane_results.len(), 1);
 
         // Verify SessionMemory logged the wave
         let snap = state.memory.snapshot();
         assert!(
             snap.recent_actions
                 .iter()
-                .any(|a| a.summary.contains("Parallel 2-cursor test")),
+                .any(|a| a.summary.contains("Skydive single-cursor test")),
             "expected swarm wave recorded in SessionMemory"
         );
         state.request_shutdown();
@@ -2575,22 +2559,22 @@ mod tests {
     async fn v5_ipc_commands_mode_pace_voice_call_and_instant_routing() {
         let (state, _rx) = build_test_state("127.0.0.1:0".to_string());
 
-        // 1. SetMode persists in ConfigStore and updates PhysicsEngine (Burst instead of removed Team)
+        // 1. SetMode persists in ConfigStore and updates PhysicsEngine (single-cursor Skydive)
         match dispatch_ipc_command(
             &state,
             IpcCommand::SetMode {
-                mode: OperatingMode::Burst,
+                mode: OperatingMode::Skydive,
             },
         )
         .await
         {
-            IpcResponse::ModeChanged { mode } => assert_eq!(mode, OperatingMode::Burst),
+            IpcResponse::ModeChanged { mode } => assert_eq!(mode, OperatingMode::Skydive),
             other => panic!("Expected ModeChanged, got {other:?}"),
         }
-        assert_eq!(state.config.mode(), OperatingMode::Burst);
+        assert_eq!(state.config.mode(), OperatingMode::Skydive);
         assert_eq!(
             state.physics.lock().unwrap().mode(),
-            OperatingMode::Burst
+            OperatingMode::Skydive
         );
 
         // 2. SetPace persists in ConfigStore and returns PaceChanged
@@ -2706,7 +2690,7 @@ mod tests {
             &state,
             IpcCommand::SubmitPrompt(PromptSubmitRequest {
                 text: "compare the pricing tables across the three open tabs".to_string(),
-                mode: Some(OperatingMode::Burst),
+                mode: Some(OperatingMode::Skydive),
                 quick_task_id: None,
                 from_voice: true,
             }),

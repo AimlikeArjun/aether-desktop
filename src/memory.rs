@@ -11,15 +11,13 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use chrono::Utc;
 
 use crate::protocol::{
-    ActionHistoryEntry, FlBeatResult, FlPatternRecord, FlSessionContext, FlStatus,
-    FocusOrOpenRequest, FocusOrOpenResult, SessionMemorySnapshot, SwarmAction, SwarmRunRequest,
-    SwarmRunResult, TrackedApp, TrackedUrl, WindowInfo,
+    ActionHistoryEntry, FocusOrOpenRequest, FocusOrOpenResult, SessionMemorySnapshot, SwarmAction,
+    SwarmRunRequest, SwarmRunResult, TrackedApp, TrackedUrl, WindowInfo,
 };
 
 const MAX_TRACKED_APPS: usize = 20;
 const MAX_RECENT_URLS: usize = 12;
 const MAX_RECENT_ACTIONS: usize = 18;
-const MAX_FL_PATTERNS: usize = 16;
 const MAX_CUSTOM_NOTES: usize = 32;
 
 fn now_utc_compact() -> String {
@@ -105,7 +103,6 @@ struct SessionMemoryInner {
     opened_apps: Vec<TrackedApp>,
     recent_urls: VecDeque<TrackedUrl>,
     recent_actions: VecDeque<ActionHistoryEntry>,
-    fl_context: Option<FlSessionContext>,
     notes: BTreeMap<String, String>,
 }
 
@@ -229,30 +226,6 @@ impl SessionMemoryInner {
 
         if let Some(latest_url) = self.recent_urls.back() {
             sections.push(format!("LastURL({}): {}", latest_url.browser, latest_url.url));
-        }
-
-        if let Some(fl) = &self.fl_context {
-            let pat_str = if fl.patterns.is_empty() {
-                String::new()
-            } else {
-                let pats: Vec<String> = fl
-                    .patterns
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .map(|p| format!("P{}:{}", p.pattern, p.name))
-                    .collect();
-                format!(" [{}]", pats.join(", "))
-            };
-            let genre_prefix = fl
-                .genre
-                .as_deref()
-                .map(|g| format!("{g} "))
-                .unwrap_or_default();
-            sections.push(format!(
-                "FL: {}{} {} @ {:.0} BPM{}",
-                genre_prefix, fl.key, fl.scale, fl.bpm, pat_str
-            ));
         }
 
         if !self.notes.is_empty() {
@@ -502,9 +475,6 @@ impl SessionMemory {
                 }
             }
         }
-        for beat in &res.fl_beat_results {
-            Self::apply_fl_beat_locked(&mut mem, beat);
-        }
         let goal = req
             .goal_summary
             .as_deref()
@@ -523,159 +493,6 @@ impl SessionMemory {
             )
         };
         mem.push_action(summary, res.ok && !res.killed_by_user);
-    }
-
-    fn apply_fl_beat_locked(mem: &mut SessionMemoryInner, res: &FlBeatResult) {
-        if !res.ok {
-            return;
-        }
-        let now = now_utc_compact();
-        let ctx = mem.fl_context.get_or_insert_with(|| FlSessionContext {
-            bpm: res.bpm,
-            key: res.root_key.clone(),
-            scale: res.scale.clone(),
-            genre: Some(res.genre.clone()),
-            patterns: Vec::new(),
-            last_score_path: None,
-            last_midi_path: None,
-            updated_utc: now.clone(),
-        });
-        ctx.bpm = res.bpm;
-        ctx.key = res.root_key.clone();
-        ctx.scale = res.scale.clone();
-        ctx.genre = Some(res.genre.clone());
-        if !res.pianoroll_json_path.is_empty() {
-            ctx.last_score_path = Some(res.pianoroll_json_path.clone());
-        }
-        if !res.midi_path.is_empty() {
-            ctx.last_midi_path = Some(res.midi_path.clone());
-        }
-        if let Some(pat_num) = res.pattern {
-            let pat_name = res
-                .pattern_name
-                .clone()
-                .unwrap_or_else(|| format!("{} {}", res.genre, res.stem));
-            if let Some(existing) = ctx.patterns.iter_mut().find(|p| p.pattern == pat_num) {
-                existing.name = pat_name;
-                existing.stem = res.stem.clone();
-            } else {
-                if ctx.patterns.len() >= MAX_FL_PATTERNS {
-                    ctx.patterns.remove(0);
-                }
-                ctx.patterns.push(FlPatternRecord {
-                    pattern: pat_num,
-                    name: pat_name,
-                    stem: res.stem.clone(),
-                });
-            }
-        }
-        ctx.updated_utc = now;
-    }
-
-    /// Record a generated FL Studio beat/stem and update active musical context.
-    pub fn record_fl_beat(&self, res: &FlBeatResult) {
-        let mut mem = self.write_guard();
-        Self::apply_fl_beat_locked(&mut mem, res);
-        mem.push_action(
-            format!(
-                "fl_beat {} {} {} ({}, {:.0} BPM, {} notes)",
-                res.genre, res.root_key, res.scale, res.stem, res.bpm, res.note_count
-            ),
-            res.ok,
-        );
-    }
-
-    /// Manually update active FL Studio musical context (`bpm`, `key`, `scale`, `patterns`).
-    pub fn update_fl_context(
-        &self,
-        bpm: Option<f32>,
-        key: Option<&str>,
-        scale: Option<&str>,
-        genre: Option<&str>,
-        pattern: Option<(u32, &str, &str)>,
-    ) {
-        let mut mem = self.write_guard();
-        let now = now_utc_compact();
-        let ctx = mem.fl_context.get_or_insert_with(|| FlSessionContext {
-            bpm: bpm.unwrap_or(140.0),
-            key: key.unwrap_or("C").to_string(),
-            scale: scale.unwrap_or("minor").to_string(),
-            genre: genre.map(ToOwned::to_owned),
-            patterns: Vec::new(),
-            last_score_path: None,
-            last_midi_path: None,
-            updated_utc: now.clone(),
-        });
-        if let Some(b) = bpm {
-            ctx.bpm = b;
-        }
-        if let Some(k) = key.filter(|s| !s.trim().is_empty()) {
-            ctx.key = k.to_string();
-        }
-        if let Some(s) = scale.filter(|s| !s.trim().is_empty()) {
-            ctx.scale = s.to_string();
-        }
-        if let Some(g) = genre.filter(|s| !s.trim().is_empty()) {
-            ctx.genre = Some(g.to_string());
-        }
-        if let Some((pat_num, pat_name, stem)) = pattern {
-            if let Some(existing) = ctx.patterns.iter_mut().find(|p| p.pattern == pat_num) {
-                existing.name = pat_name.to_string();
-                existing.stem = stem.to_string();
-            } else {
-                if ctx.patterns.len() >= MAX_FL_PATTERNS {
-                    ctx.patterns.remove(0);
-                }
-                ctx.patterns.push(FlPatternRecord {
-                    pattern: pat_num,
-                    name: pat_name.to_string(),
-                    stem: stem.to_string(),
-                });
-            }
-        }
-        ctx.updated_utc = now;
-    }
-
-    /// Sync live tempo & active pattern reported by `device_AetherBridge.py` heartbeat.
-    pub fn sync_fl_status(&self, status: &FlStatus) {
-        if !status.bridge_active && !status.in_fl_studio {
-            return;
-        }
-        let mut mem = self.write_guard();
-        if mem.fl_context.is_none() && status.bpm.is_none() && status.pattern_number.is_none() {
-            return;
-        }
-        let now = now_utc_compact();
-        let ctx = mem.fl_context.get_or_insert_with(|| FlSessionContext {
-            bpm: status.bpm.unwrap_or(140.0),
-            key: "C".to_string(),
-            scale: "minor".to_string(),
-            genre: None,
-            patterns: Vec::new(),
-            last_score_path: None,
-            last_midi_path: None,
-            updated_utc: now.clone(),
-        });
-        if let Some(bpm) = status.bpm {
-            ctx.bpm = bpm;
-        }
-        if let Some(pat_num) = status.pattern_number {
-            let pat_name = status
-                .pattern_name
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| format!("Pattern {pat_num}"));
-            if !ctx.patterns.iter().any(|p| p.pattern == pat_num)
-                && ctx.patterns.len() < MAX_FL_PATTERNS
-            {
-                ctx.patterns.push(FlPatternRecord {
-                    pattern: pat_num,
-                    name: pat_name,
-                    stem: "live".to_string(),
-                });
-            }
-        }
-        ctx.updated_utc = now;
     }
 
     /// Pin or update a persistent key-value note (`aether_remember`) and return latest snapshot.
@@ -722,7 +539,6 @@ impl SessionMemory {
             opened_apps: mem.opened_apps.clone(),
             recent_urls: mem.recent_urls.iter().cloned().collect(),
             recent_actions: mem.recent_actions.iter().cloned().collect(),
-            fl_context: mem.fl_context.clone(),
             notes: mem.notes.clone(),
             compact_summary: mem.build_compact_summary(),
         }
@@ -807,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_urls_actions_fl_context_notes_and_serializes_compactly() {
+    fn tracks_urls_actions_notes_and_serializes_compactly() {
         let mem = SessionMemory::new();
         mem.record_app_focus(
             "chrome",
@@ -817,44 +633,19 @@ mod tests {
             "YouTube - Google Chrome",
         );
         mem.record_url("https://youtube.com", "chrome");
-        mem.record_url("https://splice.com", "chrome");
+        mem.record_url("https://github.com", "chrome");
         mem.record_url("https://youtube.com", "chrome"); // deduplicates & moves to most recent
 
-        mem.record_fl_beat(&FlBeatResult {
-            ok: true,
-            genre: "drill".to_string(),
-            root_key: "F#".to_string(),
-            scale: "minor".to_string(),
-            bpm: 142.0,
-            bars: 4,
-            stem: "drums".to_string(),
-            note_count: 64,
-            pattern: Some(1),
-            pattern_name: Some("Drill Drums".to_string()),
-            midi_path: r"C:\Temp\drill_drums.mid".to_string(),
-            pianoroll_json_path: r"C:\Temp\aether_pianoroll_score.json".to_string(),
-            rpc_applied: true,
-            error: None,
-        });
-
-        let snap = mem.remember("mix_target", "-6dB headroom");
+        let snap = mem.remember("workspace", "aether-desktop");
         assert_eq!(snap.recent_urls.len(), 2);
         assert_eq!(snap.recent_urls.last().unwrap().url, "https://youtube.com");
-
-        let fl = snap.fl_context.as_ref().expect("fl_context populated");
-        assert_eq!(fl.bpm, 142.0);
-        assert_eq!(fl.key, "F#");
-        assert_eq!(fl.scale, "minor");
-        assert_eq!(fl.patterns.len(), 1);
-        assert_eq!(fl.patterns[0].name, "Drill Drums");
         assert_eq!(
-            mem.get_note("mix_target").as_deref(),
-            Some("-6dB headroom")
+            mem.get_note("workspace").as_deref(),
+            Some("aether-desktop")
         );
 
         assert!(snap.compact_summary.contains("chrome(pid=4200"));
-        assert!(snap.compact_summary.contains("F# minor @ 142 BPM"));
-        assert!(snap.compact_summary.contains("mix_target=-6dB headroom"));
+        assert!(snap.compact_summary.contains("workspace=aether-desktop"));
 
         let json = serde_json::to_string(&snap).unwrap();
         let decoded: SessionMemorySnapshot = serde_json::from_str(&json).unwrap();

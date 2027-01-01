@@ -17,8 +17,7 @@ use crate::platform::capture::{
     capture_screen_jpeg, primary_screen_metrics, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_WIDTH,
 };
 use crate::protocol::{
-    format_uia_compact_table, FlStatus, ObserveRequest, ObserveResult, ScreenRect, UiElement,
-    WindowInfo,
+    format_uia_compact_table, ObserveRequest, ObserveResult, ScreenRect, UiElement, WindowInfo,
 };
 
 /// Default maximum number of UI Automation controls returned per observation.
@@ -276,16 +275,11 @@ impl DesktopObserver {
         &self,
         req: &ObserveRequest,
         memory: &SessionMemory,
-        fl_status: Option<FlStatus>,
     ) -> Result<ObserveResult, String> {
         let (screen_width, screen_height, dpi_scale) = primary_screen_metrics();
 
         let live_windows = self.enumerate_windows();
         memory.reconcile_open_windows(&live_windows);
-
-        if let Some(ref fl) = fl_status {
-            memory.sync_fl_status(fl);
-        }
 
         let foreground_window = live_windows
             .iter()
@@ -329,7 +323,6 @@ impl DesktopObserver {
             open_windows,
             uia_elements,
             uia_compact_table,
-            fl_status,
             session_memory,
         })
     }
@@ -1245,7 +1238,7 @@ mod tests {
         };
 
         let res = observer
-            .observe(&req, &memory, None)
+            .observe(&req, &memory)
             .expect("observe should succeed");
         assert!(res.screen_width > 0 && res.screen_height > 0);
         assert!(res.screenshot_jpeg_base64.is_some());

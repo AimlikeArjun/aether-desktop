@@ -51,7 +51,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Aether.exe --version exited with code $LASTEXITCODE"
           }
-          if ($versionOut -notmatch "Aether\s+5\.") {
+          if ($versionOut -notmatch "Aether\s+6\.") {
             throw "Unexpected --version output: '$versionOut'"
           }
 
@@ -84,23 +84,23 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v5.0.0' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v6.0.0' }}
           target_commitish: ${{ github.sha }}
-          name: Aether ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v5.0.0' }} (Windows 11 Native Rust)
+          name: Aether ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'v6.0.0' }} (Windows 11 Skydive Live)
           make_latest: true
           body: |
-            ## Aether v5.0.0 — Windows 11 Native Rust
+            ## Aether v6.0.0 — Skydive Live Stream Architecture for Windows 11
 
-            Single standalone executable. Translucent adaptive Liquid Glass (`WS_EX_LAYERED` + `UpdateLayeredWindow`), super-curved corners, watchable Skydive & Burst cursor physics (Team mode removed), hands-free Live Voice Call (starts OFF, toggled from Main Menu), fixed More menu, zero auto-start on boot, and clean Task Manager shutdown.
+            Single standalone native Rust executable rebuilt around **continuous live desktop video + live voice token streaming** (no more static screenshot-by-screenshot pauses!).
 
-            ### Downloads
-            - **`Aether.exe`** — Single standalone native Windows 11 executable.
-            - **`Aether-Windows-x64.zip`** — Archive containing `Aether.exe` and `README.md`.
+            - **Free-Tier Continuous Live Engine**: Streams live Windows desktop frames (DXGI/WGC + WIC JPEG with password-manager blackout) + 16 kHz PCM16 voice tokens over WebSocket to **Google Gemini Live 1** (`models/gemini-live-1`, Free Tier available via Google AI Studio), with optional OpenAI Realtime and zero-key Antigravity MCP fallback.
+            - **Lean Single-Cursor Skydive Execution**: Smooth 120fps Liquid Glass cursor flight executing `move_pointer`, `click`, `drag`, `type_text`, `press_key`, `scroll`, and `open_app` on a `0..999` normalized grid.
+            - **Real-Time Control & Safety**: Physical mouse movement immediately takes priority (`KillSwitch` user yield), mid-task voice instructions redirect instantly (barge-in), sensitive actions (Send Email, Delete, `Alt+F4`, `Shift+Delete`, destructive terminal commands, payments) pause for explicit review, and **`Esc × 2`** halts everything in `<1ms`.
 
             ### Quickstart
-            1. Download and double-click **`Aether.exe`**.
-            2. Click the right-side Liquid Glass capsule and select **Connect Antigravity**.
-            3. Toggle **Start Live Voice** whenever you want hands-free voice control, or use **More** for Cursor Speed (`Slow` | `Skydive` | `Fast`), Quick Open, and Desktop Shortcut. Press **`Esc × 2`** anytime for instant stop.
+            1. Get a free Gemini API key at [Google AI Studio](https://aistudio.google.com/apikey) and set `GEMINI_API_KEY` (or add `gemini_api_key` in `%APPDATA%\Aether\config.json`).
+            2. Download and launch **`Aether.exe`** (or `Aether.exe --live`).
+            3. Click **Start Live Stream** in the Liquid Glass menu and talk naturally while Aether sees your screen and acts in real time.
           files: |
             dist/Aether.exe
             dist/Aether-Windows-x64.zip

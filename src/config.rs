@@ -13,13 +13,16 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::protocol::{builtin_quick_tasks, OperatingMode, PaceMode, QuickTask};
+use crate::protocol::{builtin_quick_tasks, LiveProvider, OperatingMode, PaceMode, QuickTask};
 
 /// Maximum number of user-created custom Quick Drawer tasks persisted in `config.json`.
 pub const MAX_CUSTOM_TASKS: usize = 64;
 
 /// Default Push-to-Talk shortcut matching Freefall (`Ctrl+Space`).
 pub const DEFAULT_PTT_HOTKEY: &str = "Ctrl+Space";
+
+/// Default adaptive desktop video feed frame rate (frames per second) for Live Stream.
+pub const DEFAULT_LIVE_FPS: u8 = 2;
 
 fn default_true() -> bool {
     true
@@ -29,11 +32,15 @@ fn default_false() -> bool {
     false
 }
 
+fn default_live_fps() -> u8 {
+    DEFAULT_LIVE_FPS
+}
+
 fn default_ptt_hotkey() -> String {
     DEFAULT_PTT_HOTKEY.to_string()
 }
 
-/// Resolve the canonical OS configuration file path for Aether v5.0:
+/// Resolve the canonical OS configuration file path for Aether v6.0:
 /// - Explicit `AETHER_CONFIG_PATH` override if set and non-empty
 /// - Windows: `%APPDATA%\Aether\config.json`
 /// - Unix/macOS: `~/.config/aether/config.json`
@@ -101,12 +108,30 @@ fn is_builtin_task_id(id: &str) -> bool {
 /// Serializable user configuration schema stored in `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AetherConfig {
-    /// Active cursor operating mode (`Skydive` 1-cursor smooth default; `Burst` multi-cursor).
+    /// Active cursor operating mode (single-cursor `Skydive`).
     #[serde(default)]
     pub mode: OperatingMode,
-    /// OpenAI Skydive cursor speed preset (`Smooth`="Slow", `Fast`="Skydive" default, `Insane`="Fast").
+    /// Skydive cursor speed preset (`Smooth`="Slow", `Fast`="Skydive" default, `Insane`="Fast").
     #[serde(default)]
     pub pace: PaceMode,
+    /// Active real-time streaming provider (`GeminiLive` Free Tier default, `OpenAiRealtime`, or `AntigravityMcp`).
+    #[serde(default)]
+    pub live_provider: LiveProvider,
+    /// Optional explicit model override (defaults to `gemini-live-1` or `gpt-4o-realtime-preview`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_model: Option<String>,
+    /// Target active video feed FPS (`1..=15`, default `2` adaptive with `ChangeGate`).
+    #[serde(default = "default_live_fps")]
+    pub live_fps: u8,
+    /// Optional Gemini API key override (prefers `GEMINI_API_KEY` env var if set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_api_key: Option<String>,
+    /// Optional OpenAI API key override (prefers `OPENAI_API_KEY` env var if set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_api_key: Option<String>,
+    /// Pause for user confirmation before sensitive actions (Send Email, Delete File, Alt+F4, etc.).
+    #[serde(default = "default_true")]
+    pub require_sensitive_review: bool,
     /// Last dragged `(x, y)` physical screen position of the floating Live Voice Pill.
     #[serde(default, alias = "prompt_bar_pos")]
     pub voice_pill_pos: Option<(i32, i32)>,
@@ -132,6 +157,12 @@ impl Default for AetherConfig {
         Self {
             mode: OperatingMode::Skydive,
             pace: PaceMode::Fast,
+            live_provider: LiveProvider::GeminiLive,
+            live_model: None,
+            live_fps: DEFAULT_LIVE_FPS,
+            gemini_api_key: None,
+            openai_api_key: None,
+            require_sensitive_review: true,
             voice_pill_pos: None,
             custom_tasks: Vec::new(),
             voice_enabled: true,
@@ -551,6 +582,87 @@ impl ConfigStore {
         }
         Ok(removed)
     }
+
+    /// Configured live streaming provider (`LiveProvider::GeminiLive` Free Tier default).
+    pub fn live_provider(&self) -> LiveProvider {
+        self.read_guard().live_provider
+    }
+
+    /// Persist a new live streaming provider.
+    pub fn set_live_provider(&self, provider: LiveProvider) -> Result<AetherConfig, String> {
+        let snap = {
+            let mut cfg = self.write_guard();
+            cfg.live_provider = provider;
+            cfg.clone()
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(snap)
+    }
+
+    /// Resolved model name for the active (or specified) provider.
+    pub fn resolved_live_model(&self, provider: LiveProvider) -> String {
+        self.read_guard()
+            .live_model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| provider.default_model().to_string())
+    }
+
+    /// Target video stream FPS (`1..=15`, default `2`).
+    pub fn live_fps(&self) -> u8 {
+        self.read_guard().live_fps.clamp(1, 15)
+    }
+
+    /// Persist a new target video stream FPS (`1..=15`).
+    pub fn set_live_fps(&self, fps: u8) -> Result<AetherConfig, String> {
+        let clamped = fps.clamp(1, 15);
+        let snap = {
+            let mut cfg = self.write_guard();
+            cfg.live_fps = clamped;
+            cfg.clone()
+        };
+        if let Some(ref path) = self.path {
+            snap.save_to_path(path)?;
+        }
+        Ok(snap)
+    }
+
+    /// Whether sensitive actions pause for explicit user approval (default `true`).
+    pub fn require_sensitive_review(&self) -> bool {
+        self.read_guard().require_sensitive_review
+    }
+
+    /// Resolve the Gemini API key (`GEMINI_API_KEY` env var first, then `config.json`).
+    pub fn resolved_gemini_api_key(&self) -> Option<String> {
+        if let Ok(env_key) = std::env::var("GEMINI_API_KEY") {
+            let t = env_key.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+        self.read_guard()
+            .gemini_api_key
+            .clone()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+    }
+
+    /// Resolve the OpenAI API key (`OPENAI_API_KEY` env var first, then `config.json`).
+    pub fn resolved_openai_api_key(&self) -> Option<String> {
+        if let Ok(env_key) = std::env::var("OPENAI_API_KEY") {
+            let t = env_key.trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
+            }
+        }
+        self.read_guard()
+            .openai_api_key
+            .clone()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+    }
 }
 
 #[cfg(test)]
@@ -559,16 +671,19 @@ mod tests {
 
     fn unique_temp_config_path(label: &str) -> PathBuf {
         std::env::temp_dir()
-            .join(format!("aether_v5_cfg_test_{label}_{}", Uuid::new_v4().simple()))
+            .join(format!("aether_v6_cfg_test_{label}_{}", Uuid::new_v4().simple()))
             .join("Aether")
             .join("config.json")
     }
 
     #[test]
-    fn default_config_uses_skydive_no_autowake_and_voice_off() {
+    fn default_config_uses_skydive_gemini_live_and_no_autowake() {
         let store = ConfigStore::new_in_memory(AetherConfig::default());
         assert_eq!(store.mode(), OperatingMode::Skydive);
         assert_eq!(store.pace(), PaceMode::Fast);
+        assert_eq!(store.live_provider(), LiveProvider::GeminiLive);
+        assert_eq!(store.live_fps(), DEFAULT_LIVE_FPS);
+        assert!(store.require_sensitive_review());
         assert_eq!(store.voice_pill_pos(), None);
         assert!(!store.prompt_bar_visible());
         assert!(!store.auto_wake_daemon());
@@ -583,13 +698,17 @@ mod tests {
     }
 
     #[test]
-    fn atomic_save_and_reload_persists_mode_pace_voice_pos_and_custom_tasks() {
+    fn atomic_save_and_reload_persists_live_provider_pace_voice_pos_and_custom_tasks() {
         let path = unique_temp_config_path("roundtrip");
         let store = ConfigStore::load_from_path(&path);
         assert_eq!(store.mode(), OperatingMode::Skydive);
 
-        store.set_mode(OperatingMode::Burst).expect("set_mode");
+        store.set_mode(OperatingMode::Skydive).expect("set_mode");
         store.set_pace(PaceMode::Smooth).expect("set_pace");
+        store
+            .set_live_provider(LiveProvider::OpenAiRealtime)
+            .expect("set_live_provider");
+        store.set_live_fps(5).expect("set_live_fps");
         store
             .set_voice_pill_pos(Some((640, 48)))
             .expect("set_voice_pill_pos");
@@ -617,8 +736,10 @@ mod tests {
 
         // Reload fresh ConfigStore from disk and verify every persisted field
         let reloaded = ConfigStore::load_from_path(&path);
-        assert_eq!(reloaded.mode(), OperatingMode::Burst);
+        assert_eq!(reloaded.mode(), OperatingMode::Skydive);
         assert_eq!(reloaded.pace(), PaceMode::Smooth);
+        assert_eq!(reloaded.live_provider(), LiveProvider::OpenAiRealtime);
+        assert_eq!(reloaded.live_fps(), 5);
         assert_eq!(reloaded.voice_pill_pos(), Some((640, 48)));
         assert!(!reloaded.auto_wake_daemon());
         assert!(!reloaded.voice_enabled());
@@ -652,14 +773,14 @@ mod tests {
         assert_eq!(store.pace(), PaceMode::Fast);
         assert_eq!(store.all_quick_tasks().len(), 3);
 
-        // Legacy v4 config with mode="team" and prompt_bar_pos migrates seamlessly
+        // Legacy v4/v5 config with mode="team" or "burst" migrates seamlessly to Skydive
         fs::write(
             &path,
             br#"{"mode":"team","prompt_bar_pos":[500,800],"prompt_bar_visible":true}"#,
         )
         .unwrap();
         let legacy = ConfigStore::load_from_path(&path);
-        assert_eq!(legacy.mode(), OperatingMode::Burst);
+        assert_eq!(legacy.mode(), OperatingMode::Skydive);
         assert_eq!(legacy.voice_pill_pos(), Some((500, 800)));
         assert!(!legacy.prompt_bar_visible());
         assert!(!legacy.auto_wake_daemon());

@@ -1,29 +1,30 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-//! Aether v5.0 — Antigravity-Powered Translucent Liquid Glass Skydive & Burst Engine for Windows 11.
+//! Aether v6.0 — Skydive Real-Time Live Video + Voice Computer-Use Engine for Windows 11.
 //!
 //! Single standalone native Rust binary (`Aether.exe`) supporting:
 //! - Default (no args / double-click / `--daemon`): Single-instance Liquid Glass right-side capsule +
-//!   Main Menu (Live Voice Call toggle, Connect Antigravity, More, Skydive | Burst, Quit) +
-//!   hands-free Live Voice (starts **OFF** on boot) + click-through overlay + `<1ms` `Esc × 2` kill hook +
+//!   Main Menu (Start Live Stream, Connect Antigravity, More, Skydive Live, Quit) +
+//!   continuous live desktop video feed + live 16 kHz voice stream (Gemini Live 1 Free Tier / OpenAI Realtime) +
+//!   physical mouse priority yield + sensitive-action review gate + `<1ms` `Esc × 2` kill hook +
 //!   loopback HTTP/1.1 IPC & Streamable HTTP MCP server (`http://127.0.0.1:47821`).
-//! - `--mcp`: Spec-compliant Stdio JSON-RPC 2.0 MCP server for Antigravity IDE (never respawns
-//!   the GUI daemon when closed unless `auto_wake_daemon` is explicitly enabled in config).
+//! - `--live`: Launch the GUI daemon and immediately start the continuous Skydive Live Stream.
+//! - `--mcp`: Spec-compliant Stdio JSON-RPC 2.0 MCP server fallback for Antigravity IDE.
 //! - `--connect-antigravity` (alias `--install-skill`): 1-click Antigravity `mcp_config.json`
 //!   registration + embedded `aether-desktop/SKILL.md` installation.
-//! - `--install-fl-bridge`: 1-click embedded FL Studio MIDI bridge + Piano Roll script installer.
-//! - `--version`: Prints `Aether 5.0.0`.
+//! - `--version`: Prints `Aether 6.0.0`.
 
 pub mod config;
-pub mod fl_studio;
 pub mod installer;
 pub mod instant;
 pub mod ipc;
+pub mod live;
 pub mod mcp;
 pub mod memory;
 pub mod physics;
 pub mod platform;
 pub mod protocol;
+pub mod safety;
 pub mod voice;
 
 // Compatibility module aliases matching architecture docs
@@ -39,14 +40,14 @@ use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::ConfigStore;
-use crate::fl_studio::FlStudioEngine;
 use crate::ipc::AppState;
+use crate::live::LiveStreamEngine;
 use crate::memory::SessionMemory;
 use crate::physics::PhysicsEngine;
 use crate::platform::{
     DesktopObserver, GlassEngineHandle, KillSwitch, PhysicalInputArbiter, UiCommand,
 };
-use crate::protocol::{IpcCommand, PromptSubmitRequest, AETHER_VERSION};
+use crate::protocol::{IpcCommand, LiveProvider, PromptSubmitRequest, AETHER_VERSION};
 use crate::voice::VoiceEngine;
 
 fn init_tracing() {
@@ -62,13 +63,13 @@ fn init_tracing() {
 
 fn print_usage() {
     println!(
-        "Aether {AETHER_VERSION} — Translucent Liquid Glass Skydive Engine for Windows 11\n\
+        "Aether {AETHER_VERSION} — Skydive Real-Time Live Video + Voice Engine for Windows 11\n\
          \n\
          USAGE:\n\
-         \x20 Aether.exe                         Launch Liquid Glass Dock & Daemon (single-instance)\n\
-         \x20 Aether.exe --mcp                   Run Stdio JSON-RPC 2.0 MCP Server for Antigravity\n\
+         \x20 Aether.exe                         Launch Liquid Glass Dock & Live Daemon (single-instance)\n\
+         \x20 Aether.exe --live                  Launch Daemon and immediately start Skydive Live Stream\n\
+         \x20 Aether.exe --mcp                   Run Stdio JSON-RPC 2.0 MCP Server fallback for Antigravity\n\
          \x20 Aether.exe --connect-antigravity   Register Aether MCP + SKILL.md in Antigravity\n\
-         \x20 Aether.exe --install-fl-bridge     Install embedded FL Studio Bridge & Piano Roll scripts\n\
          \x20 Aether.exe --version               Print version string\n"
     );
 }
@@ -136,18 +137,9 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Some("--install-fl-bridge") => match fl_studio::install_fl_scripts(None) {
-            Ok(report) => {
-                println!("Installed FL Studio Aether Bridge scripts: {report:?}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("Failed to install FL Studio Bridge scripts: {err}");
-                ExitCode::FAILURE
-            }
-        },
         Some("--mcp") => run_mcp_mode(),
-        None | Some("--daemon") => run_gui_daemon_mode(),
+        Some("--live") => run_gui_daemon_mode(true),
+        None | Some("--daemon") => run_gui_daemon_mode(false),
         Some(other) => {
             eprintln!("Unknown argument: {other}");
             print_usage();
@@ -182,12 +174,12 @@ fn run_mcp_mode() -> ExitCode {
     }
 }
 
-fn run_gui_daemon_mode() -> ExitCode {
+fn run_gui_daemon_mode(auto_start_live: bool) -> ExitCode {
     // Enable Per-Monitor-V2 DPI awareness before querying monitor metrics or creating Win32 HWNDs.
     PhysicalInputArbiter::init_dpi_awareness();
 
     #[cfg(windows)]
-    let _instance_guard = match SingleInstanceMutex::acquire("Local\\AetherDesktopGuiMutex_v5") {
+    let _instance_guard = match SingleInstanceMutex::acquire("Local\\AetherDesktopGuiMutex_v6") {
         Ok(Some(guard)) => guard,
         Ok(None) => {
             if let Ok(rt) = build_tokio_runtime() {
@@ -233,10 +225,6 @@ fn run_gui_daemon_mode() -> ExitCode {
     let arbiter = PhysicalInputArbiter::new(Arc::clone(&kill_switch));
     let observer = DesktopObserver::new();
     let memory = SessionMemory::new();
-    let fl = FlStudioEngine::new();
-
-    // Best-effort silent installation of embedded FL Studio scripts if FL Studio exists on disk.
-    let _ = fl.ensure_scripts_installed();
 
     let (screen_w, screen_h, _dpi) = arbiter.screen_metrics();
     let physics = PhysicsEngine::shared_with_mode(screen_w, screen_h, config.mode());
@@ -257,10 +245,13 @@ fn run_gui_daemon_mode() -> ExitCode {
     glass.set_mode_visual(config.mode());
     glass.set_pace_visual(config.pace());
 
-    // Open Main Menu on launch when Antigravity isn't connected yet for smooth 1-click onboarding.
+    // Open Main Menu on launch when neither Gemini/OpenAI Live key nor Antigravity is configured yet.
     let init_connected = installer::is_antigravity_connected();
     glass.set_antigravity_connected(init_connected);
-    if !init_connected {
+    if !init_connected
+        && config.resolved_gemini_api_key().is_none()
+        && config.resolved_openai_api_key().is_none()
+    {
         glass.show_popover_initial();
     }
 
@@ -292,11 +283,23 @@ fn run_gui_daemon_mode() -> ExitCode {
         }));
     }
 
+    // Instantiate the v6.0 Continuous Skydive Live Stream Engine (Gemini Live 1 Free Tier / OpenAI Realtime).
+    let live = LiveStreamEngine::new(
+        config.clone(),
+        Arc::clone(&physics),
+        arbiter.clone(),
+        observer.clone(),
+        memory.clone(),
+        Arc::clone(&kill_switch),
+        glass.clone(),
+    );
+
     let state = Arc::new(AppState {
         started_at: Instant::now(),
         ipc_addr: ipc::ipc_addr(),
         config: config.clone(),
         voice: voice.clone(),
+        live: live.clone(),
         pending_prompts: Arc::new(Mutex::new(VecDeque::new())),
         cached_uia: Arc::new(Mutex::new(Vec::new())),
         cached_uia_meta: Arc::new(Mutex::new(None)),
@@ -307,7 +310,6 @@ fn run_gui_daemon_mode() -> ExitCode {
         arbiter: arbiter.clone(),
         observer,
         glass: glass.clone(),
-        fl,
         shutdown_tx: shutdown_tx.clone(),
     });
     {
@@ -315,7 +317,7 @@ fn run_gui_daemon_mode() -> ExitCode {
         *slot = Some(Arc::clone(&state));
     }
 
-    // Wire all UI commands asynchronously so the Win32 UI thread NEVER blocks on disk/installer I/O.
+    // Wire all UI commands asynchronously so the Win32 UI thread NEVER blocks on disk/network I/O.
     {
         let ui_rt = rt.handle().clone();
         let ui_state = Arc::clone(&state);
@@ -402,13 +404,21 @@ fn run_gui_daemon_mode() -> ExitCode {
                         }
                     });
                 }
-                UiCommand::InstallFlBridge => {
+                UiCommand::CycleLiveProvider => {
+                    let cfg = st.config.clone();
                     let g = st.glass.clone();
-                    ui_rt.spawn_blocking(move || match fl_studio::install_fl_scripts(None) {
-                        Ok(_) => g.set_status_toast("FL Bridge Ready", 3000),
-                        Err(err) => {
-                            tracing::warn!("Install FL Bridge failed: {err}");
-                            g.set_status_toast("FL Not Found", 3000);
+                    ui_rt.spawn_blocking(move || {
+                        let next = match cfg.live_provider() {
+                            LiveProvider::GeminiLive => LiveProvider::OpenAiRealtime,
+                            LiveProvider::OpenAiRealtime => LiveProvider::AntigravityMcp,
+                            LiveProvider::AntigravityMcp => LiveProvider::GeminiLive,
+                        };
+                        match cfg.set_live_provider(next) {
+                            Ok(_) => g.set_status_toast(next.display_name(), 3000),
+                            Err(err) => {
+                                tracing::warn!("Failed switching live provider: {err}");
+                                g.set_status_toast("Switch Failed", 2500);
+                            }
                         }
                     });
                 }
@@ -450,12 +460,22 @@ fn run_gui_daemon_mode() -> ExitCode {
         );
     }
 
-    // Register <1ms Esc × 2 kill callback: release physical modifiers, clear shimmer/RMS, dock cursors, hide overlay.
+    // Wire physical mouse takeover (`>24px` movement while acting): immediately pause live stream & yield!
+    {
+        let yield_live = live.clone();
+        kill_switch.register_on_yield(Box::new(move || {
+            yield_live.notify_user_yield();
+        }));
+    }
+
+    // Register <1ms Esc × 2 kill callback: stop live stream, release modifiers, dock cursors, hide overlay.
     {
         let ks_physics = Arc::clone(&physics);
         let ks_arbiter = arbiter.clone();
         let ks_glass = glass.clone();
+        let ks_live = live.clone();
         kill_switch.register_on_trip(Box::new(move || {
+            ks_live.stop();
             ks_arbiter.release_all_modifiers_sync();
             {
                 let mut eng = ks_physics.lock().unwrap_or_else(|e| e.into_inner());
@@ -468,6 +488,17 @@ fn run_gui_daemon_mode() -> ExitCode {
         }));
     }
     kill_switch.start_global_hook();
+
+    if auto_start_live {
+        let start_live = live.clone();
+        let start_glass = glass.clone();
+        rt.spawn(async move {
+            if let Err(err) = start_live.start(None, None, None) {
+                tracing::warn!("--live auto-start failed: {err}");
+                start_glass.set_status_toast("Set GEMINI_API_KEY", 4500);
+            }
+        });
+    }
 
     // Listen for Ctrl+C / SIGINT for clean CLI/dev shutdown alongside tray/menu `Quit`.
     let sig_tx = shutdown_tx.clone();
@@ -487,7 +518,8 @@ fn run_gui_daemon_mode() -> ExitCode {
             std::process::exit(0);
         });
 
-    // Deterministic teardown: stop voice & mic, unhook LL hooks, destroy HWNDs & tray icon.
+    // Deterministic teardown: stop live stream & speaker, stop voice & mic, unhook LL hooks, destroy HWNDs.
+    live.shutdown();
     voice.shutdown();
     kill_switch.shutdown();
     glass.shutdown();
